@@ -978,6 +978,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         inactivity: outer::inactivity::Windows::new(rt.inactive_days, rt.inactive_grace_days),
         jev,
         rollback_locks: outer::mcp::RollbackLocks::default(),
+        studio: outer::mcp::StudioExec::new(config.studio_exec.clone()),
         crawl: config.crawl.clone(),
         hosted_crawl: hosted_crawl.clone(),
         browser: browser_render(&config),

@@ -789,7 +789,8 @@ async fn registry_schemas_are_valid_json_schema() {
             "app_errors",
             "app_metrics",
             "db_query",
-            "look_at_app"
+            "look_at_app",
+            "studio_exec"
         ]
     );
 }

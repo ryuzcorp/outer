@@ -100,6 +100,96 @@ impl StripeConfig {
             && self.launch_coupon.is_none()
     }
 }
+/// The `studio_exec` MCP tool's Studio wiring: where Outer performs the
+/// agent program's `await studio.<name>(...)` calls, who may use it, and
+/// which runner container runs the program.
+///
+/// MERGE POINT with the SSO task: the allowlist and origin live here only
+/// until the merge. The SSO task replaces `studio_resource` above with a
+/// Studio config carrying its own origin plus allowed accounts; at that
+/// merge, delete `origin`/`accounts` here and connect
+/// [`StudioExecConfig::studio_allowed`] to the SSO config instead. Until
+/// then this struct reads `OUTER_STUDIO_ORIGIN` and `OUTER_STUDIO_ACCOUNTS`
+/// itself, and that function is the one check every `studio_exec` gate
+/// goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudioExecConfig {
+    /// `OUTER_STUDIO_ORIGIN` (e.g. `https://studio.outer.now`): Studio's
+    /// own origin. The MCP `Host` header Outer sends Studio carries this
+    /// host (the production endpoint is a bare loopback IP), and the
+    /// allowlist below is checked against it at the merge.
+    pub origin: Option<String>,
+    /// `OUTER_STUDIO_ACCOUNTS`: comma-separated Outer account ids allowed
+    /// into Studio, or `*` for everyone. Unset (or empty) means nobody.
+    pub accounts: StudioAllowlist,
+    /// `OUTER_STUDIO_ENDPOINT` (default: the origin): where Outer posts
+    /// the agent's Studio calls (`POST <endpoint>/agent`). Production is
+    /// `http://127.0.0.1:8092`.
+    pub endpoint: Option<String>,
+    /// `OUTER_STUDIO_SECRET`: the bearer Outer sends Studio
+    /// (`Authorization: Bearer`), the same value as Studio's
+    /// `STUDIO_SECRET`. At least 32 characters when set; unset leaves the
+    /// tool unconfigured.
+    pub secret: Option<String>,
+    /// `OUTER_RUNNER` (production `ws://172.30.93.2:8080`): the runner
+    /// container Outer dials per run. Unset leaves the tool unconfigured.
+    pub runner: Option<String>,
+}
+
+/// Who may use Studio through `studio_exec`: nobody, everybody, or a list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StudioAllowlist {
+    /// Unset (or empty): nobody.
+    #[default]
+    None,
+    /// `*`: every account.
+    All,
+    /// Exactly these Outer account ids.
+    Ids(Vec<String>),
+}
+
+impl StudioAllowlist {
+    fn allows(&self, account_id: &str) -> bool {
+        match self {
+            StudioAllowlist::None => false,
+            StudioAllowlist::All => true,
+            StudioAllowlist::Ids(ids) => ids.iter().any(|id| id == account_id),
+        }
+    }
+}
+
+impl StudioExecConfig {
+    /// Nothing set: the tool stays hidden (tests and localhost dev start here).
+    pub fn disabled() -> Self {
+        Self {
+            origin: None,
+            accounts: StudioAllowlist::None,
+            endpoint: None,
+            secret: None,
+            runner: None,
+        }
+    }
+
+    /// True when every piece `studio_exec` needs is present: the Studio
+    /// origin and endpoint, the shared secret, and the runner address.
+    /// Anything missing hides the tool (see `studio_visible`): a missing
+    /// runner never blocks Outer's boot.
+    pub fn configured(&self) -> bool {
+        self.origin.is_some()
+            && self.endpoint.is_some()
+            && self.secret.is_some()
+            && self.runner.is_some()
+    }
+
+    /// The one allowlist check every `studio_exec` gate goes through.
+    /// MERGE POINT: connect this to the SSO task's Studio config (which
+    /// owns the origin plus allowed accounts) and delete `origin` /
+    /// `accounts` here.
+    pub fn studio_allowed(&self, account_id: &str) -> bool {
+        self.accounts.allows(account_id)
+    }
+}
+
 /// After-live moderation crawl (spec §15.2). Parsed here — the only env
 /// reader — from `OUTER_CRAWL_*` plus `OUTER_MODERATION_BAD_HOSTS` and
 /// `OUTER_REPORTS_PER_HOUR`; owned by [`Config::crawl`], shared by the
@@ -392,6 +482,10 @@ pub struct Config {
     /// behaves byte for byte as today: `studio` is not a known scope and
     /// `/oauth/account` does not exist.
     pub studio_resource: Option<String>,
+    /// The `studio_exec` code-mode tool's Studio wiring (`OUTER_STUDIO_*`,
+    /// owned by [`StudioExecConfig`]). Unset pieces leave the tool hidden;
+    /// see [`StudioExecConfig::configured`].
+    pub studio_exec: StudioExecConfig,
     /// `OUTER_TOOL_WAIT_S` (default 50): cap on one awaited tool call.
     pub tool_wait: Duration,
     /// Log filter directives (`RUST_LOG`, default `info`).
@@ -753,6 +847,86 @@ impl Config {
                     None
                 }
             },
+        };
+        // The `studio_exec` wiring: origin, allowlist, endpoint, secret and
+        // runner. Every piece is optional on its own (an unset piece hides
+        // the tool instead of refusing boot); set pieces must parse.
+        let studio_origin = match get("OUTER_STUDIO_ORIGIN") {
+            None => None,
+            Some(raw) => match url::Url::parse(raw) {
+                Ok(url) if url.scheme() == "http" || url.scheme() == "https" => {
+                    Some(url.to_string())
+                }
+                _ => {
+                    problems.push(
+                        "OUTER_STUDIO_ORIGIN must be an absolute http(s) URL, e.g. https://studio.outer.now"
+                            .to_string(),
+                    );
+                    None
+                }
+            },
+        };
+        let studio_endpoint = match get("OUTER_STUDIO_ENDPOINT").or(get("OUTER_STUDIO_ORIGIN")) {
+            None => None,
+            Some(raw) => match url::Url::parse(raw) {
+                Ok(url) if url.scheme() == "http" || url.scheme() == "https" => {
+                    Some(url.to_string())
+                }
+                _ => {
+                    problems.push(
+                        "OUTER_STUDIO_ENDPOINT must be an absolute http(s) URL, e.g. http://127.0.0.1:8092"
+                            .to_string(),
+                    );
+                    None
+                }
+            },
+        };
+        let studio_secret = match get("OUTER_STUDIO_SECRET") {
+            None => None,
+            Some(raw) if raw.len() >= 32 => Some(raw.to_string()),
+            Some(_) => {
+                problems.push(
+                    "OUTER_STUDIO_SECRET must be at least 32 characters (the same value as Studio's STUDIO_SECRET)"
+                        .to_string(),
+                );
+                None
+            }
+        };
+        let studio_runner = match get("OUTER_RUNNER") {
+            None => None,
+            Some(raw) => match url::Url::parse(raw) {
+                Ok(url) if url.scheme() == "ws" || url.scheme() == "wss" => Some(url.to_string()),
+                _ => {
+                    problems.push(
+                        "OUTER_RUNNER must be an absolute ws(s) URL, e.g. ws://172.30.93.2:8080"
+                            .to_string(),
+                    );
+                    None
+                }
+            },
+        };
+        let studio_accounts = match get("OUTER_STUDIO_ACCOUNTS") {
+            None => StudioAllowlist::None,
+            Some(raw) if raw.trim() == "*" => StudioAllowlist::All,
+            Some(raw) => {
+                let ids = raw
+                    .split(',')
+                    .map(|part| part.trim().to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>();
+                if ids.is_empty() {
+                    StudioAllowlist::None
+                } else {
+                    StudioAllowlist::Ids(ids)
+                }
+            }
+        };
+        let studio_exec = StudioExecConfig {
+            origin: studio_origin,
+            accounts: studio_accounts,
+            endpoint: studio_endpoint,
+            secret: studio_secret,
+            runner: studio_runner,
         };
         let log_filter = get("RUST_LOG").unwrap_or("info").to_string();
         if let Err(err) = tracing_subscriber::EnvFilter::try_new(&log_filter) {
@@ -1165,6 +1339,7 @@ impl Config {
             oauth_access_ttl,
             oauth_refresh_ttl,
             studio_resource,
+            studio_exec,
             tool_wait,
             log_filter,
             stripe,
@@ -2392,6 +2567,79 @@ mod tests {
                 err.iter()
                     .any(|p| p.contains("both be set or both be empty")),
                 "half pair with {present} set must be refused: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn studio_exec_wiring_is_optional_and_validated() {
+        // Unset: the tool stays hidden, and nothing refuses boot.
+        let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
+        assert!(!cfg.studio_exec.configured());
+        assert!(!cfg.studio_exec.studio_allowed("anyone"));
+
+        // The full wiring: endpoint defaults to the origin.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_STUDIO_ORIGIN", "https://studio.outer.now"),
+            ("OUTER_STUDIO_ACCOUNTS", "a1, a2"),
+            ("OUTER_STUDIO_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("OUTER_RUNNER", "ws://172.30.93.2:8080"),
+        ]))
+        .unwrap();
+        let exec = &cfg.studio_exec;
+        assert!(exec.configured());
+        assert!(exec.studio_allowed("a1"));
+        assert!(exec.studio_allowed("a2"));
+        assert!(!exec.studio_allowed("a3"));
+        assert_eq!(exec.endpoint.as_deref(), Some("https://studio.outer.now/"));
+
+        // `*` allows everyone; an explicit endpoint wins over the origin.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_STUDIO_ORIGIN", "https://studio.outer.now"),
+            ("OUTER_STUDIO_ACCOUNTS", "*"),
+            ("OUTER_STUDIO_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("OUTER_STUDIO_ENDPOINT", "http://127.0.0.1:8092"),
+            ("OUTER_RUNNER", "ws://172.30.93.2:8080"),
+        ]))
+        .unwrap();
+        assert!(cfg.studio_exec.studio_allowed("anyone"));
+        assert_eq!(
+            cfg.studio_exec.endpoint.as_deref(),
+            Some("http://127.0.0.1:8092/")
+        );
+
+        // Wiring without an allowlist still hides the tool.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_STUDIO_ORIGIN", "https://studio.outer.now"),
+            ("OUTER_STUDIO_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("OUTER_RUNNER", "ws://172.30.93.2:8080"),
+        ]))
+        .unwrap();
+        assert!(cfg.studio_exec.configured());
+        assert!(!cfg.studio_exec.studio_allowed("a1"));
+
+        // Bad values refuse boot, naming the variable.
+        for (name, value) in [
+            ("OUTER_STUDIO_ORIGIN", "not a url"),
+            ("OUTER_STUDIO_ENDPOINT", "ftp://x/"),
+            ("OUTER_STUDIO_SECRET", "too-short"),
+            ("OUTER_RUNNER", "http://172.30.93.2:8080"),
+        ] {
+            let err = Config::from_vars(&vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_STUDIO_ORIGIN", "https://studio.outer.now"),
+                ("OUTER_STUDIO_ACCOUNTS", "*"),
+                ("OUTER_STUDIO_SECRET", "0123456789abcdef0123456789abcdef"),
+                ("OUTER_RUNNER", "ws://172.30.93.2:8080"),
+                (name, value),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.iter().any(|p| p.starts_with(name)),
+                "{name}={value:?} must be refused: {err:?}"
             );
         }
     }

@@ -10,7 +10,7 @@ use crate::mcp::tools::{
     data as data_inputs, domains as domain_inputs, drafts as draft_inputs,
     examples as examples_inputs, export as export_inputs, look as look_inputs,
     open_app as open_app_inputs, preview as preview_inputs, runtime as runtime_inputs,
-    secrets as secrets_inputs, NoArgs,
+    secrets as secrets_inputs, studio as studio_inputs, NoArgs,
 };
 
 /// Who may call the tool. `Public` tools run without a token; anything else
@@ -132,6 +132,16 @@ impl Hints {
         idempotent: false,
         open_world: true,
     };
+    /// Runs the agent's code against Studio: it changes another surface
+    /// (destructive, needs confirmation), every run applies again (not
+    /// idempotent), and the effect stays inside the account (closed
+    /// world).
+    const EXEC: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    };
     /// The fallback for a name this table doesn't know: clients must
     /// confirm, and it may reach the open web. The registry test refuses
     /// any unclassified tool, so this never ships.
@@ -189,6 +199,9 @@ pub fn hints_for(name: &str) -> Option<Hints> {
         // page leaves the account, destructive because the old hostname is
         // overwritten.
         "set_domain" => Hints::OVERWRITE_PUBLIC,
+        // Runs code against Studio (see above): destructive, not idempotent,
+        // closed world.
+        "studio_exec" => Hints::EXEC,
         // Ends access or data for good: the same call reaches the same end
         // state, so repeating it is a no-op.
         "revoke_access" | "delete_app" => Hints::DESTRUCTIVE,
@@ -649,6 +662,11 @@ pub fn registry() -> Vec<ToolDef> {
             "Add a ready feature to your app: {app, name} (+ optional wait). Commits the example's pages, nav, bindings and migrations in one change and deploys. Examples may need minimum dependency versions; a refusal names the package, the required and installed versions, and the package.json bump that fixes it.",
             Account, false,
         ),
+        tool::<studio_inputs::StudioExecInput>(
+            "studio_exec",
+            studio_inputs::DESCRIPTION,
+            Account, true,
+        ),
     ]
 }
 
@@ -659,7 +677,7 @@ mod tests {
     #[test]
     fn registry_shapes() {
         let tools = registry();
-        assert_eq!(tools.len(), 32);
+        assert_eq!(tools.len(), 33);
     }
 
     /// Claude Connectors review criteria (tool design): every tool name is
@@ -845,12 +863,16 @@ mod hint_tests {
                     | "rollback"
                     | "preview"
                     | "add_example"
+                    | "studio_exec"
             );
             assert_eq!(hints.destructive, destructive, "{}", tool.name);
-            // Untrusted tools return app content; they must never change state.
+            // Untrusted tools return app content; they must never change
+            // state — except `studio_exec`, which executes code against
+            // Studio (destructive by design) while its results still carry
+            // project text under the §8.4 notice.
             if tool.untrusted {
                 assert!(
-                    hints.read_only,
+                    hints.read_only || tool.name == "studio_exec",
                     "{} is untrusted but not read-only",
                     tool.name
                 );

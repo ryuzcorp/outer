@@ -299,6 +299,12 @@ fi
 ssh "$TARGET" mkdir -p /srv/outer
 scp deploy/compose.yaml deploy/handoff.sh deploy/firewall.sh deploy/firewall.nft \
     deploy/firewall.service "$TARGET:/srv/outer/"
+# studio_exec runner code (the compose `runner` service mounts it
+# read-only from /srv/outer/runner): two small files, uploaded every
+# release; the remote side restarts the service only when they (or the
+# compose service definition) changed.
+ssh "$TARGET" mkdir -p /srv/outer/runner
+scp apps/runner/index.js apps/runner/wrangler.json "$TARGET:/srv/outer/runner/"
 
 # Remote rollout. SHA is hex (validated above), so interpolating it into the
 # remote script is safe; the heredoc is otherwise quoted. FRESH_INSTALL is
@@ -349,6 +355,20 @@ install -d -m 0700 /run/edge-auth
 chown 0:0 /run/edge-auth
 chmod 0700 /run/edge-auth
 
+# studio_exec code runner (the compose `runner` service): restart only when
+# its code or service definition changed, and never block the rollout on
+# it — without the runner the tool just stays hidden and Outer starts
+# either way.
+runner_key="$(sha256sum /srv/outer/compose.yaml /srv/outer/runner/index.js /srv/outer/runner/wrangler.json 2>/dev/null | sha256sum | cut -d' ' -f1 || true)"
+if [[ "$runner_key" != "$(cat /srv/outer/runner.sha 2>/dev/null)" ]]; then
+    if docker compose --env-file /srv/outer/release.env \
+        -f /srv/outer/compose.yaml up -d runner; then
+        printf '%s\n' "$runner_key" > /srv/outer/runner.sha
+    else
+        echo "remote: warning: the runner failed to start; continuing without studio_exec (Outer starts either way)" >&2
+    fi
+fi
+
 source /srv/outer/handoff.sh
 # Lineage across the handoff needs no release-time step: the upload gate
 # adopts a pre-lineage bucket meta naming this host on every attempt
@@ -383,8 +403,13 @@ if [[ "$FRESH_INSTALL" == 1 ]]; then
     # wipe keeps, so starting before recording would boot the pre-wipe image
     # on the empty data dir.
     record_image "outer:$SHA"
+    # The runner first (a failed pull only warns), then the rest: a missing
+    # runner never blocks Outer's start.
     docker compose --env-file /srv/outer/release.env \
-        -f /srv/outer/compose.yaml up -d
+        -f /srv/outer/compose.yaml up -d runner || \
+        echo "remote: warning: the runner failed to start; continuing without studio_exec (Outer starts either way)" >&2
+    docker compose --env-file /srv/outer/release.env \
+        -f /srv/outer/compose.yaml up -d outer edge-connector
     wait_for_listening outer-outer-1 "outer:$SHA"
 else
     # Whatever fails below, the heartbeat must not outlive the release: abort

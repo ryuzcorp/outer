@@ -28,6 +28,7 @@ libc = "0.2"
 maud = "0.27.0"
 outer-guards = { path = "../outer-guards" }
 oxc_allocator = "0.155"
+oxc_diagnostics = "0.155"
 oxc_ast = "0.155"
 oxc_ast_visit = "0.155"
 oxc_parser = "0.155"
@@ -56,6 +57,7 @@ socket2 = "0.6"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.27"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

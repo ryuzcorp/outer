@@ -57,11 +57,24 @@ fn about_structured(ctx: &Ctx<'_>) -> Value {
         "plans": "Free: 2 apps, 40 code changes and 30 build minutes/day. Pro: 20 apps, 1,000 changes and 300 build minutes/day. See docs {topic: \"limits\"}.",
     })
 }
+/// The topics the caller may read: every guide plus `studio` for
+/// `studio_exec`-allowed callers only (contract C4).
+fn visible_topics(ctx: &Ctx<'_>) -> Vec<&'static str> {
+    let mut topics = docs::topic_list();
+    if super::studio::studio_visible(
+        &ctx.state.studio.config,
+        ctx.principal.as_ref().map(|p| p.account_id.as_str()),
+    ) {
+        topics.push("studio");
+    }
+    topics
+}
+
 pub async fn docs(input: DocsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let topic = input.topic.clone().map(|t| t.trim().to_ascii_lowercase());
     let Some(topic) = topic else {
         let mut structured = about_structured(ctx);
-        structured["topics"] = json!(docs::topic_list());
+        structured["topics"] = json!(visible_topics(ctx));
         return Ok(ok(
             format!(
                 "Outer hosts Ilha apps at https://<slug>.outer.now. OAuth sign-in is automatic (or get a key at {}/keys); create_app seeds an app, commit changes it. Pick a docs topic for more.",
@@ -70,6 +83,17 @@ pub async fn docs(input: DocsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
             structured,
         ));
     };
+    if topic == "studio"
+        && super::studio::studio_visible(
+            &ctx.state.studio.config,
+            ctx.principal.as_ref().map(|p| p.account_id.as_str()),
+        )
+    {
+        return Ok(ok(
+            "Outer guide: studio".to_string(),
+            json!({"topic": "studio", "markdown": docs::STUDIO_MARKDOWN}),
+        ));
+    }
     if let Some(markdown) = docs::get(&topic) {
         return Ok(ok(
             format!("Outer guide: {topic}"),
@@ -81,7 +105,7 @@ pub async fn docs(input: DocsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     }
     Err(ToolError::invalid_argument(format!(
         "unknown docs topic {topic:?}; omit topic for the overview, or pick one of: {}",
-        docs::topic_list().join(", ")
+        visible_topics(ctx).join(", ")
     )))
 }
 

@@ -17,5 +17,6 @@ export default defineMeta({
     "payments",
     "backups",
     "sandboxes",
+    "studio",
   ],
 });

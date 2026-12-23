@@ -34,6 +34,10 @@ const ignorePatterns = [
   "apps/website/public/**",
   "apps/website/brand-src/**",
   "apps/dashboard/public/**",
+  // The studio_exec runner (apps/runner) is a Cloudflare worker, not a
+  // workspace app: no package.json, no workspace deps. `vp` skips it; its
+  // contract is pinned by the Rust end-to-end test instead.
+  "apps/runner/**",
   // Studio build output: the committed frame bundle is generated
   // (regenerate with `bun ./build-frame.ts` in packages/areia), and
   // the embedded sample (regenerate with `bun ./build-sample.ts` in

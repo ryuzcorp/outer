@@ -25,6 +25,7 @@ pub(crate) mod open_app;
 pub(crate) mod preview;
 pub(crate) mod runtime;
 pub(crate) mod secrets;
+pub(crate) mod studio;
 
 use std::future::Future;
 use std::time::Duration;
@@ -1363,6 +1364,9 @@ async fn deploy_followup(
 /// Route one `tools/call` to its handler.
 pub async fn dispatch(tool: &str, args: Option<Value>, ctx: &Ctx<'_>) -> Result<Value, CallError> {
     match tool {
+        "studio_exec" => studio::studio_exec(parse_args(args)?, ctx)
+            .await
+            .map_err(CallError::from),
         "docs" => account::docs(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),

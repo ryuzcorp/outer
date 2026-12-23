@@ -144,6 +144,13 @@ pub fn topic_list() -> Vec<&'static str> {
         .collect()
 }
 
+/// The `studio` topic's Markdown, served only to `studio_exec`-allowed
+/// callers (see `super::tools::studio::studio_visible`). It stays out of
+/// `TOPICS` on purpose: the overview and the unknown-topic refusal list
+/// exactly `topic_list()`, so ordinary callers never see the name.
+pub const STUDIO_MARKDOWN: &str =
+    include_str!("../../../../apps/website/docs/agents/backend/studio.md");
+
 /// Split a `docs` topic into a `reference/` scope and optional entry: bare
 /// `coatx`/`ui-sdk` is the scope index, `coatx/<name>` one component page.
 /// Anything else is not a reference topic.

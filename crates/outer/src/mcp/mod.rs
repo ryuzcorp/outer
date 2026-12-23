@@ -91,6 +91,68 @@ impl AppLocks {
     }
 }
 
+/// `studio_exec` concurrency plus its Studio wiring (the tool itself lives
+/// in [`tools::studio`]). One run at a time per account, four overall:
+/// anything busier is refused retryably, never queued.
+#[derive(Clone)]
+pub struct StudioExec {
+    /// The Studio wiring from `OUTER_STUDIO_*` (see
+    /// [`crate::config::StudioExecConfig`]).
+    pub config: crate::config::StudioExecConfig,
+    caps: std::sync::Arc<StudioCaps>,
+}
+
+struct StudioCaps {
+    global: std::sync::Arc<tokio::sync::Semaphore>,
+    per_account: std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+}
+
+/// The permits one `studio_exec` run holds to the end. Dropping them frees
+/// the account and global slots.
+#[derive(Debug)]
+pub struct StudioPermits {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    _account: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl StudioExec {
+    /// Four runs overall, one per account.
+    pub fn new(config: crate::config::StudioExecConfig) -> Self {
+        Self {
+            config,
+            caps: std::sync::Arc::new(StudioCaps {
+                global: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+                per_account: std::sync::Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Hold one account slot and one global slot, or refuse with the
+    /// message the tool answers retryably. Never waits: a busy account
+    /// means the caller retried into a running run.
+    pub fn try_run(&self, account_id: &str) -> Result<StudioPermits, String> {
+        let slot = self
+            .caps
+            .per_account
+            .lock()
+            .expect("studio slots poisoned")
+            .entry(account_id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone();
+        let account = slot.try_acquire_owned().map_err(|_| {
+            "one studio run at a time per account; wait for it to finish, then try again"
+                .to_string()
+        })?;
+        let global = self.caps.global.clone().try_acquire_owned().map_err(|_| {
+            "Outer runs at most 4 studio runs at once; try again in a minute".to_string()
+        })?;
+        Ok(StudioPermits {
+            _global: global,
+            _account: account,
+        })
+    }
+}
+
 /// At most one rollback runs per app: `try_lock` fails fast with
 /// `rate_limited` instead of queueing another full build behind one.
 #[derive(Debug, Clone, Default)]
@@ -169,6 +231,8 @@ pub struct McpState {
     pub browser: Option<crate::browser::BrowserRender>,
     /// At most one rollback runs per app (fails fast otherwise).
     pub rollback_locks: RollbackLocks,
+    /// `studio_exec` wiring plus its run slots (see [`StudioExec`]).
+    pub studio: StudioExec,
     /// Stripe billing (spec §14.2) for the console plan card and the
     /// webhook. MCP refusals never touch it: they link the informational
     /// plans page instead of minting checkout links. `Disabled` on localhost
@@ -305,6 +369,7 @@ impl McpState {
             billing: crate::billing::BillingState::Disabled {
                 platform_base: "http://outer.localhost".to_string(),
             },
+            studio: StudioExec::new(crate::config::StudioExecConfig::disabled()),
             delete_cfg: crate::apps::delete::DeleteConfig {
                 data_dir: data_dir.clone(),
                 apps_domain: "outer.localhost".to_string(),
@@ -423,8 +488,18 @@ pub async fn mcp_handler(
                 Some(id) => id,
                 None => return StatusCode::ACCEPTED.into_response(),
             };
+            // `studio_exec` is absent for everyone but allowed accounts
+            // (contract C4): the listing, like the call, hides it.
+            let caller = resolve_caller(state, &headers).await;
             let tools: Vec<Value> = registry::registry()
                 .iter()
+                .filter(|t| {
+                    t.name != "studio_exec"
+                        || tools::studio::studio_visible(
+                            &state.studio.config,
+                            caller.as_ref().map(|c| c.account_id.as_str()),
+                        )
+                })
                 .map(|t| {
                     let mut entry = json!({
                         "name": t.name,
@@ -610,6 +685,16 @@ async fn handle_call(
     // tool runs. Anonymous callers see the same `tools/list` — only calling
     // a non-`Public` tool without a token answers 401.
     let caller = resolve_caller(state, headers).await;
+    // `studio_exec` hides like an unknown tool for everyone but allowed
+    // accounts (contract C4): the same `-32602`, the same text.
+    if name == "studio_exec"
+        && !tools::studio::studio_visible(
+            &state.studio.config,
+            caller.as_ref().map(|c| c.account_id.as_str()),
+        )
+    {
+        return rpc_error(Some(id), -32602, format!("unknown tool {name:?}"));
+    }
     // Owner activity (spec §7.8): any authenticated tool call stamps the
     // account, plus the touched app when the caller has a role on it. Runs
     // before the tool so a refused call still counts as activity, and never

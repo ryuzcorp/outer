@@ -13,7 +13,51 @@
 # project on the same host (deploy/noite.compose.yaml).
 name: outer
 
+# Internal networks (not host): the runner below is the only member. Outer
+# itself stays on `network_mode: host` and reaches it at 172.30.93.2.
+networks:
+  runner-net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.93.0/29
+
 services:
+  # Code runner for the `studio_exec` MCP tool (apps/runner on a Cello
+  # node): one WebSocket per run, one Durable Object each. Code mounts
+  # read-only from /srv/outer/runner (deploy/release.sh uploads it before
+  # the switch and restarts this service only when its files changed). The
+  # container is jailed like the spike it came from: read-only rootfs, no
+  # capabilities, no privileges, bounded memory/CPU/pids, and `internal`
+  # networking, so it reaches nothing — Outer dials in from the host.
+  # A missing or failed runner never blocks Outer's start: without it the
+  # tool just stays hidden.
+  runner:
+    image: ghcr.io/ryuzcorp/cello:0.8.0@sha256:9ae206b4dae43fb2290d88ccb8b50bf333afefe321b47470ffa9d113a75ff061
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1
+    pids_limit: 256
+    restart: unless-stopped
+    # No pull_policy: the image is remote (first install pulls it); a
+    # failed pull only warns in deploy/release.sh, never aborts the rollout.
+    command: ["dev", "/app", "--host", "0.0.0.0", "--port", "8080", "--no-watch", "--state", "/tmp/st"]
+    volumes:
+      - /srv/outer/runner:/app:ro
+    networks:
+      runner-net:
+        ipv4_address: 172.30.93.2
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
   outer:
     image: ${OUTER_IMAGE:?set OUTER_IMAGE in /srv/outer/release.env (deploy/release.sh writes it)}
     mem_limit: ${OUTER_MEM_LIMIT:-1g}
