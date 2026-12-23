@@ -27,7 +27,9 @@ export interface AudiencePeer {
  * evicted object loses its module state while hibernated sockets stay
  * open, so a security decision cannot live there. The token lives only
  * here — never in logs, errors, presence or messages to anyone — and a
- * 401 at Outer cuts the connection within about a minute. `alive: false`
+ * 401 at Outer cuts the connection within about a minute. What the token
+ * itself can do is narrow: read this account's id, name and plan, and end
+ * this one Outer session; it opens nothing at Outer's MCP. `alive: false`
  * stops hearing and telling even when closing the socket itself fails.
  */
 export interface SessionMark {
