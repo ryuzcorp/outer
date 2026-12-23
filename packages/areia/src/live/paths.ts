@@ -63,7 +63,7 @@ const WINDOWS_RESERVED = new Set([
 const PROTOTYPE_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
- * Code points no path, address, name or id may hold: backslash and colon
+ * Code points no path, address or id may hold: backslash and colon
  * (Windows separators), double quote, star, question, angle brackets and
  * pipe (Windows wildcards), and the invisible format characters with no
  * legitimate use in a path (soft hyphen, zero-width space, word joiner,
@@ -197,10 +197,23 @@ export const checkId = (id: string): string | null => {
   return null;
 };
 
-/** Why a display name is not allowed, or null when it is. */
+/**
+ * Why a display name is not allowed, or null when it is. Names are shown,
+ * never written to disk, so any printable characters do: paths, file names
+ * and ids keep the strict rule below. An export that turns a name into a
+ * file name sanitizes it there.
+ */
 export const checkName = (name: string): string | null => {
-  if (name.length === 0 || name.length > MAX_PATH_LENGTH || hasForbidden(name)) {
-    return "needs a name of at most 256 characters";
+  if (name.length === 0 || name.length > MAX_PATH_LENGTH) {
+    return "needs a printable name of at most 256 characters";
+  }
+
+  for (const char of name) {
+    const code = char.codePointAt(0) ?? 0;
+
+    if (code <= C0_END || (code >= C1_START && code <= C1_END)) {
+      return "needs a printable name of at most 256 characters";
+    }
   }
 
   return null;

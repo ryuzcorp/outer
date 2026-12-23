@@ -135,7 +135,7 @@
       "file": "posters/launch.tsx",
       "height": 1080,
       "id": "poster-launch",
-      "name": "Poster launch",
+      "name": "Poster: launch",
       "width": 1080,
       "x": 0,
       "y": 3060
@@ -145,7 +145,7 @@
       "file": "posters/harvest.tsx",
       "height": 1080,
       "id": "poster-harvest",
-      "name": "Poster harvest",
+      "name": "Poster: harvest",
       "width": 1080,
       "x": 1160,
       "y": 3060
@@ -155,7 +155,7 @@
       "file": "posters/eleven.tsx",
       "height": 1080,
       "id": "poster-eleven",
-      "name": "Poster eleven",
+      "name": "Poster: eleven",
       "width": 1080,
       "x": 2320,
       "y": 3060
@@ -165,7 +165,7 @@
       "file": "posters/fjord.tsx",
       "height": 1080,
       "id": "poster-fjord",
-      "name": "Poster fjord",
+      "name": "Poster: fjord",
       "width": 1080,
       "x": 3480,
       "y": 3060
@@ -175,7 +175,7 @@
       "file": "posters/rollback.tsx",
       "height": 1080,
       "id": "poster-rollback",
-      "name": "Poster rollback",
+      "name": "Poster: rollback",
       "width": 1080,
       "x": 4640,
       "y": 3060
@@ -185,7 +185,7 @@
       "file": "posters/kroner.tsx",
       "height": 1080,
       "id": "poster-kroner",
-      "name": "Poster kroner",
+      "name": "Poster: kroner",
       "width": 1080,
       "x": 5800,
       "y": 3060
@@ -195,7 +195,7 @@
       "file": "posters/night.tsx",
       "height": 1920,
       "id": "story-night",
-      "name": "Story night shift",
+      "name": "Story: night shift",
       "width": 1080,
       "x": 0,
       "y": 4260
@@ -205,7 +205,7 @@
       "file": "posters/deploys.tsx",
       "height": 1920,
       "id": "story-deploys",
-      "name": "Story deploys",
+      "name": "Story: deploys",
       "width": 1080,
       "x": 1160,
       "y": 4260
@@ -215,7 +215,7 @@
       "file": "posters/aurora.tsx",
       "height": 1920,
       "id": "story-aurora",
-      "name": "Story aurora",
+      "name": "Story: aurora",
       "width": 1080,
       "x": 2320,
       "y": 4260
@@ -225,7 +225,7 @@
       "file": "posters/quote.tsx",
       "height": 1920,
       "id": "story-quote",
-      "name": "Story quote",
+      "name": "Story: quote",
       "width": 1080,
       "x": 3480,
       "y": 4260
@@ -235,7 +235,7 @@
       "file": "posters/terminal.tsx",
       "height": 1920,
       "id": "story-terminal",
-      "name": "Story terminal",
+      "name": "Story: terminal",
       "width": 1080,
       "x": 4640,
       "y": 4260
@@ -245,7 +245,7 @@
       "file": "posters/ferry.tsx",
       "height": 1920,
       "id": "story-ferry",
-      "name": "Story ferry",
+      "name": "Story: ferry",
       "width": 1080,
       "x": 5800,
       "y": 4260
@@ -255,7 +255,7 @@
       "file": "motion/hero.tsx",
       "height": 1080,
       "id": "seq-hero",
-      "name": "Sequence morning",
+      "name": "Sequence: morning",
       "width": 1920,
       "x": 0,
       "y": 6300
@@ -265,7 +265,7 @@
       "file": "motion/deploy.tsx",
       "height": 1080,
       "id": "seq-deploy",
-      "name": "Sequence deploy",
+      "name": "Sequence: deploy",
       "width": 1920,
       "x": 2000,
       "y": 6300
@@ -275,7 +275,7 @@
       "file": "motion/countdown.tsx",
       "height": 1080,
       "id": "seq-countdown",
-      "name": "Sequence countdown",
+      "name": "Sequence: countdown",
       "width": 1920,
       "x": 4000,
       "y": 6300
@@ -285,7 +285,7 @@
       "file": "motion/cards.tsx",
       "height": 1080,
       "id": "seq-cards",
-      "name": "Sequence reasons",
+      "name": "Sequence: reasons",
       "width": 1920,
       "x": 6000,
       "y": 6300
@@ -295,7 +295,7 @@
       "file": "motion/shimmer.tsx",
       "height": 1080,
       "id": "seq-shimmer",
-      "name": "Sequence shimmer",
+      "name": "Sequence: shimmer",
       "width": 1920,
       "x": 8000,
       "y": 6300
@@ -305,7 +305,7 @@
       "file": "motion/prices.tsx",
       "height": 1080,
       "id": "seq-prices",
-      "name": "Sequence prices",
+      "name": "Sequence: prices",
       "width": 1920,
       "x": 10000,
       "y": 6300

@@ -3,7 +3,9 @@ import * as Y from "yjs";
 
 import {
   MAX_ARTBOARDS,
+  StudioClient,
   applyTextEdits,
+  checkName,
   checkProjectPath,
   decodeCaret,
   decodeUpdate,
@@ -296,6 +298,44 @@ test("the manifest caps count, names and geometry", () => {
   ]) {
     expect(() => parseManifest(JSON.stringify(manifest))).toThrow();
   }
+});
+
+test("display names hold any printable characters", () => {
+  // The person types the name: colons, slashes, quotes and emoji pass.
+  // Only paths, file names and ids keep the strict rule. The client and
+  // the room share this validator, so both sides agree.
+  for (const name of [
+    "Poster: launch",
+    "Story night/day one",
+    'Say "hi" & go <there>',
+    "Ærø å—❄",
+  ]) {
+    expect(checkName(name)).toBe(null);
+  }
+
+  // Empty, overlong and control characters refuse.
+  expect(checkName("")).not.toBe(null);
+  expect(checkName("n".repeat(257))).not.toBe(null);
+  expect(checkName("line\nbreak")).not.toBe(null);
+  expect(checkName(`del${String.fromCodePoint(127)}here`)).not.toBe(null);
+
+  // The manifest and the client's canvas ops take them too.
+  const named = {
+    artboards: [{ ...artboard("a"), name: "Poster: launch" }],
+    connections: [],
+  };
+
+  expect(() => parseManifest(JSON.stringify(named))).not.toThrow();
+
+  const client = new StudioClient("", "", "", "test");
+
+  const problem = client.submitAgentCanvasOps([
+    { file: "a.tsx", height: 100, id: "a", name: "Poster: launch", op: "add", width: 100 },
+  ]);
+
+  expect(problem).toBe(null);
+  expect(client.undoAgent()).toBe(true);
+  expect(client.undo()).toBe(false);
 });
 
 test("the checker still refuses text that stops parsing", () => {

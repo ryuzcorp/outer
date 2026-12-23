@@ -990,6 +990,18 @@ test("the MCP endpoint edits exactly, refuses safely, and retries idempotently",
   const canvas = await callTool(net, token, "get_canvas", {});
   expect(canvas.text).toContain('"a"');
 
+  // Display names hold any printable characters: the room shares the
+  // client's validator, so colons pass here and are sanitized only where
+  // a name becomes a file name.
+  const renamed = await callTool(net, token, "update_canvas", {
+    ops: [{ id: "a", name: "Poster: launch/day one", op: "rename" }],
+  });
+
+  expect(renamed.error).toBe(false);
+
+  const renamedCanvas = await callTool(net, token, "get_canvas", {});
+  expect(renamedCanvas.text).toContain("Poster: launch/day one");
+
   const pricingRead = await callTool(net, token, "read_artboard", {
     artboard: "a",
   });
