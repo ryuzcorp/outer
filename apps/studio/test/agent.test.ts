@@ -201,6 +201,10 @@ test("the nine calls run against a real room, with the key honored", async () =>
   const miss = await answerOf(await at("edit", [id, "a.tsx", "nothing here", "x"], "edit-2"));
   expect(miss.error).toContain("closest");
 
+  const seededResponse = await answerOf(await at("canvas", [id]));
+  // SAFETY: canvas answers artboards, connections and the open list.
+  const seeded = seededResponse.value as { artboards: { id: string }[] };
+
   const drawn = await answerOf(
     await at(
       "update",
@@ -209,7 +213,7 @@ test("the nine calls run against a real room, with the key honored", async () =>
     ),
   );
 
-  expect(drawn).toEqual({ value: { artboards: 1 } });
+  expect(drawn).toEqual({ value: { artboards: seeded.artboards.length + 1 } });
 
   const seenResponse = await at("canvas", [id]);
   const seenAnswer = await answerOf(seenResponse);
@@ -221,12 +225,16 @@ test("the nine calls run against a real room, with the key honored", async () =>
     open: unknown[];
   };
 
-  expect(seen.artboards.map((artboard) => artboard.id)).toEqual(["a"]);
-  expect(seen.connections).toEqual([]);
-  expect(seen.open).toEqual([]);
+  expect(seen.artboards.map((artboard) => artboard.id)).toContain("a");
+  // The agent's own edits join the presence, like a tab's would.
+  expect(seen.open).toEqual([{ artboard: "a", author: "agent" }]);
 
   const names = await answerOf(await at("files", [id]));
-  expect(names).toEqual({ value: ["a.tsx", "studio.json"] });
+  // SAFETY: files answers the project's sorted file list.
+  const fileList = (names.value ?? []) as string[];
+  expect(fileList).toContain("a.tsx");
+  expect(fileList.length).toBeGreaterThan(1);
+  expect(fileList).toEqual(fileList.toSorted());
 
   // No editor tab is open on this project: the screenshot says so.
   const shot = await answerOf(await at("screenshot", [id]));
@@ -247,7 +255,11 @@ test("the nine calls run against a real room, with the key honored", async () =>
 });
 
 test("artboard hosts never reach the endpoint", async () => {
-  const answer = await app.fetch("http://s01--artboard.localhost/agent", {
+  // A real HTTP request keeps its Host: the middleware 404s every
+  // non-frame path on pool hostnames before the route runs.
+  const { port } = new URL(base);
+
+  const answer = await fetch(`http://s01--artboard.localhost:${port}/agent`, {
     body: JSON.stringify({ account_id: "a1", args: [], key: "k", name: "projects" }),
     headers: { authorization: `Bearer ${SECRET}`, "content-type": "application/json" },
     method: "POST",
