@@ -52,7 +52,7 @@ export interface PresenceView {
 }
 
 export interface ClientEvents {
-  /** Fresh changes from someone else, with the files they touched. */
+  /** Fresh changes from someone else, with the files they touched (none when only the canvas changed). */
   readonly onRemote?: (files: readonly string[]) => void;
   /** A versioned update landed (join checkpoint or broadcast). */
   readonly onVersion?: (version: number) => void;
@@ -643,7 +643,9 @@ export class StudioClient {
       origin === this.localUndo ||
       origin === this.agentUndo;
 
-    if (!local && changed.length > 0) {
+    // Without a changed file it is the canvas: an artboard added, moved or
+    // resized by someone else.
+    if (!local) {
       try {
         this.events.onRemote?.(changed);
       } catch (error) {

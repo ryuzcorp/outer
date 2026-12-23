@@ -45,7 +45,7 @@ let pageA: Page;
 let pageB: Page;
 const problems: string[] = [];
 
-const base = (): string => `http://localhost:${PORT}`;
+const base = (): string => app.url;
 
 const serveOnly = async (): Promise<Served> => {
   const vp = path.join(root, "node_modules/.bin/vp");

@@ -100,6 +100,10 @@ const readHolder = async (lock: string): Promise<number | null> => {
  * Build the Vite+ app in `cwd` and serve the result, like production.
  * `extraEnv` tweaks the build environment: a key set to undefined drops
  * it, so a test can build without a token the ambient shell carries.
+ * `STUDIO_PREVIEW_URL` skips the build and serve entirely, running the
+ * file against a preview the operator started (one build, many runs);
+ * the address variable is the only fork, the tests themselves do not
+ * branch.
  */
 export const buildAndServe = async (
   cwd: string,
@@ -117,6 +121,13 @@ export const buildAndServe = async (
       ([key, value]) => value !== undefined && !dropped.has(key),
     ),
   );
+
+  const only = process.env["STUDIO_PREVIEW_URL"];
+
+  if (only !== undefined && only !== "") {
+    // eslint-disable-next-line no-empty-function -- the operator owns this preview: there is nothing to stop.
+    return { stop: () => {}, url: only.replace(/\/$/u, "") };
+  }
 
   const vp = path.join(cwd, "node_modules/.bin/vp");
   await withBuildLock(cwd, () => run(vp, ["build"], cwd, env));
