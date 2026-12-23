@@ -1,11 +1,10 @@
 import { index, integer, sqliteTable, text } from "void/schema-d1";
 
 /**
- * Studio projects, the browser cookie's idempotency keys, and the
- * sessions table the token cookie replaced. Sessions is unused: the
- * cookie holds Outer's token itself now, proved again on every use.
- * Migrations are additive, so the table stays until a later release
- * drops it; nothing reads or writes it anymore.
+ * Studio projects, and the sessions table the token cookie replaced.
+ * Sessions is unused: the cookie holds Outer's token itself now, proved
+ * again on every use. Migrations are additive, so the table stays until
+ * a later release drops it; nothing reads or writes it anymore.
  */
 export const sessions = sqliteTable(
   "sessions",
@@ -24,7 +23,7 @@ export const projects = sqliteTable(
   {
     accountId: text("account_id").notNull(),
     createdAt: integer("created_at").notNull(),
-    id: text("id").primaryKey().notNull(),
+    id: text("id").primaryKey(),
     name: text("name").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },

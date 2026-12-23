@@ -373,7 +373,7 @@ test("a full room stays far below the encoded bound", async () => {
   expect(project.needsCompaction).toBe(false);
 });
 
-test("MCP calls draw from the same project budget by cost", async () => {
+test("agent calls draw from the same project budget by cost", async () => {
   const store = new MemoryStore();
   const seen: number[] = [];
 
@@ -412,7 +412,7 @@ test("MCP calls draw from the same project budget by cost", async () => {
   ).rejects.toThrow(/retry shortly/u);
 });
 
-test("unknown calls are malformed and run nothing", async () => {
+test("unknown names throw and missing arguments name the signature, running nothing", async () => {
   let states = 0;
 
   const net: AgentNet = {
@@ -440,14 +440,18 @@ test("unknown calls are malformed and run nothing", async () => {
     createProject: () => Promise.resolve({ id: "p", name: "P", updatedAt: 0 }),
   };
 
-  // Unknown names and missing arguments refuse before any room is
-  // touched: the route answers 400, and the state below would count a
-  // read. Unknown names throw synchronously, so both ride a promise.
+  // Unknown names throw before any room is touched, which the route
+  // answers 400; missing arguments answer 200 with the signature, and
+  // the state below would count a read either way. Unknown names throw
+  // synchronously, so both ride a promise.
   const refused = (name: string, args: JsonValue): Promise<AgentAnswer> =>
     Promise.resolve().then(() => handleAgent(net, name, args, "key-1"));
 
   await expect(refused("nope", ["ghost"])).rejects.toThrow("malformed");
-  await expect(refused("canvas", [])).rejects.toThrow("malformed");
+
+  const missing = await refused("canvas", []);
+
+  expect(missing).toEqual({ error: "studio.canvas takes (project): Missing key at [0]" });
   expect(states).toBe(0);
 });
 

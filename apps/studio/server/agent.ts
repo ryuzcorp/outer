@@ -1,11 +1,11 @@
-import { parseManifest } from "areia/live";
+import { LiveError, parseManifest } from "areia/live";
 import type { Artboard, ArtboardConnection, CanvasOp, JsonValue, Selection } from "areia/live";
 import { Schema } from "effect";
 
 import { MAX_CANVAS_OPS, MAX_FILE_SIZE } from "./live/limits.ts";
 import type { ShotAnswer } from "./live/project.ts";
 import { cappedText } from "areia/live";
-import { cleanProjectName } from "./projects.ts";
+import { ProjectCreateError, cleanProjectName } from "./projects.ts";
 
 /**
  * The agent endpoint's operations: structured values in, structured
@@ -66,11 +66,11 @@ export interface AgentNet {
     name: string,
     call: { key: string; file: string; text: string },
   ) => Promise<{ version: number; text: string }>;
-  /** Agent canvas ops as one transaction. */
+  /** Agent canvas ops as one transaction, answering the artboard count. */
   readonly editCanvas: (
     name: string,
     call: { key: string; ops: readonly CanvasOp[] },
-  ) => Promise<{ version: number; text: string }>;
+  ) => Promise<{ artboards: number; version: number; text: string }>;
   /** One screenshot round trip: whose tab answered, and its PNG if real. */
   readonly shot: (name: string) => Promise<ShotAnswer>;
 }
@@ -129,14 +129,6 @@ const RemoveOp = Schema.Struct({
 const CanvasOpSchema = Schema.Union([AddOp, MoveOp, ResizeOp, RenameOp, RemoveOp]);
 const UpdateArgs = Schema.Tuple([ProjectId, Schema.Array(CanvasOpSchema)]);
 
-const decodeProject = Schema.decodeUnknownSync(ProjectArgs);
-const decodeArgsList = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown));
-const decodeName = Schema.decodeUnknownSync(NameArgs);
-const decodeRead = Schema.decodeUnknownSync(ReadArgs);
-const decodeWrite = Schema.decodeUnknownSync(WriteArgs);
-const decodeEdit = Schema.decodeUnknownSync(EditArgs);
-const decodeUpdate = Schema.decodeUnknownSync(UpdateArgs);
-
 /** The canvas value before it becomes plain JSON on the wire. */
 interface CanvasWire {
   readonly artboards: readonly Artboard[];
@@ -189,7 +181,32 @@ const unknownProject = (project: string): AgentAnswer => ({
   error: `unknown project ${project}`,
 });
 
-const projects = async (net: AgentNet): Promise<AgentAnswer> => {
+/** The schema's complaint on one line, so a program mistake reads as one sentence. */
+const shortReason = (message: string): string =>
+  message
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join(" ")
+    .slice(0, 200);
+
+/**
+ * One operation: its signature, its args, and its run. The run trusts
+ * the decode: every cast below names the shape the schema just proved.
+ */
+interface AgentOperation {
+  /** `studio.read takes (project, file)`: names the call in every mistake answer. */
+  readonly signature: string;
+  readonly decode: (args: JsonValue) => readonly unknown[];
+  /** Index of the project id in the decoded args; null when the call names none. */
+  readonly projectIndex: number | null;
+  readonly run: (net: AgentNet, args: readonly unknown[], key: string) => Promise<AgentAnswer>;
+}
+
+// SAFETY: the table's decode proved this exact tuple shape in handleAgent just below.
+const asTuple = <T extends readonly unknown[]>(args: readonly unknown[]): T => args as T;
+
+const runProjects = async (net: AgentNet): Promise<AgentAnswer> => {
   const listed = await net.listProjects();
 
   return {
@@ -201,15 +218,12 @@ const projects = async (net: AgentNet): Promise<AgentAnswer> => {
   };
 };
 
-const createProject = async (net: AgentNet, args: JsonValue, key: string): Promise<AgentAnswer> => {
-  let name: string;
-
-  try {
-    [name] = decodeName(args);
-  } catch {
-    throw new Error("malformed");
-  }
-
+const runCreateProject = async (
+  net: AgentNet,
+  args: readonly unknown[],
+  key: string,
+): Promise<AgentAnswer> => {
+  const [name] = asTuple<readonly [string]>(args);
   const cleaned = cleanProjectName({ name });
 
   if (cleaned === null) {
@@ -221,30 +235,20 @@ const createProject = async (net: AgentNet, args: JsonValue, key: string): Promi
 
     return { value: { id: project.id, name: project.name } };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : "the project was rejected" };
-  }
-};
-
-const canvas = async (net: AgentNet, args: JsonValue): Promise<AgentAnswer> => {
-  let project: string;
-
-  try {
-    [project] = decodeProject(args);
-  } catch {
-    throw new Error("malformed");
-  }
-
-  let state: AgentState;
-
-  try {
-    state = await net.state(project);
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      return unknownProject(project);
+    // Past the cap is a domain refusal the agent can act on; anything
+    // else (a seed that never landed, D1 trouble) is unexpected and
+    // rides up to the route's 503, so Outer retries with the same key.
+    if (error instanceof ProjectCreateError && error.status === 403) {
+      return { error: error.message };
     }
 
     throw error;
   }
+};
+
+const runCanvas = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
+  const [project] = asTuple<readonly [string]>(args);
+  const state = await net.state(project);
 
   let manifest;
 
@@ -267,50 +271,16 @@ const canvas = async (net: AgentNet, args: JsonValue): Promise<AgentAnswer> => {
   };
 };
 
-const files = async (net: AgentNet, args: JsonValue): Promise<AgentAnswer> => {
-  let project: string;
+const runFiles = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
+  const [project] = asTuple<readonly [string]>(args);
+  const state = await net.state(project);
 
-  try {
-    [project] = decodeProject(args);
-  } catch {
-    throw new Error("malformed");
-  }
-
-  try {
-    const state = await net.state(project);
-
-    return { value: Object.keys(state.files).toSorted() };
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      return unknownProject(project);
-    }
-
-    throw error;
-  }
+  return { value: Object.keys(state.files).toSorted() };
 };
 
-const read = async (net: AgentNet, args: JsonValue): Promise<AgentAnswer> => {
-  let project: string;
-  let file: string;
-
-  try {
-    [project, file] = decodeRead(args);
-  } catch {
-    throw new Error("malformed");
-  }
-
-  let state: AgentState;
-
-  try {
-    state = await net.state(project);
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      return unknownProject(project);
-    }
-
-    throw error;
-  }
-
+const runRead = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
+  const [project, file] = asTuple<readonly [string, string]>(args);
+  const state = await net.state(project);
   const source = state.files[file];
 
   if (source === undefined) {
@@ -320,29 +290,23 @@ const read = async (net: AgentNet, args: JsonValue): Promise<AgentAnswer> => {
   return { value: source };
 };
 
-const write = async (net: AgentNet, args: JsonValue, key: string): Promise<AgentAnswer> => {
-  let project: string;
-  let file: string;
-  let text: string;
-
-  try {
-    [project, file, text] = decodeWrite(args);
-  } catch {
-    throw new Error("malformed");
-  }
+const runWrite = async (
+  net: AgentNet,
+  args: readonly unknown[],
+  key: string,
+): Promise<AgentAnswer> => {
+  const [project, file, text] = asTuple<readonly [string, string, string]>(args);
 
   try {
     await net.createFile(project, { file, key, text });
 
     return { value: { file } };
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      return unknownProject(project);
-    }
-
-    // Errors cross the room action boundary as plain Errors, so match the
-    // message instead of the class: these strings are this module's own
-    // contract with the project layer.
+    // Errors cross the room action boundary as plain Errors, so match
+    // the message: this string is this module's own contract with the
+    // project layer. Other LiveErrors are domain refusals (an edit that
+    // stops parsing) and answer 200; anything else is unexpected and
+    // rides up to 503.
     if (error instanceof Error && error.message.includes("already exists")) {
       const state = await net.state(project);
       const current = state.files[file] ?? "";
@@ -352,34 +316,21 @@ const write = async (net: AgentNet, args: JsonValue, key: string): Promise<Agent
       };
     }
 
-    return { error: error instanceof Error ? error.message : "the file was rejected" };
-  }
-};
-
-const edit = async (net: AgentNet, args: JsonValue, key: string): Promise<AgentAnswer> => {
-  let project: string;
-  let file: string;
-  let old: string;
-  let next: string;
-
-  try {
-    [project, file, old, next] = decodeEdit(args);
-  } catch {
-    throw new Error("malformed");
-  }
-
-  let state: AgentState;
-
-  try {
-    state = await net.state(project);
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      return unknownProject(project);
+    if (error instanceof LiveError) {
+      return { error: error.message };
     }
 
     throw error;
   }
+};
 
+const runEdit = async (
+  net: AgentNet,
+  args: readonly unknown[],
+  key: string,
+): Promise<AgentAnswer> => {
+  const [project, file, old, next] = asTuple<readonly [string, string, string, string]>(args);
+  const state = await net.state(project);
   const current = state.files[file];
 
   if (current === undefined) {
@@ -397,19 +348,20 @@ const edit = async (net: AgentNet, args: JsonValue, key: string): Promise<AgentA
       };
     }
 
-    return { error: error instanceof Error ? error.message : "the edit was rejected" };
+    if (error instanceof LiveError) {
+      return { error: error.message };
+    }
+
+    throw error;
   }
 };
 
-const update = async (net: AgentNet, args: JsonValue, key: string): Promise<AgentAnswer> => {
-  let project: string;
-  let ops: readonly CanvasOp[];
-
-  try {
-    [project, ops] = decodeUpdate(args);
-  } catch {
-    throw new Error("malformed");
-  }
+const runUpdate = async (
+  net: AgentNet,
+  args: readonly unknown[],
+  key: string,
+): Promise<AgentAnswer> => {
+  const [project, ops] = asTuple<readonly [string, readonly CanvasOp[]]>(args);
 
   if (ops.length === 0) {
     return { error: "ops is required: at least one add, move, resize, rename or remove" };
@@ -420,46 +372,23 @@ const update = async (net: AgentNet, args: JsonValue, key: string): Promise<Agen
   }
 
   try {
-    await net.editCanvas(project, { key, ops });
+    const adopted = await net.editCanvas(project, { key, ops });
+
+    return { value: { artboards: adopted.artboards } };
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      return unknownProject(project);
-    }
-
-    return { error: error instanceof Error ? error.message : "the canvas change was rejected" };
-  }
-
-  // The canvas call answers prose; the count comes from the canvas
-  // itself, which a successful batch always leaves parseable.
-  try {
-    const state = await net.state(project);
-
-    return { value: { artboards: parseManifest(state.canvas).artboards.length } };
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "the canvas is broken" };
-  }
-};
-
-const screenshot = async (net: AgentNet, args: JsonValue): Promise<AgentAnswer> => {
-  let project: string;
-
-  try {
-    [project] = decodeProject(args);
-  } catch {
-    throw new Error("malformed");
-  }
-
-  let state: AgentState;
-
-  try {
-    state = await net.state(project);
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      return unknownProject(project);
+    // A refused batch (a ghost artboard, a file that stops parsing)
+    // answers 200; anything unexpected rides up to 503.
+    if (error instanceof LiveError) {
+      return { error: error.message };
     }
 
     throw error;
   }
+};
+
+const runScreenshot = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
+  const [project] = asTuple<readonly [string]>(args);
+  const state = await net.state(project);
 
   if (!state.presence.some((item) => item.presence.shots)) {
     return {
@@ -477,103 +406,128 @@ const screenshot = async (net: AgentNet, args: JsonValue): Promise<AgentAnswer> 
   return { value: { missing, png } };
 };
 
-/** The read-only calls: nothing here writes, so no key rides along. */
-const readCall = (net: AgentNet, name: string, args: JsonValue): Promise<AgentAnswer> => {
-  switch (name) {
-    case "projects": {
-      try {
-        if (decodeArgsList(args).length !== 0) {
-          throw new Error("malformed");
-        }
-      } catch {
-        throw new Error("malformed");
+/**
+ * A tuple decoder naming JSON values: the schema proves the shape, the
+ * wrapper names the return the table's `decode` slot expects.
+ */
+const decoding =
+  <S extends Schema.ConstraintDecoder<unknown>>(schema: S) =>
+  (args: JsonValue): S["Type"] =>
+    Schema.decodeUnknownSync(schema)(args);
+
+/** Every call the endpoint answers: nine names, one table. */
+const operations = {
+  canvas: {
+    decode: decoding(ProjectArgs),
+    projectIndex: 0,
+    run: runCanvas,
+    signature: "studio.canvas takes (project)",
+  },
+  createProject: {
+    decode: decoding(NameArgs),
+    projectIndex: null,
+    run: runCreateProject,
+    signature: "studio.createProject takes (name)",
+  },
+  edit: {
+    decode: decoding(EditArgs),
+    projectIndex: 0,
+    run: runEdit,
+    signature: "studio.edit takes (project, file, old, new)",
+  },
+  files: {
+    decode: decoding(ProjectArgs),
+    projectIndex: 0,
+    run: runFiles,
+    signature: "studio.files takes (project)",
+  },
+  projects: {
+    decode: (args) => {
+      const list = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(args);
+
+      if (list.length !== 0) {
+        throw new Error("Expected no arguments");
       }
 
-      return projects(net);
-    }
+      return list;
+    },
+    projectIndex: null,
+    run: (net: AgentNet) => runProjects(net),
+    signature: "studio.projects takes ()",
+  },
+  read: {
+    decode: decoding(ReadArgs),
+    projectIndex: 0,
+    run: runRead,
+    signature: "studio.read takes (project, file)",
+  },
+  screenshot: {
+    decode: decoding(ProjectArgs),
+    projectIndex: 0,
+    run: runScreenshot,
+    signature: "studio.screenshot takes (project)",
+  },
+  update: {
+    decode: decoding(UpdateArgs),
+    projectIndex: 0,
+    run: runUpdate,
+    signature: "studio.update takes (project, ops)",
+  },
+  write: {
+    decode: decoding(WriteArgs),
+    projectIndex: 0,
+    run: runWrite,
+    signature: "studio.write takes (project, file, text)",
+  },
+} satisfies Record<string, AgentOperation>;
 
-    case "canvas": {
-      return canvas(net, args);
-    }
-
-    case "files": {
-      return files(net, args);
-    }
-
-    case "read": {
-      return read(net, args);
-    }
-
-    case "screenshot": {
-      return screenshot(net, args);
-    }
-
-    default: {
-      throw new Error("malformed");
-    }
-  }
-};
-
-/** The writing calls: the key makes every one safe to retry. */
-const writeCall = (
-  net: AgentNet,
-  name: string,
-  args: JsonValue,
-  key: string,
-): Promise<AgentAnswer> => {
-  switch (name) {
-    case "createProject": {
-      return createProject(net, args, key);
-    }
-
-    case "write": {
-      return write(net, args, key);
-    }
-
-    case "edit": {
-      return edit(net, args, key);
-    }
-
-    case "update": {
-      return update(net, args, key);
-    }
-
-    default: {
-      throw new Error("malformed");
-    }
-  }
-};
+/** True when the program named a call the endpoint answers. */
+const isOperationName = (name: string): name is keyof typeof operations =>
+  Object.hasOwn(operations, name);
 
 /**
- * Run one agent call for an already proved caller: every canvas call
- * names its project, anything else answers unknown. Throws on malformed
- * args, which the route answers as a 400; every domain refusal is a
- * 200 error the agent can act on.
+ * Run one agent call for an already proved caller. A program mistake —
+ * a missing argument, a wrong type, an unknown op — answers 200 with
+ * the signature and the reason, so Outer can hand it back to the
+ * program; only a broken envelope or an unknown name throws, which the
+ * route answers as a 400. Anything unexpected (D1 down, the room gone)
+ * propagates, which the route answers as a 503 with the same key safe
+ * to retry.
  */
-export const handleAgent = (
+export const handleAgent = async (
   net: AgentNet,
   name: string,
   args: JsonValue,
   key: string,
 ): Promise<AgentAnswer> => {
-  switch (name) {
-    case "projects":
-    case "canvas":
-    case "files":
-    case "read":
-    case "screenshot": {
-      return readCall(net, name, args);
+  if (!isOperationName(name)) {
+    throw new Error("malformed");
+  }
+
+  const operation = operations[name];
+
+  let decoded: readonly unknown[];
+
+  try {
+    decoded = operation.decode(args);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    return { error: `${operation.signature}: ${shortReason(message)}` };
+  }
+
+  try {
+    return await operation.run(net, decoded, key);
+  } catch (error) {
+    // The project resolves here, in the one place: the first argument
+    // names it, except the two calls that name none. The room and the
+    // route's guard both refuse a foreign id with this message.
+    if (error instanceof Error && error.message.startsWith("unknown project")) {
+      const index = operation.projectIndex;
+
+      return unknownProject(index === null ? "none" : String(decoded[index]));
     }
 
-    case "createProject":
-    case "write":
-    case "edit":
-    case "update": {
-      return writeCall(net, name, args, key);
-    }
-
-    default: {
-      throw new Error("malformed");
-    }
+    throw error;
   }
 };

@@ -74,7 +74,7 @@ hosts. A change to the Noite contract adds or extends the matching
 `#[ignore]`d probe under `crates/outer/tests/noite_*.rs` plus its `e2e/`
 fixture first, then the adapter.
 
-## Outer Studio (undeployed)
+## Outer Studio
 
 Imported from Areia `aeb7762` as `apps/studio` (app `outer-studio`) plus
 `packages/areia`. Layout: `apps/studio/editor/` (browser editor) and
@@ -106,7 +106,7 @@ users: `apps/studio/README.md`.
 | `crates/outer/src/http/` | Axum router: operator probes on the platform host, console on the platform host, app proxy fallback (forwards to Noite's loopback edge) for app hosts |
 | `crates/outer/src/store/` | `Store` (R2 over S3, or in-memory) and the SQLite snapshot to the bucket |
 | `crates/outer/src/platform/` | The Noite adapter: `/api/v1` client, commits/deploys/data, `platform/git/` (each app's repo: a bucket WAL (tip bundle + `MANIFEST.json`) and worktree-free commits), edge authorization + connector, publish gate, policy/usage/observe adapters. Rows without a Noite project id are refused by platform dispatch |
-| `apps/studio/`, `packages/areia/` | Outer Studio (undeployed): the Ilha component editor and the `areia` model package (see "Outer Studio" above and `apps/studio/README.md`) |
+| `apps/studio/`, `packages/areia/` | Outer Studio: the Ilha component editor and the `areia` model package (see "Outer Studio" above and `apps/studio/README.md`) |
 | `e2e/noite-*.compose.yml`, `e2e/noite-*.sh`, `crates/outer/tests/noite_*.rs` | Cloud Noite contract fixtures and `#[ignore]`d live probes (see "Noite cloud contract gates" above) |
 | `deploy/noite.compose.yaml` | The co-located full Noite Managed Cloud instance (cloud profile, public platform hosts through the host Tunnel, loopback service API) pinned for prod; `deploy/compose.yaml` is Outer + the non-root edge connector |
 ## Rules

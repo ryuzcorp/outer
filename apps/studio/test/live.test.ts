@@ -1100,7 +1100,12 @@ test("the protocol rejects garbage with a reason", () => {
 
 const agentNet = (pool: LivePool): AgentNet => ({
   createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
-  editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
+  editCanvas: (name, call) =>
+    pool.agentCanvas(name, call).then(({ project, text, version }) => ({
+      artboards: project.manifest().artboards.length,
+      text,
+      version,
+    })),
   editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
   shot: () => Promise.resolve({ missing: [], png: null, provider: "" }),
   state: async (name) => {
@@ -1273,13 +1278,13 @@ test("the agent endpoint edits exactly, refuses safely, and retries idempotently
 
   // Another account's project and a missing one answer unknown at the
   // route, where ownership is proved; this layer only names the project.
-  // A call without its project is malformed, as is an unknown name: the
-  // route answers 400. Unknown names throw synchronously, so every
-  // refusal below rides a promise either way.
+  // A call without its project answers 200 with the signature; only an
+  // unknown name throws, which the route answers 400. Unknown names throw
+  // synchronously, so the refusal below rides a promise either way.
   const refused = (name: string, args: JsonValue): Promise<AgentAnswer> =>
     Promise.resolve().then(() => callAgent(net, name, args));
 
-  await expect(refused("canvas", [])).rejects.toThrow("malformed");
+  expect(errorOf(await refused("canvas", []))).toContain("studio.canvas takes (project)");
   await expect(refused("teleport", ["mcp"])).rejects.toThrow("malformed");
 });
 
@@ -1288,13 +1293,13 @@ test("the agent endpoint caps its string arguments at decode", async () => {
   const net = agentNet(pool);
 
   // A replacement past the file bound refuses at the schema, before the
-  // room ever sees it.
-  await expect(callAgent(net, "write", ["mcp", "big.tsx", "x".repeat(300_000)])).rejects.toThrow(
-    "malformed",
+  // room ever sees it, with the signature and the reason.
+  expect(errorOf(await callAgent(net, "write", ["mcp", "big.tsx", "x".repeat(300_000)]))).toContain(
+    "studio.write takes (project, file, text)",
   );
 
-  await expect(callAgent(net, "read", ["mcp", `a${"a".repeat(300)}.tsx`])).rejects.toThrow(
-    "malformed",
+  expect(errorOf(await callAgent(net, "read", ["mcp", `a${"a".repeat(300)}.tsx`]))).toContain(
+    "studio.read takes (project, file)",
   );
 });
 
@@ -1312,7 +1317,12 @@ test("the screenshot answers PNG and missing artboards, the canvas its open tabs
 
   const named: AgentNet = {
     createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
-    editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
+    editCanvas: (name, call) =>
+      pool.agentCanvas(name, call).then(({ project, text, version }) => ({
+        artboards: project.manifest().artboards.length,
+        text,
+        version,
+      })),
     editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
     shot: () => Promise.resolve({ missing: ["ghost"], png: png1x1, provider: "c1" }),
     state: () => {

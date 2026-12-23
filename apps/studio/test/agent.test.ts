@@ -1,7 +1,7 @@
 /**
  * Outer's agent endpoint against a built worker: the secret gates every
- * call, malformed calls are 400, unknown projects answer unknown, and
- * the nine calls run against a real room. Per-account call counting is
+ * call, broken envelopes are 400, program mistakes are 200 with the
+ * signature, and the nine calls run against a real room. Per-account call counting is
  * pinned at the unit level; artboard hosts never reach the endpoint.
  */
 import path from "node:path";
@@ -110,11 +110,28 @@ test("without a secret the endpoint does not exist, with a wrong one it refuses"
   const none = await call({ account_id: "a1", args: [], key: "k", name: "projects" }, null);
   expect(none.status).toBe(401);
 
+  // A cookie but no secret is still 401: browsers cannot use this endpoint.
+  const cookie = await fetch(`${base}/agent`, {
+    body: JSON.stringify({ account_id: "a1", args: [], key: "k", name: "projects" }),
+    headers: { "content-type": "application/json", cookie: "studio_session=fake" },
+    method: "POST",
+  });
+
+  expect(cookie.status).toBe(401);
+
   const wrong = await call({ account_id: "a1", args: [], key: "k", name: "projects" }, "wrong");
   expect(wrong.status).toBe(401);
+
+  // Same length or not: only the exact secret opens the endpoint.
+  const sameLength = await call(
+    { account_id: "a1", args: [], key: "k", name: "projects" },
+    "w".repeat(SECRET.length),
+  );
+
+  expect(sameLength.status).toBe(401);
 });
 
-test("malformed calls are 400, unknown names too", async () => {
+test("broken envelopes are 400, program mistakes are 200 with the signature", async () => {
   const malformed: JsonValue[] = [
     {},
     { account_id: "a1", args: [], name: "projects" },
@@ -132,6 +149,45 @@ test("malformed calls are 400, unknown names too", async () => {
   const unknown = await call({ account_id: "a1", args: ["x"], key: "k", name: "teleport" });
 
   expect(unknown.status).toBe(400);
+  expect(await answerOf(unknown)).toEqual({ error: "the call is malformed" });
+
+  // A program mistake is the program's to fix: 200, the signature, the reason.
+  const missing = await call({ account_id: "a1", args: ["only-project"], key: "k", name: "read" });
+
+  expect(missing.status).toBe(200);
+  expect(await answerOf(missing)).toEqual({
+    error: "studio.read takes (project, file): Missing key at [1]",
+  });
+
+  const wrongType = await call({
+    account_id: "a1",
+    args: ["p000000000000001", "a.tsx", 42],
+    key: "k",
+    name: "write",
+  });
+
+  expect(wrongType.status).toBe(200);
+  expect(await answerOf(wrongType)).toEqual({
+    error: "studio.write takes (project, file, text): Expected string at [2]",
+  });
+
+  const unknownOp = await call({
+    account_id: "a1",
+    args: ["p000000000000001", [{ op: "frobnicate" }]],
+    key: "k",
+    name: "update",
+  });
+
+  expect(unknownOp.status).toBe(200);
+  const opAnswer = await answerOf(unknownOp);
+  expect(opAnswer.error ?? "").toContain("studio.update takes (project, ops)");
+
+  const extra = await call({ account_id: "a1", args: ["x"], key: "k", name: "projects" });
+
+  expect(extra.status).toBe(200);
+  expect(await answerOf(extra)).toEqual({
+    error: "studio.projects takes (): Expected no arguments",
+  });
 });
 
 test("the nine calls run against a real room, with the key honored", async () => {
@@ -252,6 +308,83 @@ test("the nine calls run against a real room, with the key honored", async () =>
   );
 
   expect(malformed).toEqual({ error: "unknown project -agent-limits-" });
+});
+
+test("every write honors its key, even raced", async () => {
+  // Two creates racing on one key: one project, both callers its id.
+  const [first, second] = await Promise.all([
+    call({ account_id: "a1", args: ["Keyed"], key: "race-key", name: "createProject" }),
+    call({ account_id: "a1", args: ["Other name"], key: "race-key", name: "createProject" }),
+  ]);
+
+  expect(first.status).toBe(200);
+  expect(second.status).toBe(200);
+
+  const firstAnswer = await answerOf(first);
+  const secondAnswer = await answerOf(second);
+  // SAFETY: createProject answers the new project's id and name.
+  const firstId = firstAnswer.value as { id: string; name: string };
+  // SAFETY: createProject answers the new project's id and name.
+  const secondId = secondAnswer.value as { id: string; name: string };
+
+  expect(firstId).toEqual(secondId);
+
+  const listedAnswer = await answerOf(
+    await call({ account_id: "a1", args: [], key: "race-list", name: "projects" }),
+  );
+
+  // SAFETY: projects answers the id list.
+  const listed = listedAnswer.value as { id: string }[];
+
+  expect(listed.filter((entry) => entry.id === firstId.id)).toHaveLength(1);
+
+  const at = (name: string, args: JsonValue, key: string): Promise<Response> =>
+    call({ account_id: "a1", args, key, name });
+
+  // Write, edit and update replay the first answer instead of applying twice.
+  const written = await answerOf(await at("write", [firstId.id, "k.txt", "one\n"], "write-key"));
+  expect(written).toEqual({ value: { file: "k.txt" } });
+
+  const rewritten = await answerOf(await at("write", [firstId.id, "k.txt", "one\n"], "write-key"));
+  expect(rewritten).toEqual({ value: { file: "k.txt" } });
+  expect(await answerOf(await at("read", [firstId.id, "k.txt"], "read-1"))).toEqual({
+    value: "one\n",
+  });
+
+  const edited = await answerOf(
+    await at("edit", [firstId.id, "k.txt", "one\n", "two\n"], "edit-key"),
+  );
+
+  expect(edited).toEqual({ value: { file: "k.txt" } });
+
+  const reedited = await answerOf(
+    await at("edit", [firstId.id, "k.txt", "one\n", "two\n"], "edit-key"),
+  );
+
+  expect(reedited).toEqual({ value: { file: "k.txt" } });
+  expect(await answerOf(await at("read", [firstId.id, "k.txt"], "read-2"))).toEqual({
+    value: "two\n",
+  });
+
+  const added = await answerOf(
+    await at(
+      "update",
+      [firstId.id, [{ file: "k.txt", height: 100, id: "k", op: "add", width: 100, x: 0, y: 0 }]],
+      "update-key",
+    ),
+  );
+
+  expect(added).toEqual({ value: { artboards: 31 } });
+
+  const readded = await answerOf(
+    await at(
+      "update",
+      [firstId.id, [{ file: "k.txt", height: 100, id: "k", op: "add", width: 100, x: 0, y: 0 }]],
+      "update-key",
+    ),
+  );
+
+  expect(readded).toEqual(added);
 });
 
 test("artboard hosts never reach the endpoint", async () => {

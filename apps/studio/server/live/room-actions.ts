@@ -88,12 +88,17 @@ export const agentCreate = async (
   return { text: adopted.text, version: adopted.version };
 };
 
-/** Agent canvas ops as one transaction. */
+/**
+ * Agent canvas ops as one transaction. The count comes out of the same
+ * call: the action holds the project, so no second read can fail under
+ * a landed change. Replays count the current canvas, which a replayed
+ * key left exactly as its first call did.
+ */
 export const agentCanvas = async (
   ctx: RoomActionContext,
   name: string,
   call: { key: string; ops: readonly CanvasOp[] },
-): Promise<{ text: string; version: number }> => {
+): Promise<{ artboards: number; text: string; version: number }> => {
   const adopted = await budgeted(ctx.storage).agentCanvas(name, call);
 
   if (adopted.update !== null) {
@@ -105,7 +110,11 @@ export const agentCanvas = async (
     });
   }
 
-  return { text: adopted.text, version: adopted.version };
+  return {
+    artboards: adopted.project.manifest().artboards.length,
+    text: adopted.text,
+    version: adopted.version,
+  };
 };
 
 /**
