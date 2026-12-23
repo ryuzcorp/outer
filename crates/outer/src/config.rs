@@ -3,7 +3,7 @@
 //! Every variable has exactly one name, defaults live here, and `validate`
 //! reports every problem at once instead of failing on the first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -386,12 +386,12 @@ pub struct Config {
     pub oauth_access_ttl: Duration,
     /// `OUTER_OAUTH_REFRESH_TTL_D` (default 90).
     pub oauth_refresh_ttl: Duration,
-    /// `OUTER_STUDIO_RESOURCE` (absent = Studio does not exist for Outer):
+    /// `OUTER_STUDIO_ORIGIN` (absent = Studio does not exist for Outer):
     /// the second OAuth resource Outer issues `studio`-scope grants for
-    /// (production: `https://studio.outer.now/mcp`). Unset, everything
-    /// behaves byte for byte as today: `studio` is not a known scope and
+    /// (production: `https://studio.outer.now`). Unset, everything behaves
+    /// byte for byte as today: `studio` is not a known scope and
     /// `/oauth/account` does not exist.
-    pub studio_resource: Option<String>,
+    pub studio: Option<StudioConfig>,
     /// `OUTER_TOOL_WAIT_S` (default 50): cap on one awaited tool call.
     pub tool_wait: Duration,
     /// Log filter directives (`RUST_LOG`, default `info`).
@@ -418,6 +418,65 @@ pub struct Config {
     /// Publish-gate hook (`OUTER_PUBLISH_GATE_LISTEN` + secret, absent =
     /// no hook): Noite's synchronous post-build moderation callback.
     pub publish_gate: Option<PublishGateConfig>,
+}
+
+/// Outer Studio's sign-in (contract C1): the Studio origin is Outer's second
+/// OAuth resource, and the allowlist names which Outer accounts may use it.
+/// `None` (unset `OUTER_STUDIO_ORIGIN`) means Studio does not exist for
+/// Outer. The Studio worker holds no allowlist of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudioConfig {
+    /// `OUTER_STUDIO_ORIGIN`: an http(s) origin without path, e.g.
+    /// `https://studio.outer.now`. Studio's OAuth client id is
+    /// `<origin>/oauth/client.json`, its callback `<origin>/auth/callback`,
+    /// and its publish callback `<origin>/outer/callback`.
+    pub origin: String,
+    /// `OUTER_STUDIO_ACCOUNTS`: who may sign in. Unset (or empty) admits
+    /// nobody; `*` admits every account.
+    pub accounts: StudioAllowlist,
+}
+
+/// Which Outer accounts may sign in to Studio (`OUTER_STUDIO_ACCOUNTS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StudioAllowlist {
+    /// Unset (or empty): nobody may sign in.
+    Nobody,
+    /// `*`: every account may sign in.
+    All,
+    /// Comma-separated Outer account ids.
+    Ids(BTreeSet<String>),
+}
+
+impl StudioAllowlist {
+    /// True when `account_id` may sign in to Studio.
+    pub fn allows(&self, account_id: &str) -> bool {
+        match self {
+            StudioAllowlist::Nobody => false,
+            StudioAllowlist::All => true,
+            StudioAllowlist::Ids(ids) => ids.contains(account_id),
+        }
+    }
+}
+
+impl StudioConfig {
+    /// Studio's OAuth client id (`<origin>/oauth/client.json`): first-party,
+    /// known from config, never fetched.
+    pub fn client_id(&self) -> String {
+        format!("{}/oauth/client.json", self.origin)
+    }
+
+    /// Studio's sign-in callback (`<origin>/auth/callback`): the only
+    /// redirect the first-party client may use.
+    pub fn callback(&self) -> String {
+        format!("{}/auth/callback", self.origin)
+    }
+
+    /// Studio's publish callback (`<origin>/outer/callback`): the same
+    /// client id with this redirect, `apps offline_access` scope and Outer's
+    /// MCP resource stays an ordinary third-party flow with consent.
+    pub fn publish_callback(&self) -> String {
+        format!("{}/outer/callback", self.origin)
+    }
 }
 
 /// The protected Unix socket Noite's edge calls for an allow/deny answer
@@ -737,19 +796,17 @@ impl Config {
             50u64,
             &mut problems,
         ));
-        // The second OAuth resource: an absolute http(s) URL distinct from
-        // the MCP resource below, or nothing (Studio does not exist).
-        let studio_resource = match get("OUTER_STUDIO_RESOURCE") {
+        // The second OAuth resource: an http(s) origin without path, or
+        // nothing (Studio does not exist). Plain http only on localhost.
+        let studio = match get("OUTER_STUDIO_ORIGIN") {
             None => None,
-            Some(raw) => match url::Url::parse(raw) {
-                Ok(url) if url.scheme() == "http" || url.scheme() == "https" => {
-                    Some(url.to_string())
+            Some(raw) => match parse_studio_origin(raw) {
+                Ok(origin) => {
+                    let accounts = parse_studio_accounts(get("OUTER_STUDIO_ACCOUNTS"));
+                    Some(StudioConfig { origin, accounts })
                 }
-                _ => {
-                    problems.push(
-                        "OUTER_STUDIO_RESOURCE must be an absolute http(s) URL, e.g. https://studio.outer.now/mcp"
-                            .to_string(),
-                    );
+                Err(problem) => {
+                    problems.push(problem);
                     None
                 }
             },
@@ -1164,7 +1221,7 @@ impl Config {
             google_connected_apps_tokens,
             oauth_access_ttl,
             oauth_refresh_ttl,
-            studio_resource,
+            studio,
             tool_wait,
             log_filter,
             stripe,
@@ -1186,19 +1243,18 @@ impl Config {
     /// Cross-field rules that keep a production boot from running on dev settings.
     fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        // One grant belongs to exactly one resource: the Studio resource
-        // must name something other than Outer's own MCP endpoint, or every
-        // token would be ambiguous.
-        if let Some(studio) = &self.studio_resource {
+        // One grant belongs to exactly one resource: the Studio origin must
+        // not be Outer's own origin, or every token would be ambiguous.
+        if let Some(studio) = &self.studio {
             let scheme = if self.is_local() { "http" } else { "https" };
             let port = if self.is_local() && self.listen.port() != 80 {
                 format!(":{}", self.listen.port())
             } else {
                 String::new()
             };
-            if *studio == format!("{scheme}://{}{port}/mcp", self.domain) {
+            if studio.origin == format!("{scheme}://{}{port}", self.domain) {
                 problems.push(
-                    "OUTER_STUDIO_RESOURCE must not be Outer's own MCP URL (issuer + /mcp): one grant belongs to exactly one resource".to_string(),
+                    "OUTER_STUDIO_ORIGIN must not be Outer's own origin: one grant belongs to exactly one resource".to_string(),
                 );
             }
         }
@@ -1524,6 +1580,69 @@ impl Config {
 /// The `localhost` family: bare `localhost` plus anything under it.
 fn is_local_domain(domain: &str) -> bool {
     domain == "localhost" || domain.ends_with(".localhost")
+}
+
+/// True for a Studio origin host plain http may serve: `localhost` and
+/// under it, loopback IPs, and single-label dev names with no dot.
+fn is_loopback_origin_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+        || !host.contains(['.', ':'])
+}
+
+/// `OUTER_STUDIO_ORIGIN`: an http(s) origin without path, query or
+/// fragment. Plain http only on loopback (tests, dev); anywhere else the
+/// cookie-bearing callback must be https.
+fn parse_studio_origin(raw: &str) -> Result<String, String> {
+    let err = || {
+        "OUTER_STUDIO_ORIGIN must be an http(s) origin without path, e.g. https://studio.outer.now"
+            .to_string()
+    };
+    let url = url::Url::parse(raw.trim()).map_err(|_| err())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(err());
+    }
+    if url.host_str().is_none()
+        || !url.path().is_empty() && url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(err());
+    }
+    let host = url.host_str().expect("checked above");
+    if url.scheme() == "http" && !is_loopback_origin_host(host) {
+        return Err("OUTER_STUDIO_ORIGIN must be https outside localhost".to_string());
+    }
+    // Normalized: lowercase host, default ports dropped, never a path.
+    Ok(url.origin().ascii_serialization())
+}
+
+/// `OUTER_STUDIO_ACCOUNTS`: comma-separated Outer account ids, or `*`.
+/// Unset (or empty) admits nobody.
+fn parse_studio_accounts(raw: Option<&str>) -> StudioAllowlist {
+    let Some(raw) = raw else {
+        return StudioAllowlist::Nobody;
+    };
+    let mut ids = BTreeSet::new();
+    for part in raw.split(',') {
+        let id = part.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if id == "*" {
+            return StudioAllowlist::All;
+        }
+        ids.insert(id.to_string());
+    }
+    if ids.is_empty() {
+        StudioAllowlist::Nobody
+    } else {
+        StudioAllowlist::Ids(ids)
+    }
 }
 
 fn parse_num<T>(raw: Option<&str>, name: &str, default: T, problems: &mut Vec<String>) -> T
@@ -2397,45 +2516,93 @@ mod tests {
     }
 
     #[test]
-    fn studio_resource_is_optional_but_must_be_its_own_https_url() {
+    fn studio_origin_is_optional_but_must_be_an_origin() {
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
-        assert!(cfg.studio_resource.is_none(), "unset means no Studio");
+        assert!(cfg.studio.is_none(), "unset means no Studio");
+
+        // Unset accounts admit nobody; `*` admits everyone.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_STUDIO_ORIGIN", "https://studio.outer.now"),
+        ]))
+        .unwrap();
+        let studio = cfg.studio.expect("configured");
+        assert_eq!(studio.origin, "https://studio.outer.now");
+        assert_eq!(studio.accounts, StudioAllowlist::Nobody);
+        assert!(!studio.accounts.allows("anyone"));
 
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
-            ("OUTER_STUDIO_RESOURCE", "https://studio.outer.now/mcp"),
+            ("OUTER_STUDIO_ORIGIN", "https://studio.outer.now/"),
+            ("OUTER_STUDIO_ACCOUNTS", " alice ,bob,"),
+        ]))
+        .unwrap();
+        let studio = cfg.studio.expect("configured");
+        assert_eq!(studio.origin, "https://studio.outer.now");
+        assert!(studio.accounts.allows("alice"));
+        assert!(studio.accounts.allows("bob"));
+        assert!(!studio.accounts.allows("carol"));
+        assert_eq!(
+            studio.client_id(),
+            "https://studio.outer.now/oauth/client.json"
+        );
+        assert_eq!(studio.callback(), "https://studio.outer.now/auth/callback");
+
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_STUDIO_ORIGIN", "https://studio.outer.now"),
+            ("OUTER_STUDIO_ACCOUNTS", "*"),
         ]))
         .unwrap();
         assert_eq!(
-            cfg.studio_resource.as_deref(),
-            Some("https://studio.outer.now/mcp")
+            cfg.studio.expect("configured").accounts,
+            StudioAllowlist::All
         );
 
-        for bad in ["not a url", "ftp://studio.outer.now/mcp"] {
+        for bad in [
+            "not a url",
+            "ftp://studio.outer.now",
+            "https://studio.outer.now/mcp",
+            "https://studio.outer.now?x=1",
+            "http://studio.outer.now",
+        ] {
             let err = Config::from_vars(&vars(&[
                 ("OUTER_STORE", "memory"),
-                ("OUTER_STUDIO_RESOURCE", bad),
+                ("OUTER_STUDIO_ORIGIN", bad),
             ]))
             .unwrap_err();
             assert!(
-                err.iter().any(|p| p.starts_with("OUTER_STUDIO_RESOURCE")),
+                err.iter().any(|p| p.starts_with("OUTER_STUDIO_ORIGIN")),
                 "{bad:?} must be refused: {err:?}"
             );
         }
 
-        // The Studio resource must name something other than Outer's own
-        // MCP URL, or every token would be ambiguous.
+        // Plain http stays for loopback only.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_STUDIO_ORIGIN", "http://studio.localhost:8092"),
+            ("OUTER_STUDIO_ACCOUNTS", "*"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.studio.expect("configured").origin,
+            "http://studio.localhost:8092"
+        );
+
+        // The Studio origin must not be Outer's own origin, or every token
+        // would be ambiguous.
         let err = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
             ("OUTER_DOMAIN", "outer.localhost"),
             ("OUTER_LISTEN", "127.0.0.1:8080"),
-            ("OUTER_STUDIO_RESOURCE", "http://outer.localhost:8080/mcp"),
+            ("OUTER_STUDIO_ORIGIN", "http://outer.localhost:8080"),
+            ("OUTER_STUDIO_ACCOUNTS", "*"),
         ]))
         .unwrap_err();
         assert!(
             err.iter()
-                .any(|p| p.contains("must not be Outer's own MCP URL")),
-            "the MCP URL itself must be refused: {err:?}"
+                .any(|p| p.contains("must not be Outer's own origin")),
+            "Outer's own origin must be refused: {err:?}"
         );
     }
 

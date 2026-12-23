@@ -169,7 +169,7 @@ async fn api_keys_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, To
 async fn connections_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, ToolError> {
     let grants = auth::list_connections(
         &ctx.state.pool,
-        ctx.state.auth.config.studio_resource.as_deref(),
+        ctx.state.auth.config.studio_origin(),
         account_id,
     )
     .await

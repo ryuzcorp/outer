@@ -2973,7 +2973,7 @@ async fn connections_list_record_and_revoke() {
         .unwrap();
     let connections = auth::list_connections(
         &flow.state.pool,
-        flow.state.config.studio_resource.as_deref(),
+        flow.state.config.studio_origin(),
         &principal.account_id,
     )
     .await
@@ -3332,23 +3332,11 @@ fn consent_page_never_warns_and_notes_only_self_registered_apps() {
         verified,
         loopback_only: false,
     };
-    let cimd = pages::render(pages::consent_page(
-        &doc(true),
-        "apps",
-        false,
-        "rid",
-        "csrf",
-    ));
+    let cimd = pages::render(pages::consent_page(&doc(true), "apps", "rid", "csrf"));
     assert!(cimd.contains("Perplexity"), "{cimd}");
     assert!(cimd.contains("www.perplexity.ai"), "{cimd}");
     assert!(!cimd.contains("registered itself"), "{cimd}");
-    let dcr = pages::render(pages::consent_page(
-        &doc(false),
-        "apps",
-        false,
-        "rid",
-        "csrf",
-    ));
+    let dcr = pages::render(pages::consent_page(&doc(false), "apps", "rid", "csrf"));
     assert!(dcr.contains("registered itself"), "{dcr}");
     for page in [&cimd, &dcr] {
         // The grant's powers, named plainly.
@@ -3373,7 +3361,6 @@ fn consent_page_never_warns_and_notes_only_self_registered_apps() {
     let offline = pages::render(pages::consent_page(
         &doc(true),
         "apps offline_access",
-        false,
         "rid",
         "csrf",
     ));
@@ -4026,56 +4013,60 @@ async fn signup_attribution_oauth_flow_sets_source_and_via() {
     );
 }
 
-const STUDIO_RESOURCE: &str = "http://outer.localhost:8080/studio";
-// Canonical (sorted) form: `normalize_scope` sorts, so the stored and
-// issued scope reads this way whatever order the request names.
-const STUDIO_SCOPE: &str = "offline_access studio";
+/// Studio's first-party shape in tests: an https origin (no loopback
+/// exception applies). Nothing is ever fetched from it — the client is
+/// known from config — so no server listens there.
+const STUDIO_ORIGIN: &str = "https://studio.example";
+const STUDIO_CLIENT: &str = "https://studio.example/oauth/client.json";
+const STUDIO_CALLBACK: &str = "https://studio.example/auth/callback";
+const STUDIO_SCOPE: &str = "studio";
 
-/// A flow with the Studio resource configured (production:
-/// `https://studio.outer.now/mcp`).
-async fn studio_flow() -> Flow {
+/// A flow with Studio configured (production: `https://studio.outer.now`).
+async fn studio_flow_with(accounts: crate::config::StudioAllowlist) -> Flow {
     let pool = test_pool().await;
     let (mut config, codes) = test_config();
-    config.studio_resource = Some(STUDIO_RESOURCE.to_string());
+    config.studio = Some(crate::config::StudioConfig {
+        origin: STUDIO_ORIGIN.to_string(),
+        accounts,
+    });
     let state = AuthState { pool, config };
     let app = app_with(&state);
     Flow { app, state, codes }
 }
 
-/// Authorize URL for any scope/resource pair.
-fn param_authorize_url(
-    client_id: &str,
-    redirect_uri: &str,
-    scope: &str,
-    resource: Option<&str>,
-) -> String {
-    let challenge = tokens::pkce_s256(VERIFIER);
-    let mut pairs = vec![
-        ("response_type", "code"),
-        ("client_id", client_id),
-        ("redirect_uri", redirect_uri),
-        ("code_challenge", challenge.as_str()),
-        ("code_challenge_method", "S256"),
-        ("scope", scope),
-        ("state", "xyz-state"),
-    ];
-    if let Some(resource) = resource {
-        pairs.push(("resource", resource));
-    }
-    format!("/oauth/authorize?{}", form(&pairs))
+/// Studio configured with an open allowlist.
+async fn studio_flow() -> Flow {
+    studio_flow_with(crate::config::StudioAllowlist::All).await
 }
 
-/// Email → code → (terms when owed) → consent for any scope/resource.
-/// Returns request id, csrf and session, asserting the consent page names
-/// the grant's product and never the other one.
-async fn grant_sign_in(
+/// The first-party authorize URL: Studio's client id and callback, scope
+/// exactly `studio`, the Studio origin as resource.
+fn fp_authorize_url(state_param: &str) -> String {
+    let query = form(&[
+        ("response_type", "code"),
+        ("client_id", STUDIO_CLIENT),
+        ("redirect_uri", STUDIO_CALLBACK),
+        ("code_challenge", &tokens::pkce_s256(VERIFIER)),
+        ("code_challenge_method", "S256"),
+        ("scope", STUDIO_SCOPE),
+        ("resource", STUDIO_ORIGIN),
+        ("state", state_param),
+    ]);
+    format!("/oauth/authorize?{query}")
+}
+
+/// Email → code → (terms when owed) → the callback page. Returns request
+/// id, csrf, session cookie and callback params. Asserts no consent page
+/// appears anywhere: the bodies name Studio, never consent.
+async fn fp_sign_in(
     flow: &Flow,
-    url: &str,
     email: &str,
-    expect_studio: bool,
-) -> (String, String, String) {
-    let (status, _, body) = send(&flow.app, get(url)).await;
+    state_param: &str,
+) -> (String, String, String, HashMap<String, String>) {
+    let (status, _, body) = send(&flow.app, get(&fp_authorize_url(state_param))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Studio"), "{body}");
+    assert!(!body.contains(">Allow<"), "no consent page: {body}");
     let request_id = hidden(&body, "request_id");
     let csrf = hidden(&body, "csrf");
 
@@ -4111,6 +4102,7 @@ async fn grant_sign_in(
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let session = set_session(&headers);
+    assert!(!body.contains(">Allow<"), "no consent page: {body}");
     let body = if body.contains("Terms") {
         let (status, _, body) = send(
             &flow.app,
@@ -4130,49 +4122,16 @@ async fn grant_sign_in(
     } else {
         body
     };
-    if expect_studio {
-        assert!(
-            body.contains("Create and edit your Studio projects"),
-            "{body}"
-        );
-        assert!(!body.contains("Read your apps' code"), "{body}");
-        assert!(
-            !body.contains("delete apps or your whole account"),
-            "{body}"
-        );
-    } else {
-        assert!(body.contains("Read your apps' code"), "{body}");
-        assert!(
-            !body.contains("Create and edit your Studio projects"),
-            "{body}"
-        );
-    }
-    (request_id, csrf, session)
+    assert!(!body.contains(">Allow<"), "no consent page: {body}");
+    assert!(body.contains("Returning to"), "{body}");
+    let params = return_query(&body);
+    assert_eq!(params.get("state").map(String::as_str), Some(state_param));
+    assert_eq!(params.get("iss").map(String::as_str), Some(ISSUER));
+    assert!(params.contains_key("code"), "{params:?}");
+    (request_id, csrf, session, params)
 }
 
-/// Redeem a code, sending the grant's resource (or none).
-async fn exchange_at(
-    flow: &Flow,
-    client_id: &str,
-    params: &HashMap<String, String>,
-    redirect_uri: &str,
-    resource: Option<&str>,
-) -> (StatusCode, serde_json::Value) {
-    let mut pairs = vec![
-        ("grant_type", "authorization_code"),
-        ("client_id", client_id),
-        ("code", params["code"].as_str()),
-        ("redirect_uri", redirect_uri),
-        ("code_verifier", VERIFIER),
-    ];
-    if let Some(resource) = resource {
-        pairs.push(("resource", resource));
-    }
-    let (status, headers, body) = send(&flow.app, post_form("/oauth/token", &form(&pairs))).await;
-    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
-    (status, body.parse().unwrap_or(serde_json::Value::Null))
-}
-
+/// `GET /oauth/account` with an optional bearer token.
 async fn get_account(flow: &Flow, token: Option<&str>) -> (StatusCode, HeaderMap, String) {
     let mut req = Request::get("/oauth/account").body(Body::empty()).unwrap();
     if let Some(token) = token {
@@ -4182,224 +4141,262 @@ async fn get_account(flow: &Flow, token: Option<&str>) -> (StatusCode, HeaderMap
     send(&flow.app, req).await
 }
 
-/// The full Studio flow: authorize with `studio` + the Studio resource,
-/// code, refresh. The token works at `/oauth/account` and nowhere else.
-#[tokio::test]
-async fn studio_full_flow_mints_a_token_for_account_only() {
-    let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{tokens}");
-    assert_eq!(tokens["scope"], STUDIO_SCOPE);
-    let access = tokens["access_token"].as_str().unwrap().to_string();
-    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
-
-    let (resource,): (Option<String>,) =
-        sqlx::query_as("SELECT resources FROM oauthConsent WHERE userId = (SELECT id FROM user WHERE email = 'ana@example.com')")
-            .fetch_one(&flow.state.pool)
-            .await
-            .unwrap();
-    assert_eq!(resource.as_deref(), Some(STUDIO_RESOURCE));
-
-    let (status, headers, body) = get_account(&flow, Some(&access)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+/// Redeem a first-party code. Asserts the token shape: exactly
+/// `access_token`, `token_type`, `expires_in` and `scope` — no refresh
+/// token — with scope `studio`.
+async fn fp_exchange(
+    flow: &Flow,
+    params: &HashMap<String, String>,
+) -> (StatusCode, serde_json::Value) {
+    let body = form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", STUDIO_CLIENT),
+        ("code", params["code"].as_str()),
+        ("redirect_uri", STUDIO_CALLBACK),
+        ("code_verifier", VERIFIER),
+        ("resource", STUDIO_ORIGIN),
+    ]);
+    let (status, headers, body) = send(&flow.app, post_form("/oauth/token", &body)).await;
     assert_eq!(headers.get("cache-control").unwrap(), "no-store");
-    let doc: serde_json::Value = body.parse().unwrap();
-    assert!(doc["display_name"].is_null(), "no name set yet: {body}");
-    assert_eq!(doc["plan"], "free");
-    assert!(doc["expires_at"].as_i64().unwrap() > auth::now_ms());
-    let account_id = doc["account_id"].as_str().unwrap().to_string();
-    assert!(!account_id.is_empty());
-    assert!(
-        !body.contains("ana"),
-        "nothing of the email address: {body}"
-    );
-
-    sqlx::query("UPDATE user SET name = 'Ana' WHERE email = 'ana@example.com'")
-        .execute(&flow.state.pool)
-        .await
-        .unwrap();
-    let (status, _, body) = get_account(&flow, Some(&access)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body.parse::<serde_json::Value>().unwrap()["display_name"],
-        "Ana"
-    );
-
-    // The Studio token authenticates at Studio's endpoint only: the MCP
-    // bearer path refuses it exactly like an invalid token.
-    assert!(
-        auth::resolve_bearer(&flow.state.pool, &flow.state.config, &access)
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    // Refresh rotates the pair; the new token works, the old one 401s.
-    let (status, _, rotated_body) = send(
-        &flow.app,
-        post_form(
-            "/oauth/token",
-            &form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &client_id),
-                ("refresh_token", &refresh),
-            ]),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{rotated_body}");
-    let rotated: serde_json::Value = rotated_body.parse().unwrap();
-    let (status, _, _) = get_account(&flow, Some(rotated["access_token"].as_str().unwrap())).await;
-    assert_eq!(status, StatusCode::OK);
-    // Rotation turns the refresh over, not the access token: the old one
-    // stays live until it expires (the theft case below kills both).
-    let (status, _, _) = get_account(&flow, Some(&access)).await;
-    assert_eq!(status, StatusCode::OK);
-
-    // Reusing the rotated token past the grace is theft: the grant dies.
-    sqlx::query("UPDATE oauthRefreshToken SET rotationReplayExpiresAt = 0 WHERE token = ?")
-        .bind(tokens::sha256_hex(&refresh))
-        .execute(&flow.state.pool)
-        .await
-        .unwrap();
-    let (status, _, body) = send(
-        &flow.app,
-        post_form(
-            "/oauth/token",
-            &form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &client_id),
-                ("refresh_token", &refresh),
-            ]),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let (status, headers, _) =
-        get_account(&flow, Some(rotated["access_token"].as_str().unwrap())).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(headers.contains_key("www-authenticate"));
+    (status, body.parse().unwrap_or(serde_json::Value::Null))
 }
 
-/// Cross-product tokens are refused on both sides: a Studio token at the
-/// MCP bearer path, an apps token at `/oauth/account`.
 #[tokio::test]
-async fn studio_and_apps_tokens_are_refused_cross_product() {
-    // Unset first: the name `flow` below shadows the helper.
-    let plain = flow().await;
+async fn studio_first_party_signs_in_with_a_302_and_no_consent() {
     let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
+    // Not signed in: the normal sign-in page, naming Studio.
+    let (status, _, body) = send(&flow.app, get(&fp_authorize_url("s1"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Send code"), "{body}");
 
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
+    // Through code sign-in straight to the callback: no consent page on
+    // any step, and the token carries scope `studio` with no refresh.
+    let (_request_id, _csrf, _session, params) = fp_sign_in(&flow, "ana@example.com", "s1").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    assert_eq!(tokens["token_type"], "Bearer");
+    assert_eq!(tokens["scope"], "studio");
+    assert!(tokens["refresh_token"].is_null(), "{tokens}");
+    assert!(tokens["expires_in"].as_i64().unwrap_or(0) > 0, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+
+    let (status, _, body) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let doc: serde_json::Value = body.parse().unwrap();
+    assert!(doc["account_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(doc["display_name"].is_null(), "{doc}");
+    assert!(doc["plan"].as_str().is_some(), "{doc}");
+    assert!(
+        doc["expires_at"].as_i64().unwrap_or(0) > auth::now_ms(),
+        "{doc}"
     );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, studio_tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{studio_tokens}");
-    let studio_access = studio_tokens["access_token"].as_str().unwrap().to_string();
+}
 
-    let url = param_authorize_url(&client_id, redirect_uri, SCOPE, Some(RESOURCE));
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", false).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, apps_tokens) =
-        exchange_at(&flow, &client_id, &params, redirect_uri, Some(RESOURCE)).await;
-    assert_eq!(status, StatusCode::OK, "{apps_tokens}");
-    let apps_access = apps_tokens["access_token"].as_str().unwrap().to_string();
+#[tokio::test]
+async fn studio_returning_session_gets_a_302_with_the_code() {
+    let flow = studio_flow().await;
+    let (_request_id, _csrf, session, _params) = fp_sign_in(&flow, "ana@example.com", "s2").await;
 
-    let (status, _, _) = get_account(&flow, Some(&studio_access)).await;
-    assert_eq!(status, StatusCode::OK);
-
-    let (status, headers, body) = get_account(&flow, Some(&apps_access)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    let challenge = headers
-        .get("www-authenticate")
-        .expect("401 carries a challenge")
+    let mut req = get(&fp_authorize_url("s2-again"));
+    req.headers_mut().insert("cookie", session.parse().unwrap());
+    let (status, headers, _) = send(&flow.app, req).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let location = headers
+        .get("location")
+        .expect("302 carries Location")
         .to_str()
         .unwrap()
         .to_string();
-    assert!(challenge.contains("invalid_token"), "{challenge}");
-    assert!(challenge.contains("scope=\"studio\""), "{challenge}");
-    assert!(body.contains("invalid_token"), "{body}");
-
-    let (status, headers, _) = get_account(&flow, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(headers.contains_key("www-authenticate"));
-
-    assert!(
-        auth::resolve_bearer(&flow.state.pool, &flow.state.config, &studio_access)
-            .await
-            .unwrap()
-            .is_none(),
-        "Studio tokens never authenticate on the MCP path"
+    let url = url::Url::parse(&location).unwrap();
+    assert_eq!(
+        format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap(),
+            url.path()
+        ),
+        STUDIO_CALLBACK,
+        "{location}"
     );
-    assert!(
-        auth::resolve_bearer(&flow.state.pool, &flow.state.config, &apps_access)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let params: HashMap<String, String> = url
+        .query_pairs()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    assert_eq!(params.get("state").map(String::as_str), Some("s2-again"));
+    assert_eq!(params.get("iss").map(String::as_str), Some(ISSUER));
+    assert!(params.contains_key("code"), "{params:?}");
 
-    // Unset, the endpoint does not exist: the path falls through as before.
-    let (status, _, _) = send(&plain.app, get("/oauth/account")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The 302 code redeems like any other.
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let (status, _, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
-/// Authorize refuses every scope/resource mix-up: `studio` without the
-/// Studio resource, `apps` with it, both scopes together, unknown either.
 #[tokio::test]
-async fn studio_authorize_refuses_mixed_scope_and_resource() {
-    // Unset first: the name `flow` below shadows the helper.
-    let plain = flow().await;
+async fn studio_login_state_returns_untouched() {
     let flow = studio_flow().await;
-    let client_id = dcr_client(&flow.app, "https://app.example/cb").await;
+    // Reserved characters must round-trip exactly, on both the POST path
+    // (`<meta refresh>`) and the GET path (302 `Location`).
+    let state_param = "fp state +/=&?רק";
+    let (_request_id, _csrf, session, params) =
+        fp_sign_in(&flow, "ana@example.com", state_param).await;
+    assert_eq!(params.get("state").map(String::as_str), Some(state_param));
+
+    let mut req = get(&fp_authorize_url(state_param));
+    req.headers_mut().insert("cookie", session.parse().unwrap());
+    let (status, headers, _) = send(&flow.app, req).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let location = headers.get("location").unwrap().to_str().unwrap();
+    let url = url::Url::parse(location).unwrap();
+    let back: HashMap<String, String> = url
+        .query_pairs()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    assert_eq!(back.get("state").map(String::as_str), Some(state_param));
+}
+
+#[tokio::test]
+async fn studio_closed_account_gets_403_never_a_code() {
+    // One pool, two configs: the first signs the account in, the second
+    // denies it — the allowlist is live config, not baked at sign-in.
+    let pool = test_pool().await;
+    let (mut open_config, open_codes) = test_config();
+    open_config.studio = Some(crate::config::StudioConfig {
+        origin: STUDIO_ORIGIN.to_string(),
+        accounts: crate::config::StudioAllowlist::All,
+    });
+    let open_state = AuthState {
+        pool: pool.clone(),
+        config: open_config,
+    };
+    let open_app = app_with(&open_state);
+    let open = Flow {
+        app: open_app,
+        state: open_state,
+        codes: open_codes,
+    };
+    let (_request_id, _csrf, session, _params) =
+        fp_sign_in(&open, "ana@example.com", "denied").await;
+
+    let (mut closed_config, closed_codes) = test_config();
+    closed_config.studio = Some(crate::config::StudioConfig {
+        origin: STUDIO_ORIGIN.to_string(),
+        accounts: crate::config::StudioAllowlist::Ids(
+            ["someone-else".to_string()].into_iter().collect(),
+        ),
+    });
+    let closed_state = AuthState {
+        pool: pool.clone(),
+        config: closed_config,
+    };
+    let closed_app = app_with(&closed_state);
+    let closed = Flow {
+        app: closed_app,
+        state: closed_state,
+        codes: closed_codes,
+    };
+
+    // Returning session: 403 before terms, before any code.
+    let mut req = get(&fp_authorize_url("denied"));
+    req.headers_mut().insert("cookie", session.parse().unwrap());
+    let (status, _, body) = send(&closed.app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("Studio is not open yet"), "{body}");
+
+    // After code sign-in: the account owes terms, but the 403 lands first.
+    let (status, _, body) = send(&closed.app, get(&fp_authorize_url("denied-2"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
+    let (status, _, _) = send(
+        &closed.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", "zon@example.com"),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = captured(&closed.codes, "zon@example.com");
+    let (status, _, body) = send(
+        &closed.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "code"),
+                ("email", "zon@example.com"),
+                ("code", &code),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("Studio is not open yet"), "{body}");
+    assert!(
+        !body.contains("Terms"),
+        "no terms for a closed account: {body}"
+    );
+
+    let (code_hash,): (Option<String>,) =
+        sqlx::query_as("SELECT code_hash FROM oauth_request WHERE id = ?")
+            .bind(&request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        code_hash.is_none(),
+        "a closed account is never issued a code"
+    );
+
+    // Unset allowlist admits nobody either.
+    let (mut unset_config, _) = test_config();
+    unset_config.studio = Some(crate::config::StudioConfig {
+        origin: STUDIO_ORIGIN.to_string(),
+        accounts: crate::config::StudioAllowlist::Nobody,
+    });
+    assert!(!unset_config.studio.as_ref().unwrap().accounts.allows("ana"));
+}
+
+#[tokio::test]
+async fn studio_foreign_client_asking_for_studio_is_refused() {
+    let bare = flow().await;
+    let flow = studio_flow().await;
+    let redirect_uri = "https://app.example/cb";
+    let client_id = dcr_client(&flow.app, redirect_uri).await;
+    // Any other client asking for scope or resource `studio` is refused,
+    // before any client-document fetch.
     for (scope, resource) in [
-        ("apps", Some(STUDIO_RESOURCE)),
-        (STUDIO_SCOPE, Some(RESOURCE)),
-        (STUDIO_SCOPE, None),
+        ("studio", Some(STUDIO_ORIGIN)),
+        ("studio offline_access", Some(STUDIO_ORIGIN)),
+        ("apps", Some(STUDIO_ORIGIN)),
         ("studio", None),
-        ("apps studio", Some(STUDIO_RESOURCE)),
-        ("apps studio", None),
-        ("apps studio offline_access", Some(STUDIO_RESOURCE)),
-        ("admin", Some(STUDIO_RESOURCE)),
-        ("apps", Some("https://evil.example/mcp")),
+        ("apps studio", Some(STUDIO_ORIGIN)),
     ] {
+        let challenge = tokens::pkce_s256(VERIFIER);
+        let mut pairs = vec![
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", scope),
+            ("state", "x"),
+        ];
+        if let Some(resource) = resource {
+            pairs.push(("resource", resource));
+        }
         let (status, _, body) = send(
             &flow.app,
-            get(&param_authorize_url(
-                &client_id,
-                "https://app.example/cb",
-                scope,
-                resource,
-            )),
+            get(&format!("/oauth/authorize?{}", form(&pairs))),
         )
         .await;
         assert_eq!(
@@ -4408,363 +4405,380 @@ async fn studio_authorize_refuses_mixed_scope_and_resource() {
             "{scope:?} {resource:?}: {body}"
         );
     }
-    // Offline-only fits either resource: an `offline_access` grant for the
-    // Studio resource carries no other scope.
+    // Unset, `studio` is an unknown scope and the Studio origin an unknown
+    // resource, byte for byte as before.
     let (status, _, body) = send(
-        &flow.app,
-        get(&param_authorize_url(
-            &client_id,
-            "https://app.example/cb",
-            "offline_access",
-            Some(STUDIO_RESOURCE),
-        )),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    // Unset, `studio` is an unknown scope and the Studio URL an unknown
-    // resource, with the same messages as before.
-    let client_id = dcr_client(&plain.app, "https://app.example/cb").await;
-    let (status, _, body) = send(
-        &plain.app,
-        get(&param_authorize_url(
-            &client_id,
-            "https://app.example/cb",
-            "studio",
-            None,
+        &bare.app,
+        get(&format!(
+            "/oauth/authorize?{}",
+            form(&[
+                ("response_type", "code"),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", redirect_uri),
+                ("code_challenge", tokens::pkce_s256(VERIFIER).as_str()),
+                ("code_challenge_method", "S256"),
+                ("scope", "studio"),
+                ("state", "x"),
+            ])
         )),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    // Quotes render HTML-escaped, so match the unquoted scope list.
     assert!(
         body.contains("apps offline_access") && !body.contains("studio"),
-        "{body}"
-    );
-    let (status, _, body) = send(
-        &plain.app,
-        get(&param_authorize_url(
-            &client_id,
-            "https://app.example/cb",
-            "apps",
-            Some(STUDIO_RESOURCE),
-        )),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body.contains("resource must be the Outer MCP URL"),
         "{body}"
     );
 }
 
-/// The token endpoint and refresh bind the grant's resource: a different
-/// `resource` fails, a wider `scope` fails, a narrower one slides through.
 #[tokio::test]
-async fn studio_token_endpoint_and_refresh_bind_resource() {
+async fn studio_client_asking_for_anything_else_is_refused() {
     let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, _, body) = send(
-        &flow.app,
-        post_form(
-            "/oauth/token",
-            &form(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", &client_id),
-                ("code", &params["code"]),
-                ("redirect_uri", redirect_uri),
-                ("code_verifier", VERIFIER),
-                ("resource", RESOURCE),
-            ]),
+    // The Studio client id on its own callback asking for anything but
+    // exactly scope `studio` on the Studio resource is refused — and a
+    // wrong redirect never reaches a fetch either.
+    for (redirect_uri, scope, resource) in [
+        (STUDIO_CALLBACK, "apps", Some(RESOURCE)),
+        (
+            STUDIO_CALLBACK,
+            "studio offline_access",
+            Some(STUDIO_ORIGIN),
         ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("invalid_target"), "{body}");
-
-    let url = param_authorize_url(&client_id, redirect_uri, SCOPE, Some(RESOURCE));
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "bob@example.com", false).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, _, body) = send(
-        &flow.app,
-        post_form(
-            "/oauth/token",
-            &form(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", &client_id),
-                ("code", &params["code"]),
-                ("redirect_uri", redirect_uri),
-                ("code_verifier", VERIFIER),
-                ("resource", STUDIO_RESOURCE),
-            ]),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("invalid_target"), "{body}");
-
-    // Mint both grants for real this time.
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, studio_tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{studio_tokens}");
-
-    let url = param_authorize_url(&client_id, redirect_uri, SCOPE, Some(RESOURCE));
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "bob@example.com", false).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, apps_tokens) =
-        exchange_at(&flow, &client_id, &params, redirect_uri, Some(RESOURCE)).await;
-    assert_eq!(status, StatusCode::OK, "{apps_tokens}");
-
-    // Widening the scope at refresh fails on both grants.
-    for (tokens, scope) in [
-        (&studio_tokens, "studio offline_access apps"),
-        (&apps_tokens, "apps offline_access studio"),
-        (&apps_tokens, "studio"),
+        (STUDIO_CALLBACK, "studio", Some(RESOURCE)),
+        (STUDIO_CALLBACK, "studio", None),
+        ("https://evil.example/cb", "studio", Some(STUDIO_ORIGIN)),
     ] {
+        let challenge = tokens::pkce_s256(VERIFIER);
+        let mut pairs = vec![
+            ("response_type", "code"),
+            ("client_id", STUDIO_CLIENT),
+            ("redirect_uri", redirect_uri),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", scope),
+            ("state", "x"),
+        ];
+        if let Some(resource) = resource {
+            pairs.push(("resource", resource));
+        }
         let (status, _, body) = send(
             &flow.app,
-            post_form(
-                "/oauth/token",
-                &form(&[
-                    ("grant_type", "refresh_token"),
-                    ("client_id", &client_id),
-                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
-                    ("scope", scope),
-                ]),
-            ),
+            get(&format!("/oauth/authorize?{}", form(&pairs))),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{scope}: {body}");
-        assert!(body.contains("invalid_scope"), "{scope}: {body}");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{redirect_uri} {scope} {resource:?}: {body}"
+        );
+        assert!(!body.contains(">Allow<"), "refused, never consent: {body}");
     }
-    // Changing the resource at refresh fails; repeating it succeeds.
-    for (tokens, resource) in [(&studio_tokens, RESOURCE), (&apps_tokens, STUDIO_RESOURCE)] {
-        let (status, _, body) = send(
-            &flow.app,
-            post_form(
-                "/oauth/token",
-                &form(&[
-                    ("grant_type", "refresh_token"),
-                    ("client_id", &client_id),
-                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
-                    ("resource", resource),
-                ]),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{resource}: {body}");
-        assert!(body.contains("invalid_target"), "{resource}: {body}");
-    }
-    let (status, _, body) = send(
-        &flow.app,
-        post_form(
-            "/oauth/token",
-            &form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &client_id),
-                (
-                    "refresh_token",
-                    studio_tokens["refresh_token"].as_str().unwrap(),
-                ),
-                ("resource", STUDIO_RESOURCE),
-            ]),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    // Narrowing the scope slides the grant down without changing resource.
-    let (status, _, body) = send(
-        &flow.app,
-        post_form(
-            "/oauth/token",
-            &form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &client_id),
-                (
-                    "refresh_token",
-                    apps_tokens["refresh_token"].as_str().unwrap(),
-                ),
-                ("scope", "apps"),
-            ]),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body.parse::<serde_json::Value>().unwrap()["scope"], "apps");
 }
 
-/// Refresh reuse revokes only that grant's family: the sibling grant for
-/// another product stays live.
 #[tokio::test]
-async fn studio_refresh_reuse_revokes_only_that_grant_family() {
+async fn studio_session_must_be_alive_at_the_exchange() {
     let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, studio_tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{studio_tokens}");
-
-    let url = param_authorize_url(&client_id, redirect_uri, SCOPE, Some(RESOURCE));
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", false).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, apps_tokens) =
-        exchange_at(&flow, &client_id, &params, redirect_uri, Some(RESOURCE)).await;
-    assert_eq!(status, StatusCode::OK, "{apps_tokens}");
-    let apps_access = apps_tokens["access_token"].as_str().unwrap().to_string();
-
-    let studio_refresh = studio_tokens["refresh_token"].as_str().unwrap().to_string();
-    let (status, _, rotated_body) = send(
-        &flow.app,
-        post_form(
-            "/oauth/token",
-            &form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &client_id),
-                ("refresh_token", &studio_refresh),
-            ]),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{rotated_body}");
-    let rotated: serde_json::Value = rotated_body.parse().unwrap();
-
-    sqlx::query("UPDATE oauthRefreshToken SET rotationReplayExpiresAt = 0 WHERE token = ?")
-        .bind(tokens::sha256_hex(&studio_refresh))
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "alive").await;
+    sqlx::query("DELETE FROM session")
         .execute(&flow.state.pool)
         .await
         .unwrap();
+    let (status, body) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn studio_token_dies_with_its_session() {
+    let flow = studio_flow().await;
+    let (_request_id, _csrf, _session, params) = fp_sign_in(&flow, "ana@example.com", "dies").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let (status, _, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Sign-out: the very next call 401s.
+    sqlx::query("DELETE FROM session")
+        .execute(&flow.state.pool)
+        .await
+        .unwrap();
+    let (status, headers, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.contains_key("www-authenticate"));
+
+    // Expiry: same answer.
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "dies-2").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE session SET expiresAt = ?")
+        .bind(auth::now_ms() - 1)
+        .execute(&flow.state.pool)
+        .await
+        .unwrap();
+    let (status, _, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Sign-out-others kills exactly the other sessions: run the same
+    // statement the console uses and watch the token die.
+    let (_request_id, _csrf, session_cookie, params) =
+        fp_sign_in(&flow, "ana@example.com", "dies-3").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let account_id: String =
+        sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    let raw_current = auth::create_session(&flow.state.pool, &account_id)
+        .await
+        .unwrap();
+    crate::accounts::sign_out_others(
+        &flow.state.pool,
+        &account_id,
+        &auth::session_hash(&raw_current),
+    )
+    .await
+    .unwrap();
+    let (status, _, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let raw_old = session_cookie
+        .strip_prefix("__Host-outer_sid=")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert!(
+        auth::account_from_session(&flow.state.pool, raw_old)
+            .await
+            .unwrap()
+            .is_none(),
+        "the console guard reads this lookup: no session, no account"
+    );
+
+    // A row whose session id NULLed out never passes, whatever else holds.
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "dies-4").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE oauthAccessToken SET sessionId = NULL WHERE token = ?")
+        .bind(tokens::sha256_hex(&access))
+        .execute(&flow.state.pool)
+        .await
+        .unwrap();
+    let (status, _, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn studio_revoke_ends_the_session() {
+    let flow = studio_flow().await;
+    let (_request_id, _csrf, session_cookie, params) =
+        fp_sign_in(&flow, "ana@example.com", "revoke").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let raw_old = session_cookie
+        .strip_prefix("__Host-outer_sid=")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // Another session of the same account stays live.
+    let account_id: String =
+        sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    let raw_other = auth::create_session(&flow.state.pool, &account_id)
+        .await
+        .unwrap();
+
+    let (status, _, _) = send(
+        &flow.app,
+        post_form("/oauth/revoke", &form(&[("token", &access)])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let gone: Option<(String,)> = sqlx::query_as("SELECT id FROM session WHERE token = ?")
+        .bind(auth::session_hash(&raw_old))
+        .fetch_optional(&flow.state.pool)
+        .await
+        .unwrap();
+    assert!(
+        gone.is_none(),
+        "revoking the Studio token ends that session"
+    );
+    assert!(
+        auth::account_from_session(&flow.state.pool, &raw_old)
+            .await
+            .unwrap()
+            .is_none(),
+        "the console guard reads this lookup: its next request is 401"
+    );
+    assert!(
+        auth::account_from_session(&flow.state.pool, &raw_other)
+            .await
+            .unwrap()
+            .is_some(),
+        "other sessions are untouched"
+    );
+    let (status, _, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A Studio token never authenticates on the MCP path — resolve_bearer
+    // only accepts Outer MCP-resource grants.
+    assert!(
+        auth::resolve_bearer(&flow.state.pool, &flow.state.config, &access)
+            .await
+            .unwrap()
+            .is_none(),
+        "Studio tokens never authenticate on the MCP path"
+    );
+}
+
+#[tokio::test]
+async fn studio_and_apps_tokens_are_refused_cross_product() {
+    let flow = studio_flow().await;
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "cross").await;
+    let (status, studio_tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{studio_tokens}");
+    let studio_access = studio_tokens["access_token"].as_str().unwrap().to_string();
+
+    let redirect_uri = "https://app.example/cb";
+    let client_id = dcr_client(&flow.app, redirect_uri).await;
+    // Same account as the Studio sign-in above: terms are already
+    // accepted, so the code step lands on consent, not terms.
+    let (status, _, body) = send(&flow.app, get(&authorize_url(&client_id, redirect_uri))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
     let (status, _, body) = send(
         &flow.app,
         post_form(
-            "/oauth/token",
+            "/oauth/authorize",
             &form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &client_id),
-                ("refresh_token", &studio_refresh),
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", "ana@example.com"),
             ]),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code = captured(&flow.codes, "ana@example.com");
+    let (status, headers, body) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "code"),
+                ("email", "ana@example.com"),
+                ("code", &code),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains("Terms"),
+        "terms are already accepted: {body}"
+    );
+    let session = set_session(&headers);
+    assert!(
+        body.contains(">Allow<"),
+        "the code step lands on consent: {body}"
+    );
+    let params = allow(&flow, &request_id, &csrf, &session).await;
+    let apps_tokens: serde_json::Value = exchange(&flow, &client_id, &params, redirect_uri).await;
+    let apps_access = apps_tokens["access_token"].as_str().unwrap().to_string();
 
-    let (status, _, _) = get_account(&flow, Some(rotated["access_token"].as_str().unwrap())).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "the Studio family dies");
+    // Each token works on its own endpoint only.
+    let (status, _, _) = get_account(&flow, Some(&studio_access)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = get_account(&flow, Some(&apps_access)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an MCP token 401s at Studio's endpoint"
+    );
+    assert!(
+        auth::resolve_bearer(&flow.state.pool, &flow.state.config, &studio_access)
+            .await
+            .unwrap()
+            .is_none(),
+        "a Studio token never resolves on the MCP path"
+    );
     assert!(
         auth::resolve_bearer(&flow.state.pool, &flow.state.config, &apps_access)
             .await
             .unwrap()
             .is_some(),
-        "the apps sibling survives"
+        "the MCP token still resolves"
     );
 }
 
-/// Revoking a Studio refresh token kills the grant's tokens at once.
 #[tokio::test]
-async fn studio_revocation_kills_the_grant() {
+async fn studio_grants_are_not_connections_and_do_not_pile_up() {
     let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{tokens}");
-    let access = tokens["access_token"].as_str().unwrap().to_string();
-    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
-
-    let (status, _, _) = send(
-        &flow.app,
-        post_form("/oauth/revoke", &form(&[("token", &refresh)])),
-    )
-    .await;
+    let (_request_id, _csrf, session, params) = fp_sign_in(&flow, "ana@example.com", "pile").await;
+    let (status, _) = fp_exchange(&flow, &params).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, headers, body) = get_account(&flow, Some(&access)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert!(headers.contains_key("www-authenticate"));
-    let (remaining,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM oauthAccessToken WHERE token = ?")
-            .bind(tokens::sha256_hex(&access))
+
+    // Sign in again on the live session: a second token, same grant row.
+    let mut req = get(&fp_authorize_url("pile-2"));
+    req.headers_mut().insert("cookie", session.parse().unwrap());
+    let (status, headers, _) = send(&flow.app, req).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let location = headers.get("location").unwrap().to_str().unwrap();
+    let url = url::Url::parse(location).unwrap();
+    let params: HashMap<String, String> = url
+        .query_pairs()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    let (status, _) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let account_id: String =
+        sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
             .fetch_one(&flow.state.pool)
             .await
             .unwrap();
-    assert_eq!(remaining, 0);
+    let connections = auth::list_connections(
+        &flow.state.pool,
+        flow.state.config.studio_origin(),
+        &account_id,
+    )
+    .await
+    .unwrap();
+    assert!(
+        connections.is_empty(),
+        "sign-in is not a connection: {connections:?}"
+    );
+    let (grants,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM oauthConsent WHERE userId = ? AND revokedAt IS NULL")
+            .bind(&account_id)
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(grants, 1, "the live grant is reused, not duplicated");
 }
 
-/// Suspended accounts 401 at once (an expired temporary ban no longer
-/// counts); deleted accounts 401 and their Studio rows cascade away.
 #[tokio::test]
 async fn studio_suspends_and_deletes_like_other_grants() {
     let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "suspend").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
     assert_eq!(status, StatusCode::OK, "{tokens}");
     let access = tokens["access_token"].as_str().unwrap().to_string();
 
@@ -4795,20 +4809,18 @@ async fn studio_suspends_and_deletes_like_other_grants() {
     let (status, headers, _) = get_account(&flow, Some(&access)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(headers.contains_key("www-authenticate"));
-    for (table, sql) in [
-        ("oauthConsent", "SELECT COUNT(*) FROM oauthConsent"),
-        ("oauthAccessToken", "SELECT COUNT(*) FROM oauthAccessToken"),
-        (
-            "oauthRefreshToken",
-            "SELECT COUNT(*) FROM oauthRefreshToken",
-        ),
-    ] {
-        let (remaining,): (i64,) = sqlx::query_as(sql)
+    let (grants,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauthConsent")
+        .fetch_one(&flow.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(grants, 0, "oauthConsent cascades with the account");
+    let (token_rows,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM oauthAccessToken WHERE token = ?")
+            .bind(tokens::sha256_hex(&access))
             .fetch_one(&flow.state.pool)
             .await
             .unwrap();
-        assert_eq!(remaining, 0, "{table} cascades with the account");
-    }
+    assert_eq!(token_rows, 0, "oauthAccessToken cascades with the account");
 }
 
 /// Pre-Studio rows store NULL resources: they mean Outer's MCP, so they
@@ -4818,12 +4830,10 @@ async fn studio_null_resource_rows_mean_outer_mcp() {
     let flow = studio_flow().await;
     let redirect_uri = "https://app.example/cb";
     let client_id = dcr_client(&flow.app, redirect_uri).await;
-    let url = param_authorize_url(&client_id, redirect_uri, SCOPE, Some(RESOURCE));
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", false).await;
+    let (request_id, csrf, session) =
+        sign_in(&flow, &client_id, redirect_uri, "ana@example.com").await;
     let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, tokens) =
-        exchange_at(&flow, &client_id, &params, redirect_uri, Some(RESOURCE)).await;
-    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let tokens: serde_json::Value = exchange(&flow, &client_id, &params, redirect_uri).await;
     let access = tokens["access_token"].as_str().unwrap().to_string();
 
     sqlx::query("UPDATE oauthAccessToken SET resources = NULL WHERE token = ?")
@@ -4842,10 +4852,12 @@ async fn studio_null_resource_rows_mean_outer_mcp() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-/// Metadata lists `studio` only when configured; the connections list
-/// names each grant's product; the consent page never mixes the wordings.
+/// Metadata lists `studio` only when configured. The publish connection —
+/// the same client id with `/outer/callback`, `apps offline_access` and
+/// Outer's MCP resource — stays an ordinary third-party flow with consent:
+/// its document is fetched as today.
 #[tokio::test]
-async fn studio_metadata_consent_and_connections() {
+async fn studio_metadata_and_publish_connection() {
     let flow = studio_flow().await;
     let (status, _, body) = send(&flow.app, get("/.well-known/oauth-authorization-server")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -4861,103 +4873,164 @@ async fn studio_metadata_consent_and_connections() {
         serde_json::json!(["apps"])
     );
 
-    use crate::auth::cimd::ClientDoc;
-    use crate::auth::pages;
-    let doc = ClientDoc {
-        client_id: "https://client.example".to_string(),
-        name: "Studio Client".to_string(),
-        host: "client.example".to_string(),
-        redirect_uris: vec!["https://client.example/callback".to_string()],
-        verified: true,
-        loopback_only: false,
-    };
-    let studio = pages::render(pages::consent_page(
-        &doc,
-        "studio offline_access",
-        true,
-        "req",
-        "csrf",
-    ));
-    assert!(
-        studio.contains("Create and edit your Studio projects"),
-        "{studio}"
+    // The publish connection serves its client document on loopback; the
+    // origin is loopback so plain http is allowed there.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let doc_origin = origin.clone();
+    let app = axum::Router::new().route(
+        "/oauth/client.json",
+        axum::routing::get(move || {
+            let origin = doc_origin.clone();
+            async move {
+                axum::Json(serde_json::json!({
+                    "client_id": format!("{origin}/oauth/client.json"),
+                    "redirect_uris": [
+                        format!("{origin}/auth/callback"),
+                        format!("{origin}/outer/callback"),
+                    ],
+                    "client_name": "Studio",
+                }))
+            }
+        }),
     );
-    assert!(
-        studio.contains("Stay signed in after this browser session"),
-        "{studio}"
-    );
-    assert!(!studio.contains("Read your apps' code"), "{studio}");
-    assert!(!studio.contains("API keys"), "{studio}");
-    let bare = pages::render(pages::consent_page(&doc, "studio", true, "req", "csrf"));
-    assert!(!bare.contains("Stay signed in"), "{bare}");
-
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, _) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let url = param_authorize_url(&client_id, redirect_uri, SCOPE, Some(RESOURCE));
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", false).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, _) = exchange_at(&flow, &client_id, &params, redirect_uri, Some(RESOURCE)).await;
-    assert_eq!(status, StatusCode::OK);
-
-    let account_id: String =
-        sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
-            .fetch_one(&flow.state.pool)
+    let _server = tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
-    let connections = auth::list_connections(
-        &flow.state.pool,
-        flow.state.config.studio_resource.as_deref(),
-        &account_id,
+    });
+    let pool = test_pool().await;
+    let (mut config, codes) = test_config();
+    config.studio = Some(crate::config::StudioConfig {
+        origin: origin.clone(),
+        accounts: crate::config::StudioAllowlist::All,
+    });
+    let state = AuthState { pool, config };
+    let app = app_with(&state);
+    let publish = Flow { app, state, codes };
+
+    let client_id = format!("{origin}/oauth/client.json");
+    let redirect_uri = format!("{origin}/outer/callback");
+    let query = form(&[
+        ("response_type", "code"),
+        ("client_id", client_id.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("code_challenge", tokens::pkce_s256(VERIFIER).as_str()),
+        ("code_challenge_method", "S256"),
+        ("scope", SCOPE),
+        ("resource", RESOURCE),
+        ("state", "publish-state"),
+    ]);
+    let (status, _, body) = send(&publish.app, get(&format!("/oauth/authorize?{query}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("Send code"),
+        "the publish connection signs in first: {body}"
+    );
+    assert!(
+        !body.contains(">Allow<"),
+        "no consent before sign-in: {body}"
+    );
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
+
+    let (status, _, body) = send(
+        &publish.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", "ana@example.com"),
+            ]),
+        ),
     )
-    .await
-    .unwrap();
-    assert_eq!(connections.len(), 2);
-    let mut products: Vec<&str> = connections.iter().map(|c| c.product.as_str()).collect();
-    products.sort_unstable();
-    assert_eq!(products, ["outer", "studio"]);
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code = captured(&publish.codes, "ana@example.com");
+    let (status, headers, body) = send(
+        &publish.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "code"),
+                ("email", "ana@example.com"),
+                ("code", &code),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = set_session(&headers);
+    let body = if body.contains("Terms") {
+        let (status, _, body) = send(
+            &publish.app,
+            post_form(
+                "/oauth/authorize",
+                &form(&[
+                    ("request_id", &request_id),
+                    ("csrf", &csrf),
+                    ("step", "terms"),
+                    ("accept", "yes"),
+                ]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    } else {
+        body
+    };
+    assert!(body.contains(">Allow<"), "consent before the code: {body}");
+    let mut req = post_form(
+        "/oauth/authorize",
+        &form(&[
+            ("request_id", &request_id),
+            ("csrf", &csrf),
+            ("step", "decision"),
+            ("allow", "yes"),
+        ]),
+    );
+    req.headers_mut().insert("cookie", session.parse().unwrap());
+    let (status, _, body) = send(&publish.app, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let params = return_query(&body);
+    assert_eq!(
+        params.get("state").map(String::as_str),
+        Some("publish-state")
+    );
+    let tokens: serde_json::Value = exchange(&publish, &client_id, &params, &redirect_uri).await;
+    assert!(tokens["refresh_token"]
+        .as_str()
+        .is_some_and(|token| !token.is_empty()));
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    assert!(
+        auth::resolve_bearer(&publish.state.pool, &publish.state.config, &access)
+            .await
+            .unwrap()
+            .is_some(),
+        "the publish token resolves on the MCP path"
+    );
+    let (status, _, _) = get_account(&publish, Some(&access)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an MCP token 401s at Studio's endpoint"
+    );
 }
 
-/// All Studio users arrive from Studio's one address: bad tokens use up the
-/// address's budget, but a valid token still gets its answer, counted
+/// All Studio users arrive through Studio's one address: bad tokens use up
+/// the address's budget, but a valid token still gets its answer, counted
 /// against its own account.
 #[tokio::test]
 async fn studio_account_budget_is_per_account_for_valid_tokens() {
     let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (status, tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "budget").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
     assert_eq!(status, StatusCode::OK, "{tokens}");
     let access = tokens["access_token"].as_str().unwrap().to_string();
     let fill = async |key: &str| {
@@ -4977,35 +5050,4 @@ async fn studio_account_budget_is_per_account_for_valid_tokens() {
     fill(&format!("account:{}", doc["account_id"].as_str().unwrap())).await;
     let (status, _, body) = get_account(&flow, Some(&access)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-}
-
-/// The endpoint asks for the `studio` scope, not just the Studio resource.
-#[tokio::test]
-async fn studio_account_needs_the_studio_scope() {
-    let flow = studio_flow().await;
-    let redirect_uri = "https://app.example/cb";
-    let client_id = dcr_client(&flow.app, redirect_uri).await;
-    let url = param_authorize_url(
-        &client_id,
-        redirect_uri,
-        STUDIO_SCOPE,
-        Some(STUDIO_RESOURCE),
-    );
-    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
-    let params = allow(&flow, &request_id, &csrf, &session).await;
-    let (_, tokens) = exchange_at(
-        &flow,
-        &client_id,
-        &params,
-        redirect_uri,
-        Some(STUDIO_RESOURCE),
-    )
-    .await;
-    let access = tokens["access_token"].as_str().unwrap().to_string();
-    sqlx::query("UPDATE oauthAccessToken SET scopes = 'offline_access'")
-        .execute(&flow.state.pool)
-        .await
-        .unwrap();
-    let (status, _, body) = get_account(&flow, Some(&access)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
