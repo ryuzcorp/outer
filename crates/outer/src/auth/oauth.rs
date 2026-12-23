@@ -347,6 +347,20 @@ type RefreshRow = (
     i64,
     Option<i64>,
 );
+/// One Studio `/oauth/account` lookup row: token expiry, consent id,
+/// account id, display name, email, plan, the grant's last use, and the
+/// account's ban flag plus its expiry.
+type StudioAccountRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<i64>,
+    i64,
+    Option<i64>,
+);
 async fn load_request(
     pool: &SqlitePool,
     id: &str,
@@ -1988,7 +2002,7 @@ async fn account(
     // The Studio resource only: pre-Studio rows store NULL and mean Outer's
     // MCP, so they never match. The `user` join rejects deleted accounts;
     // a live ban rejects below, an expired temporary one no longer counts.
-    let row: Option<(i64, String, String, Option<String>, String, String, Option<i64>, i64, Option<i64>)> = sqlx::query_as(
+    let row: Option<StudioAccountRow> = sqlx::query_as(
         "SELECT t.expiresAt, t.referenceId, u.id, u.name, u.email, u.plan, c.lastUsedAt, u.banned, u.banExpires \
          FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
          JOIN user u ON u.id = c.userId \

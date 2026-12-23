@@ -2397,6 +2397,49 @@ mod tests {
     }
 
     #[test]
+    fn studio_resource_is_optional_but_must_be_its_own_https_url() {
+        let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
+        assert!(cfg.studio_resource.is_none(), "unset means no Studio");
+
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_STUDIO_RESOURCE", "https://studio.outer.now/mcp"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.studio_resource.as_deref(),
+            Some("https://studio.outer.now/mcp")
+        );
+
+        for bad in ["not a url", "ftp://studio.outer.now/mcp"] {
+            let err = Config::from_vars(&vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_STUDIO_RESOURCE", bad),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.iter().any(|p| p.starts_with("OUTER_STUDIO_RESOURCE")),
+                "{bad:?} must be refused: {err:?}"
+            );
+        }
+
+        // The Studio resource must name something other than Outer's own
+        // MCP URL, or every token would be ambiguous.
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_DOMAIN", "outer.localhost"),
+            ("OUTER_LISTEN", "127.0.0.1:8080"),
+            ("OUTER_STUDIO_RESOURCE", "http://outer.localhost:8080/mcp"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter()
+                .any(|p| p.contains("must not be Outer's own MCP URL")),
+            "the MCP URL itself must be refused: {err:?}"
+        );
+    }
+
+    #[test]
     fn rejects_bad_listen_address_and_bad_domain_together() {
         let err = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
