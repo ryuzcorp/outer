@@ -17,6 +17,8 @@ import { defineConfig } from "vite-plus";
 // Areia rules — ultracite oxlint core plus anti-slop and ilha/oxlint —
 // applied through `overrides` scoped to its paths only, so the website
 // and dashboard keep exactly the rules and formatting they have today.
+// The studio_exec runner (apps/runner) is new code, so it follows the
+// same stricter rules despite not being a workspace app.
 // The plugin implementations load globally (oxlint cannot scope
 // `jsPlugins` per path), but their rules switch on only inside the
 // Studio override; with no rule enabled elsewhere they change nothing
@@ -34,10 +36,6 @@ const ignorePatterns = [
   "apps/website/public/**",
   "apps/website/brand-src/**",
   "apps/dashboard/public/**",
-  // The studio_exec runner (apps/runner) is a Cloudflare worker, not a
-  // workspace app: no package.json, no workspace deps. `vp` skips it; its
-  // contract is pinned by the Rust end-to-end test instead.
-  "apps/runner/**",
   // Studio build output: the committed frame bundle is generated
   // (regenerate with `bun ./build-frame.ts` in packages/areia), and
   // the embedded sample (regenerate with `bun ./build-sample.ts` in
@@ -58,14 +56,16 @@ const { ignorePatterns: _ultraciteIgnores, ...ultraciteFmt } = ultracite;
 export default defineConfig({
   fmt: {
     ignorePatterns: [...(ultracite.ignorePatterns ?? []), ...ignorePatterns],
-    overrides: [{ files: ["apps/studio/**", "packages/areia/**"], ...ultraciteFmt }],
+    overrides: [
+      { files: ["apps/studio/**", "packages/areia/**", "apps/runner/**"], ...ultraciteFmt },
+    ],
   },
   lint: {
     ignorePatterns,
     jsPlugins: [...(antiSlop.jsPlugins ?? []), "ilha/oxlint"],
     overrides: [
       {
-        files: ["apps/studio/**", "packages/areia/**"],
+        files: ["apps/studio/**", "packages/areia/**", "apps/runner/**"],
         rules: {
           ...antiSlop.rules,
           ...core.rules,
@@ -75,6 +75,19 @@ export default defineConfig({
           "oxlint-plugin-ilha/no-primitive-outside-component": "error",
           "oxlint-plugin-ilha/no-react-props": "error",
           "oxlint-plugin-ilha/require-key-in-map": "error",
+        },
+      },
+      {
+        // The studio_exec runner: a Cloudflare worker validating hostile
+        // socket input at its boundary. Its contract is shape checks
+        // (`typeof`, single-statement guards) and exactly two isolate
+        // classes (the `Bridge` entrypoint plus the `Run` object), so the
+        // three rules below stay off here; everything else still applies.
+        files: ["apps/runner/**"],
+        rules: {
+          "anti-slop/no-runtime-typeof": "off",
+          "anti-slop/require-readable-spacing": "off",
+          "eslint/max-classes-per-file": "off",
         },
       },
       {

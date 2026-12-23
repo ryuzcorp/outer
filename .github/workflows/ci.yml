@@ -43,6 +43,8 @@ jobs:
               - '.dockerignore'
               - 'deploy/noite.pin'
               - 'deploy/noite.compose.yaml'
+              - 'deploy/compose.yaml'
+              - 'apps/runner/**'
               - 'e2e/**'
               - '.github/workflows/ci.yml'
             web:
@@ -191,7 +193,12 @@ jobs:
           # on push and the PR base on pull requests.
           fetch-depth: 0
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
-      - run: shellcheck .githooks/pre-{commit,push} deploy/*.sh scripts/*.sh
+      - run: shellcheck .githooks/pre-{commit,push} deploy/*.sh scripts/*.sh e2e/runner.sh
+      # The studio_exec runner contract, against the pinned Cello image
+      # with the compose service's own flags and address. Docker is on the
+      # runner; the image pull dominates the runtime (well under a minute
+      # warm).
+      - run: bash e2e/runner.sh
       - run: bash deploy/test-release-preflight.sh
       - run: scripts/check-pins.sh
       - run: scripts/check-vice-fixtures.sh

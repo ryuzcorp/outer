@@ -35,8 +35,10 @@ const MAX_IN_FLIGHT = 16;
 // One printed log line: strings as-is, everything else as compact JSON,
 // never throwing (a log argument must not break the run it logs). Runs
 // inside the loaded worker (embedded below), so it takes no outer scope.
-function printArg(value) {
-  if (typeof value === "string") return value;
+const printArg = (value) => {
+  if (typeof value === "string") {
+    return value;
+  }
   try {
     const text = JSON.stringify(value);
     return text === undefined ? String(value) : text;
@@ -47,7 +49,7 @@ function printArg(value) {
       return "[unprintable]";
     }
   }
-}
+};
 
 // The program's worker: built per run from the helpers above (same source,
 // no drift) plus the studio object, which reaches back over the socket
@@ -164,7 +166,7 @@ export class Run extends DurableObject {
   closed = false;
   ws = null;
 
-  async fetch(req) {
+  fetch(_req) {
     const { 0: client, 1: server } = new WebSocketPair();
     server.accept();
     this.ws = server;
@@ -191,16 +193,22 @@ export class Run extends DurableObject {
     } catch {
       return;
     }
-    if (message === null || typeof message !== "object") return;
+    if (message === null || typeof message !== "object") {
+      return;
+    }
     if (message.code !== undefined) {
       this.start(message);
       return;
     }
     // A studio answer: the raw text goes back to the program, which
     // validates it. Unknown ids are late answers to a closed run.
-    if (typeof message.id !== "number") return;
+    if (typeof message.id !== "number") {
+      return;
+    }
     const reply = this.pending.get(message.id);
-    if (reply === undefined) return;
+    if (reply === undefined) {
+      return;
+    }
     this.pending.delete(message.id);
     reply(event.data);
   }
@@ -209,7 +217,9 @@ export class Run extends DurableObject {
   // JSON string (cloneable across the isolate boundary), and the promise
   // resolves with the raw reply text for the program to validate.
   call(name, args) {
-    if (this.closed) return Promise.reject(new Error("the run ended: the connection closed"));
+    if (this.closed) {
+      return Promise.reject(new Error("the run ended: the connection closed"));
+    }
     if (this.pending.size >= MAX_IN_FLIGHT) {
       return Promise.reject(
         new Error("too many studio calls in flight; await them before starting more"),
@@ -218,11 +228,15 @@ export class Run extends DurableObject {
     if (typeof args !== "string" || args.length > MAX_RESULT_BYTES) {
       return Promise.reject(new Error(`studio call ${name} takes JSON arguments only`));
     }
-    const id = this.nextId++;
+    const id = this.nextId;
+    this.nextId += 1;
     return new Promise((resolve, reject) => {
       this.pending.set(id, (reply) => {
-        if (reply instanceof Error) reject(reply);
-        else resolve(reply);
+        if (reply instanceof Error) {
+          reject(reply);
+        } else {
+          resolve(reply);
+        }
       });
       try {
         this.ws.send(JSON.stringify({ id, name, args: JSON.parse(args) }));
@@ -235,7 +249,9 @@ export class Run extends DurableObject {
 
   async start({ code, cpuMs, form }) {
     // One run per object: a second opener is a bug, not a second run.
-    if (this.started) return;
+    if (this.started) {
+      return;
+    }
     this.started = true;
     const done = await this.run(code, cpuMs, form);
     try {
@@ -314,7 +330,9 @@ export class Run extends DurableObject {
 
 export default {
   fetch(req, env) {
-    if (req.headers.get("upgrade") !== "websocket") return new Response("runner", { status: 200 });
+    if (req.headers.get("upgrade") !== "websocket") {
+      return new Response("runner", { status: 200 });
+    }
     // A fresh object per connection: one run each, never shared.
     return env.RUN.get(env.RUN.newUniqueId()).fetch(req);
   },
