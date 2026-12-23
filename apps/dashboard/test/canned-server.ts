@@ -344,6 +344,23 @@ Bun.serve({
     const method = req.method;
     if (u.pathname.startsWith("/api/")) {
       if (SIGNEDOUT) return json({ error: "unauthorized", message: "signed out" }, 401);
+      // The D1 grid reads rows with POST (filters ride the body).
+      if (
+        method === "POST" &&
+        /^\/api\/console\/apps\/[^/]+\/data\/d1\/DB\/tables\/[^/]+\/rows$/.test(u.pathname)
+      )
+        return json({
+          table: "notes",
+          columns: ["id", "body"],
+          rows: [
+            ["1", "first"],
+            ["2", "second"],
+            ["3", "third"],
+          ],
+          total: 3,
+          page: 0,
+          page_size: 50,
+        });
       if (method !== "GET") return json({ ok: true });
       const p = u.pathname;
       if (p === "/api/console/me")
@@ -491,19 +508,21 @@ Bun.serve({
               { name: "users", row_count: 12 },
             ],
           });
-        if (rest.startsWith("/data/d1/DB/schema/"))
+        if (/^\/data\/d1\/DB\/tables\/[^/]+\/schema$/.test(rest)) {
+          const table = decodeURIComponent(rest.split("/")[5]);
           return json({
             binding: "DB",
-            table: "notes",
+            table,
             columns: [
               { name: "id", type: "TEXT", not_null: true, default_value: null, pk: 1 },
               { name: "body", type: "TEXT", not_null: false, default_value: null, pk: 0 },
             ],
             foreign_keys: [],
-            indexes: [],
-            sql: "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)",
+            indexes: [{ name: `idx_${table}_id`, unique: false, columns: ["id"] }],
+            sql: `CREATE TABLE ${table} (id TEXT PRIMARY KEY, body TEXT)`,
           });
-        if (rest.startsWith("/data/d1/DB/rows/"))
+        }
+        if (/^\/data\/d1\/DB\/tables\/[^/]+\/rows$/.test(rest))
           return json({
             table: "notes",
             columns: ["id", "body"],

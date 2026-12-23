@@ -2170,7 +2170,7 @@ export function Console() {
                       <a
                         key={opt.hours}
                         href={hrefFor(r, { range: opt.hours })}
-                        class={segmentedControlItem({ checked: r.range === opt.hours })}
+                        class={`${segmentedControlItem({ checked: r.range === opt.hours })} ${x(ui.plainLink)}`}
                         title={opt.title}
                         aria-pressed={ariaState(r.range === opt.hours)}
                         onclick={(e: Event) => linkTo(e, () => navigate({ range: opt.hours }))}

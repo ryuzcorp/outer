@@ -240,7 +240,7 @@ export function Palette(props: PaletteProps) {
                     <button
                       type="button"
                       tabindex={-1}
-                      class={`${commandItem({ highlighted: selected })} ${x(ui.minW0)}`}
+                      class={`${commandItem({ highlighted: selected })} ${x(ui.minW0, ui.rowButton)}`}
                       onclick={() => void run(entry.item)}
                       onmousemove={() => {
                         if (active() !== i) {

@@ -153,8 +153,6 @@ const v = stylex.create({
     transitionDuration: "160ms",
     transitionProperty: "transform",
   },
-  // --- card body (coatx cardContent only pads inline) ----------------------
-  cardBody: { paddingBlock: "1.5rem" },
   // --- soft status tones (coatx has no soft variants) ---------------------
   toneSuccess: {
     backgroundColor: `color-mix(in oklab, ${statusTokens.success} 12%, transparent)`,
@@ -383,7 +381,7 @@ export function EmptyState({
   return (
     <section class={`${card()} ${x(ui.minW0)}`} role="status" aria-label={title}>
       <div
-        class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.itemsCenter, ui.py8, ui.textCenter)}`}
+        class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.itemsCenter, ui.py8, ui.textCenter)}`}
       >
         {inner}
       </div>
@@ -798,7 +796,7 @@ export function OverviewView({
       )}
       <div class={x(ui.minW0, v.grid2col)}>
         <section class={`${card()} ${x(ui.minW0)}`} aria-label="Latest deploy">
-          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
             <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
               <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Latest deploy">
                 Latest deploy
@@ -816,14 +814,14 @@ export function OverviewView({
                 Deploys your agent ships will show up here.
               </EmptyState>
             ) : (
-              <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
+              <ul class={`${itemGroup()} ${x(ui.minW0, ui.flushList)}`}>
                 <DeployRow deploy={app.deploys[0]} />
               </ul>
             )}
           </div>
         </section>
         <section class={`${card()} ${x(ui.minW0)}`} aria-label="Latest agent actions">
-          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
             <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
               <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Latest agent actions">
                 Latest agent actions
@@ -858,7 +856,7 @@ export function OverviewView({
                   Your agent's tool calls will show up here.
                 </EmptyState>
               ) : (
-                <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
+                <ul class={`${itemGroup()} ${x(ui.minW0, ui.flushList)}`}>
                   {actions.state.actions.slice(0, 5).map((a) => (
                     <li key={a.id} class={`${item()} ${x(ui.minW0, ui.textSm2)}`}>
                       <span class={`${outcomeBadge(a.outcome)} ${x(ui.shrink0)}`} title={a.outcome}>
@@ -882,7 +880,7 @@ export function OverviewView({
       </div>
       {errors.kind === "ready" && errors.value.issues.length > 0 && (
         <section class={`${card()} ${x(ui.minW0)}`} aria-label="Open errors">
-          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
             <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
               <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Open errors">
                 Open errors
@@ -895,7 +893,7 @@ export function OverviewView({
                 View all
               </a>
             </div>
-            <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
+            <ul class={`${itemGroup()} ${x(ui.minW0, ui.flushList)}`}>
               {errors.value.issues
                 .filter((i) => i.status === "open")
                 .slice(0, 3)
@@ -1099,7 +1097,7 @@ export function MetricsView({
         class={`${card()} ${x(ui.minW0)}`}
         aria-label={summary.buckets.length > 200 ? "Daily requests" : "Hourly requests"}
       >
-        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
           <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
             <h2
               class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`}
@@ -1118,7 +1116,7 @@ export function MetricsView({
         </div>
       </section>
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Top paths">
-        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
           <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
             <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Top paths">
               Top paths
@@ -1170,7 +1168,7 @@ export function MetricsView({
         </div>
       </section>
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Traffic">
-        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
           <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
             <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Traffic">
               Traffic
@@ -1231,7 +1229,7 @@ export function ActionsView({
   }
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Agent actions">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <div class={`${tableContainer()} ${x(ui.minW0)}`}>
           <table class={`${table()} ${x(v.tableFixed, ui.wFull, v.minW46)}`}>
             <colgroup>
@@ -2009,7 +2007,7 @@ export function SecretsView({
   return (
     <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="About secrets">
-        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
           <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.opacity60)}>
             Add them here or have your agent set them over MCP. Values are write-only: they're
             encrypted on the server, never shown again, and reach the app as Worker env vars when it
@@ -2029,7 +2027,7 @@ export function SecretsView({
       )}
       {canWrite ? (
         <section class={`${card()} ${x(ui.minW0)}`} aria-label="Add secret">
-          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
             <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Add secret">
               Add secret
             </h2>
@@ -2112,7 +2110,7 @@ export function SecretsView({
         </EmptyState>
       ) : (
         <section class={`${card()} ${x(ui.minW0)}`} aria-label="Secrets">
-          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
             <div class={`${tableContainer()} ${x(ui.minW0)}`}>
               <table class={`${table()} ${x(v.tableFixed, ui.wFull)}`}>
                 {canWrite ? (
@@ -2398,7 +2396,7 @@ export function DomainsCard({
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Custom domain">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
           <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>
             Custom domain
@@ -2678,7 +2676,7 @@ export function CollaboratorsCard({
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Collaborators">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
           <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.textBase)}`}>
             Collaborators
@@ -2899,7 +2897,7 @@ export function SettingsView({
   return (
     <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Settings">
-        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
           <dl class={x(ui.m0, ui.minW0, ui.flexCol, ui.gap2)}>
             <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
               <dt class={x(v.w90, ui.shrink0, ui.opacity60)}>App</dt>
@@ -3055,7 +3053,7 @@ function VisibilityCard({
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Visibility">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Visibility">
           Visibility
           {pending() && (
@@ -3200,7 +3198,7 @@ function VisitorAccessCard({
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Visitor access">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Visitor access">
           Visitor access
           {!isPro && (
@@ -3340,7 +3338,7 @@ function AdultsOnlyCard({ app, onRefresh }: { app: AppDetail; onRefresh: () => v
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Adults only">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Adults only">
           Adults only
           {app.adults_only && (
@@ -3411,7 +3409,7 @@ function BrowserTelemetryCard({ app, onRefresh }: { app: AppDetail; onRefresh: (
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Browser errors">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Browser errors">
           Browser errors
           {app.browser_telemetry && (
@@ -3490,7 +3488,7 @@ function ExportCard({ app, plan }: { app: AppDetail; plan: string }) {
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Export code">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
           <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>
             Export code
@@ -3599,7 +3597,7 @@ function KeepWarmCard({
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Keep warm">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Keep warm">
           Keep warm
           {!isPro && (
@@ -3683,7 +3681,7 @@ function NotifyCard({ app, onRefresh }: { app: AppDetail; onRefresh: () => void 
 
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Notification emails">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Notification emails">
           Notification emails
           {pending() && (
@@ -3780,7 +3778,7 @@ function DangerZone({ app, onDeleted }: { app: AppDetail; onDeleted: () => void 
 
   return (
     <section class={`${card()} ${x(v.borderError, ui.minW0)}`} aria-label="Danger zone">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate, ui.dangerText)}`} title="Danger zone">
           Danger zone
         </h2>
@@ -3943,7 +3941,7 @@ function ModerationStatsCard({
   if (panel.kind === "error") {
     return (
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Overview">
-        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
           <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Overview</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
@@ -3955,7 +3953,7 @@ function ModerationStatsCard({
   const secs = (ms: number | null): string => (ms === null ? "—" : `${(ms / 1000).toFixed(1)}s`);
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Overview">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Overview</h2>
         <div class={x(ui.minW0, v.gridAdmin)}>
           <StatCell
@@ -4156,7 +4154,7 @@ function ModerationQueueCard({
   if (panel.kind === "error") {
     return (
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Moderation queue">
-        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
           <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Moderation queue</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
@@ -4167,7 +4165,7 @@ function ModerationQueueCard({
   const target = pending();
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Moderation queue">
-      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Moderation queue</h2>
         {notice() && (
           <div class={`${alert()} ${x(v.toneSuccess, ui.minW0)}`} role="status">
