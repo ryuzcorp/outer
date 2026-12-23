@@ -159,7 +159,7 @@ function R2Page({
   });
 
   if (loadError() && data() === null) {
-    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
+    return <p class={x(ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (data() === null) {
@@ -370,7 +370,7 @@ function R2Page({
         </div>
       </div>
       {failure() ? (
-        <p class={x(ui.m0, ui.textSm, ui.dangerText, ui.breakWords, ui.px3, ui.py1)}>{failure()}</p>
+        <p class={x(ui.textSm, ui.dangerText, ui.breakWords, ui.px3, ui.py1)}>{failure()}</p>
       ) : null}
       {checkedKeys.length > 0 ? (
         <div
@@ -611,7 +611,7 @@ export function R2View({ slug }: { slug: string }) {
   });
 
   if (loadError() && buckets() === null) {
-    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
+    return <p class={x(ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (buckets() === null) {
@@ -633,8 +633,8 @@ export function R2View({ slug }: { slug: string }) {
           <span class={x(s.iconCircle, ui.sunken)} aria-hidden="true">
             <DatabaseIcon />
           </span>
-          <h3 class={`${cardTitle()} ${x(ui.m0, ui.textBase)}`}>No R2 buckets yet</h3>
-          <p class={x(ui.m0, ui.textSm, ui.opacity60, s.emptyCopy)}>
+          <h3 class={`${cardTitle()} ${x(ui.textBase)}`}>No R2 buckets yet</h3>
+          <p class={x(ui.textSm, ui.opacity60, s.emptyCopy)}>
             Declare an <code>r2_buckets</code> binding in <code>void.config.ts</code> and deploy.
             Then browse, preview, upload and delete the files your app stores there.
           </p>

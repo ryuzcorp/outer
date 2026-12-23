@@ -19,6 +19,7 @@ import { nativeSelect, nativeSelectIcon, nativeSelectWrapper } from "coatx/nativ
 import { switchRoot, switchThumb } from "coatx/switch";
 import { x, ui } from "../ui.stylex.ts";
 import { action, followLogs, type LogsPage, type QueryLogsInput } from "../actions/observe.ts";
+import { adoptLogsPanel } from "./logs-panel.ts";
 import { CopyButton, type Panel } from "../common.tsx";
 import { when, type LogLine } from "../api.ts";
 import { ChevronDownIcon, LogsIcon } from "../icons.tsx";
@@ -115,15 +116,26 @@ export function LogsView({
   const range = atom("all");
 
   // Adopt the shell's quiet poll until the user takes over (filter,
-  // pagination or follow): the view owns fetching after that.
-  if (!dirty() && panel.kind === "ready" && synced() !== panel.value) {
-    synced.set(panel.value);
-    lines.set(panel.value);
-    busy.set(false);
-    hasMore.set(panel.value.length >= PAGE_SIZE);
+  // pagination or follow): the view owns fetching after that. A failed
+  // poll adopts its message — the API 503s when the backend is down, and
+  // ignoring the error would hang the view on its skeleton.
+  const adopted = adoptLogsPanel(
+    { lines: lines(), synced: synced(), error: error(), busy: busy() },
+    panel,
+    dirty(),
+  );
+  if (adopted.lines !== lines()) {
+    lines.set(adopted.lines);
   }
-  if (!dirty() && panel.kind === "loading" && lines() === null) {
-    busy.set(true);
+  if (adopted.synced !== synced()) {
+    synced.set(adopted.synced);
+    hasMore.set((adopted.lines ?? []).length >= PAGE_SIZE);
+  }
+  if (adopted.error !== error()) {
+    error.set(adopted.error);
+  }
+  if (adopted.busy !== busy()) {
+    busy.set(adopted.busy);
   }
   // The shell reuses one LogsView across apps: a follow started for
   // another app stops here instead of feeding its tail into this view.
@@ -393,12 +405,12 @@ export function LogsView({
             </span>
           </div>
           {error() && (
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
               {error()}
             </p>
           )}
           {followNote() && (
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)} role="status">
+            <p class={x(ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)} role="status">
               {followNote()}
             </p>
           )}
@@ -411,10 +423,10 @@ export function LogsView({
               Lines your app writes will show up here.
             </EmptyState>
           ) : (
-            <ol id="log-list" class={`log-list${wrap() ? "" : " nowrap"}`}>
+            <ol id="log-list" class={wrap() ? undefined : x(ui.whitespaceNowrap)}>
               {shown.map((entry) => (
-                <li key={entry.seq} class={`log-line is-${entry.stream}`} title={when(entry.ts)}>
-                  <span class="log-stream" aria-hidden="true">
+                <li key={entry.seq} class={x(ui.logLine)} title={when(entry.ts)}>
+                  <span class={x(ui.shrink0)} aria-hidden="true">
                     {entry.stream === "stderr" ? "!" : ">"}
                   </span>
                   <code class={x(s.logCode)} title={entry.mapped ? entry.line : undefined}>

@@ -41,7 +41,7 @@ const s = stylex.create({
 export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
   <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap4, ui.overflowAuto, ui.p4)}>
     <section class={x(ui.flexCol, ui.gap2)}>
-      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>Columns</h2>
+      <h2 class={x(ui.textSm, ui.fontSemibold, ui.mutedText)}>Columns</h2>
       <div class={tableContainer()}>
         <table class={table()}>
           <thead class={tableHeader()}>
@@ -77,9 +77,9 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
     </section>
 
     <section class={x(ui.flexCol, ui.gap2)}>
-      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>Indexes</h2>
+      <h2 class={x(ui.textSm, ui.fontSemibold, ui.mutedText)}>Indexes</h2>
       {schema.indexes.length === 0 ? (
-        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>No indexes.</p>
+        <p class={x(ui.textSm, ui.mutedText)}>No indexes.</p>
       ) : (
         <div class={tableContainer()}>
           <table class={table()}>
@@ -107,9 +107,9 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
     </section>
 
     <section class={x(ui.flexCol, ui.gap2)}>
-      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>Foreign keys</h2>
+      <h2 class={x(ui.textSm, ui.fontSemibold, ui.mutedText)}>Foreign keys</h2>
       {schema.foreign_keys.length === 0 ? (
-        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>No foreign keys.</p>
+        <p class={x(ui.textSm, ui.mutedText)}>No foreign keys.</p>
       ) : (
         <div class={tableContainer()}>
           <table class={table()}>
@@ -135,9 +135,9 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
     </section>
 
     <section class={x(ui.flexCol, ui.gap2)}>
-      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>CREATE statement</h2>
+      <h2 class={x(ui.textSm, ui.fontSemibold, ui.mutedText)}>CREATE statement</h2>
       {schema.sql === null ? (
-        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>No CREATE statement found for this table.</p>
+        <p class={x(ui.textSm, ui.mutedText)}>No CREATE statement found for this table.</p>
       ) : (
         <div class={x(s.preWrap)}>
           <CopyButton

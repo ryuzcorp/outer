@@ -89,7 +89,7 @@ function R2TextPreview({
   });
 
   if (loadError()) {
-    return <p class={`${x(ui.m0, ui.textSm, ui.dangerText)}`}>{loadError()}</p>;
+    return <p class={`${x(ui.textSm, ui.dangerText)}`}>{loadError()}</p>;
   }
 
   if (data() === null) {
@@ -98,7 +98,7 @@ function R2TextPreview({
 
   if (data()!.text === null) {
     return (
-      <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
+      <p class={x(ui.textSm, ui.opacity60)}>
         {data()!.truncated
           ? "This object is larger than the preview cap — download it to inspect the body."
           : "This object is not UTF-8 text, so there is nothing to preview."}
@@ -113,7 +113,7 @@ function R2TextPreview({
     <div class={x(ui.flexCol, ui.gap1, ui.minW0)}>
       <pre class={`${x(s.previewPre, ui.sunken, ui.fontMono)}`}>{body}</pre>
       {data()!.truncated ? (
-        <p class={x(ui.m0, ui.textXs, ui.opacity60)}>
+        <p class={x(ui.textXs, ui.opacity60)}>
           Preview truncated — download the file for the whole body.
         </p>
       ) : null}
@@ -152,7 +152,7 @@ export function R2DetailPanel({
         <R2TextPreview key={object.key} slug={slug} bucket={bucket} object={object} />
       ) : null}
       {kind === "binary" ? (
-        <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
+        <p class={x(ui.textSm, ui.opacity60)}>
           No preview for this type — download it to inspect the bytes.
         </p>
       ) : null}

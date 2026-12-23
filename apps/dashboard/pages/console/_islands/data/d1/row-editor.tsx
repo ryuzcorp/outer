@@ -609,7 +609,7 @@ export const RowEditor = ({
     >
       <div class={x(s.sheet)}>
         <header class={x(ui.flexRow, ui.itemsCenter, ui.gap2, ui.px4, ui.py3, s.hairlineBottom)}>
-          <h3 id={titleId} tabindex="-1" class={x(ui.m0, ui.textLg, ui.fontSemibold, s.noOutline)}>
+          <h3 id={titleId} tabindex="-1" class={x(ui.textLg, ui.fontSemibold, s.noOutline)}>
             {title}
             <span class={x(ui.fontNormal, ui.mutedText)}> · {schema.table}</span>
           </h3>
@@ -656,7 +656,7 @@ export const RowEditor = ({
               </button>
             </div>
           )}
-          {failure() === "" ? null : <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{failure()}</p>}
+          {failure() === "" ? null : <p class={x(ui.dangerText, ui.textSm)}>{failure()}</p>}
           {schema.columns.map((column) => {
             const draft = drafts()[column.name] ?? draftFromCell(original[column.name] ?? null);
 

@@ -47,7 +47,7 @@ export function fetchTelemetry(): Promise<TelemetrySummary> {
 
 function WindowTable({ window }: { window: TelemetryWindow }) {
   if (window.tools.length === 0) {
-    return <p class={x(ui.m0, ui.opacity60)}>No tool calls in this window yet.</p>;
+    return <p class={x(ui.opacity60)}>No tool calls in this window yet.</p>;
   }
   return (
     <div class={`${tableContainer()} ${x(ui.minW0)}`}>
@@ -109,7 +109,7 @@ export function TelemetryCard({
     return (
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Tool telemetry">
         <div class={`${cardContent()} ${x(ui.minW0)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Tool telemetry</h2>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.textBase)}`}>Tool telemetry</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
       </section>
@@ -119,8 +119,8 @@ export function TelemetryCard({
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Tool telemetry">
       <div class={`${cardContent()} ${x(ui.minW0)}`}>
-        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Tool telemetry</h2>
-        <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity70)}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.textBase)}`}>Tool telemetry</h2>
+        <p class={x(ui.minW0, ui.textSm, ui.opacity70)}>
           24h:{" "}
           {s.day.sessions_with_commits === 0
             ? "no commits yet"
@@ -131,9 +131,9 @@ export function TelemetryCard({
             ? "no commits yet"
             : `${s.week.calls_per_commit.toFixed(1)} calls/commit over ${s.week.sessions_with_commits} session(s)`}
         </p>
-        <h3 class={x(ui.m0, ui.minW0, ui.textSm, ui.fontSemibold)}>Last 24 hours</h3>
+        <h3 class={x(ui.minW0, ui.textSm, ui.fontSemibold)}>Last 24 hours</h3>
         <WindowTable window={s.day} />
-        <h3 class={x(ui.m0, ui.minW0, ui.textSm, ui.fontSemibold)}>Last 7 days</h3>
+        <h3 class={x(ui.minW0, ui.textSm, ui.fontSemibold)}>Last 7 days</h3>
         <WindowTable window={s.week} />
       </div>
     </section>

@@ -31,7 +31,7 @@ import { x, ui } from "../ui.stylex.ts";
 import { statusTokens } from "../theme.stylex.ts";
 
 import { shortSha, when, type ConsoleDeploy } from "../api.ts";
-import { CopyButton, timeAgo, type Panel } from "../common.tsx";
+import { CopyButton, timeAgo, type Panel, errorMessage } from "../common.tsx";
 import {
   actions,
   type CompareResult,
@@ -196,8 +196,8 @@ function Empty({ title, children }: { title: string; children?: View }) {
         >
           <DeploysIcon />
         </span>
-        <h3 class={x(ui.m0, ui.minW0, ui.textBase, ui.fontSemibold)}>{title}</h3>
-        {children && <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>{children}</p>}
+        <h3 class={x(ui.minW0, ui.textBase, ui.fontSemibold)}>{title}</h3>
+        {children && <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>{children}</p>}
       </div>
     </section>
   );
@@ -349,9 +349,9 @@ function diffLineClass(line: string): string {
 function DiffSection({ path, lines }: { path: string; lines: string[] }) {
   const big = lines.length > 120;
   const body = (
-    <ol class={`log-list ${x(ui.m0)}`} aria-label={`Patch for ${path}`}>
+    <ol aria-label={`Patch for ${path}`}>
       {lines.map((line, i) => (
-        <li key={i} class={`log-line ${diffLineClass(line)}`}>
+        <li key={i} class={`${x(ui.logLine)} ${diffLineClass(line)}`}>
           <code>{line === "" ? " " : line}</code>
         </li>
       ))}
@@ -432,7 +432,7 @@ export function CodeView({
       }
     } catch (err: unknown) {
       if (epoch === my) {
-        history.set({ kind: "error", message: String(err) });
+        history.set({ kind: "error", message: errorMessage(err) });
       }
     }
   }
@@ -456,7 +456,7 @@ export function CodeView({
       }
     } catch (err: unknown) {
       if (epoch === my) {
-        tree.set({ kind: "error", message: String(err) });
+        tree.set({ kind: "error", message: errorMessage(err) });
       }
     }
   }
@@ -474,7 +474,7 @@ export function CodeView({
       }
     } catch (err: unknown) {
       if (epoch === my) {
-        file.set({ kind: "error", message: String(err) });
+        file.set({ kind: "error", message: errorMessage(err) });
       }
     }
   }
@@ -494,7 +494,7 @@ export function CodeView({
       }
     } catch (err: unknown) {
       if (epoch === my) {
-        diff.set({ kind: "error", message: String(err) });
+        diff.set({ kind: "error", message: errorMessage(err) });
       }
     }
   }
@@ -511,7 +511,7 @@ export function CodeView({
       }
     } catch (err: unknown) {
       if (epoch === my) {
-        compared.set({ kind: "error", message: String(err) });
+        compared.set({ kind: "error", message: errorMessage(err) });
       }
     }
   }
@@ -592,7 +592,7 @@ export function CodeView({
             <div class={`${skeleton()} ${x(ui.wFull, s.skelSm)}`} aria-hidden="true" />
           )}
           {historyPanel.kind === "error" && (
-            <p class={`${x(ui.m0, ui.minW0, ui.breakWords, ui.textSm)}`} role="alert">
+            <p class={`${x(ui.minW0, ui.breakWords, ui.textSm)}`} role="alert">
               <span class={x(ui.dangerText)}>
                 Couldn&apos;t load versions: {historyPanel.message}
               </span>{" "}
@@ -734,7 +734,7 @@ function FilesTab({
   return (
     <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       {tree.value.truncated && (
-        <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+        <p class={`${alert()} ${x(ui.minW0, ui.textSm2)}`} role="note">
           <span class={x(ui.minW0, ui.breakWords)}>
             Listing cut at {tree.value.files.length.toLocaleString()} files — narrow it with a
             version that touches fewer paths.
@@ -744,13 +744,13 @@ function FilesTab({
       <div class={`${x(ui.minW0, s.codeGrid)}`}>
         <div class={x(ui.minW0)} aria-label="File tree">
           <h2
-            class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
+            class={x(ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
             title={`${tree.value.files.length.toLocaleString()} files at ${tree.value.sha}`}
           >
             Files <span class={x(ui.opacity60)}>({tree.value.files.length.toLocaleString()})</span>
           </h2>
           {nodes.length === 0 ? (
-            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>This version has no files.</p>
+            <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>This version has no files.</p>
           ) : (
             <div class={`code-fill-tree ${x(ui.minW0, ui.overflowAuto, s.treeScroll)}`}>
               <TreeNodes nodes={nodes} depth={0} selected={filePath} onSelect={onSelect} />
@@ -786,7 +786,7 @@ function FileViewer({
 }) {
   if (!filePath) {
     return (
-      <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)} aria-label="File viewer">
+      <p class={x(ui.minW0, ui.textSm, ui.opacity60)} aria-label="File viewer">
         Pick a file to read it.
       </p>
     );
@@ -809,15 +809,7 @@ function FileViewer({
       <div class={x(ui.minW0)}>
         <div class={x(ui.minW0, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
           <h2
-            class={x(
-              ui.m0,
-              ui.minW0,
-              ui.flex1,
-              ui.truncate,
-              ui.fontMono,
-              ui.textSm,
-              ui.fontSemibold,
-            )}
+            class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono, ui.textSm, ui.fontSemibold)}
             title={value.path}
           >
             {value.path}
@@ -855,15 +847,12 @@ function FileViewer({
             </Checkbox>
           </label>
         </div>
-        <p
-          class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
-          title={`SHA ${value.sha}`}
-        >
+        <p class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={`SHA ${value.sha}`}>
           {shortSha(value.sha)} · {fmtSize(value.size)}
           {value.total_lines !== undefined && ` · ${value.total_lines.toLocaleString()} lines`}
         </p>
         {value.kind === "binary" && (
-          <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+          <p class={`${alert()} ${x(ui.minW0, ui.textSm2)}`} role="note">
             <span class={x(ui.minW0, ui.breakWords)}>
               Binary file ({fmtSize(value.size)}) — not shown. Only the type and size leave the
               server.
@@ -871,7 +860,7 @@ function FileViewer({
           </p>
         )}
         {value.kind === "too_large" && (
-          <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+          <p class={`${alert()} ${x(ui.minW0, ui.textSm2)}`} role="note">
             <span class={x(ui.minW0, ui.breakWords)}>
               {value.path} is {fmtSize(value.size)}, over the 256 KiB read cap — not shown. Pick a
               smaller file or an earlier version.
@@ -881,18 +870,15 @@ function FileViewer({
         {value.kind === "text" && (
           <div class={x(ui.minW0)}>
             {value.truncated && (
-              <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2, s.mb2)}`} role="note">
+              <p class={`${alert()} ${x(ui.minW0, ui.textSm2, s.mb2)}`} role="note">
                 <span class={x(ui.minW0, ui.breakWords)}>
                   Shown text cut at 64 KiB of {fmtSize(value.size)} — the rest stays on the server.
                 </span>
               </p>
             )}
-            <ol
-              class={`log-list code-fill-lines ${x(ui.m0)}`}
-              aria-label={`Contents of ${value.path}`}
-            >
+            <ol aria-label={`Contents of ${value.path}`}>
               {lines.map((line, i) => (
-                <li key={i} class={`log-line${wrap ? "" : " is-nowrap"}`}>
+                <li key={i} class={x(ui.logLine, !wrap && ui.whitespaceNowrap)}>
                   <span
                     class={`log-stream ${x(ui.shrink0, ui.textRight, s.w10)}`}
                     aria-hidden="true"
@@ -960,17 +946,17 @@ function ChangesTab({
           </span>
           <CopyButton value={value.commit.sha} label="Copy full SHA" />
         </div>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.fontMedium)} title={value.commit.message}>
+        <p class={x(ui.minW0, ui.breakWords, ui.fontMedium)} title={value.commit.message}>
           {value.commit.message || "(no message)"}
         </p>
         <p
-          class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
+          class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
           title={`${value.commit.author} <${value.commit.email}> · ${when(value.commit.at * 1000)}`}
         >
           {value.commit.author} · {timeAgo(value.commit.at * 1000)}
         </p>
         <p
-          class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
+          class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
           title={
             value.parent
               ? `Diff vs parent ${value.parent}`
@@ -1000,13 +986,13 @@ function ChangesTab({
             <div class={`${skeleton()} ${x(ui.wFull, s.skelMd)}`} aria-hidden="true" />
           )}
           {compared.kind === "error" && (
-            <p class={`${x(ui.m0, ui.minW0, ui.breakWords, s.mb2)}`} role="alert">
+            <p class={`${x(ui.minW0, ui.breakWords, s.mb2)}`} role="alert">
               <span class={x(ui.dangerText)}>Couldn&apos;t compare: {compared.message}</span>
             </p>
           )}
           {compared.kind === "ready" && (
             <p
-              class={x(ui.m0, ui.minW0, ui.breakWords)}
+              class={x(ui.minW0, ui.breakWords)}
               title={`Diff ${compared.value.from} against live ${compared.value.to}`}
             >
               {compared.value.from === compared.value.to
@@ -1018,13 +1004,13 @@ function ChangesTab({
       )}
       <div class={`${x(ui.minW0, ui.borderT, ui.hairline, s.pt3)}`} aria-label="Changed files">
         <h2
-          class={x(ui.m0, ui.minW0, ui.textBase, ui.fontSemibold)}
+          class={x(ui.minW0, ui.textBase, ui.fontSemibold)}
           title={`${shown.files.length} changed files`}
         >
           Changed files <span class={x(ui.opacity60)}>({shown.files.length})</span>
         </h2>
         {shown.files.length === 0 ? (
-          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+          <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>
             {compareOn ? "Still comparing…" : "No changes in this range."}
           </p>
         ) : (
@@ -1071,7 +1057,7 @@ function ChangesTab({
           aria-label={`Patch for ${section.path}`}
         >
           <h3
-            class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textSm, ui.fontSemibold)}
+            class={x(ui.minW0, ui.truncate, ui.fontMono, ui.textSm, ui.fontSemibold)}
             title={section.path}
           >
             {section.path}
@@ -1080,7 +1066,7 @@ function ChangesTab({
         </div>
       ))}
       {shown.truncated && (
-        <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+        <p class={`${alert()} ${x(ui.minW0, ui.textSm2)}`} role="note">
           <span class={x(ui.minW0, ui.breakWords)}>
             Patch cut at 64 KiB — the remaining files stay on the server.
           </span>

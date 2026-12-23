@@ -303,6 +303,14 @@ export type Panel<T> =
   | { kind: "error"; message: string }
   | { kind: "ready"; value: T };
 
+// Human text for a caught failure: ApiError and ConsoleApiError already
+// carry the server's sentence in `message`, so prefer it over
+// `String(err)` — which would prefix the class name ("ApiError: ...")
+// into text a person reads.
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export type { ActionEntry };
 
 export interface ActionsState {

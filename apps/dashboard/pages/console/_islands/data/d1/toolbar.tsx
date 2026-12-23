@@ -214,7 +214,7 @@ const FilterPopover = ({
             </div>
           ))}
           {rows().length === 0 ? (
-            <p class={x(ui.m0, ui.textSm, ui.mutedText)}>No filters — every row shows.</p>
+            <p class={x(ui.textSm, ui.mutedText)}>No filters — every row shows.</p>
           ) : null}
         </div>
         <div class={x(ui.flexRow, ui.itemsCenter, ui.justifyBetween, s.footer)}>

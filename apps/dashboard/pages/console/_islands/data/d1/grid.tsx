@@ -297,12 +297,10 @@ export const RowsGrid = ({
           </button>
         </div>
       ) : null}
-      {failure() ? (
-        <p class={x(ui.m0, ui.dangerText, ui.px3, ui.py1, ui.textSm)}>{failure()}</p>
-      ) : null}
+      {failure() ? <p class={x(ui.dangerText, ui.px3, ui.py1, ui.textSm)}>{failure()}</p> : null}
       <div class={x(ui.minH0, ui.flex1, ui.overflowAuto)}>
         {data.rows.length === 0 ? (
-          <p class={x(ui.m0, ui.p4, ui.textSm, ui.mutedText)}>
+          <p class={x(ui.p4, ui.textSm, ui.mutedText)}>
             {data.total === 0 ? "This table has no rows." : "No rows match the current filters."}
           </p>
         ) : (

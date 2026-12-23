@@ -235,7 +235,7 @@ const TableWorkspace = ({
   if (current.kind === "error") {
     return (
       <div class={x(ui.flexCol, ui.itemsStart, ui.gap2, ui.p4)}>
-        <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{current.message}</p>
+        <p class={x(ui.dangerText, ui.textSm)}>{current.message}</p>
         <button
           type="button"
           class={button({ variant: "secondary", size: "sm" })}
@@ -357,7 +357,7 @@ const TableWorkspace = ({
         />
       ) : rows.kind === "error" ? (
         <div class={x(ui.flexCol, ui.itemsStart, ui.gap2, ui.p4)}>
-          <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{rows.message}</p>
+          <p class={x(ui.dangerText, ui.textSm)}>{rows.message}</p>
           <button
             type="button"
             class={button({ variant: "secondary", size: "sm" })}
@@ -441,7 +441,7 @@ export const D1Editor = ({
   if (current.kind === "error") {
     return (
       <div class={x(ui.flexCol, ui.itemsStart, ui.gap2, ui.p4)}>
-        <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{current.message}</p>
+        <p class={x(ui.dangerText, ui.textSm)}>{current.message}</p>
         <button
           type="button"
           class={button({ variant: "secondary", size: "sm" })}
@@ -469,7 +469,7 @@ export const D1Editor = ({
   const selected = tables.find((candidate) => candidate.name === route.table) ?? tables[0];
 
   if (selected === undefined) {
-    return <p class={x(ui.m0, ui.p4, ui.textSm, ui.mutedText)}>This database has no tables yet.</p>;
+    return <p class={x(ui.p4, ui.textSm, ui.mutedText)}>This database has no tables yet.</p>;
   }
 
   const switchTable = (next: string) => {

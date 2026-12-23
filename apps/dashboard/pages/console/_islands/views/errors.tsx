@@ -358,10 +358,7 @@ export function ErrorsView({
             </span>
           </div>
           {error() && (
-            <p
-              class={x(ui.m0, ui.mb3, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)}
-              role="alert"
-            >
+            <p class={x(ui.mb3, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
               {error()}
             </p>
           )}
@@ -591,7 +588,7 @@ export function ErrorsView({
                               ) : (
                                 <div class={x(ui.flexCol, ui.gap2, ui.minW0, ui.py1)}>
                                   <p
-                                    class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm)}
+                                    class={x(ui.minW0, ui.breakWords, ui.textSm)}
                                     title={detail()?.issue.message}
                                   >
                                     {detail()?.issue.message}
@@ -599,7 +596,6 @@ export function ErrorsView({
                                   {(detail()?.issue.mapped_frame ?? detail()?.issue.frame) && (
                                     <p
                                       class={x(
-                                        ui.m0,
                                         ui.minW0,
                                         ui.truncate,
                                         ui.fontMono,
@@ -611,7 +607,7 @@ export function ErrorsView({
                                       {detail()?.issue.mapped_frame ?? detail()?.issue.frame}
                                     </p>
                                   )}
-                                  <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+                                  <p class={x(ui.minW0, ui.textXs, ui.opacity60)}>
                                     First seen{" "}
                                     <span title={when(detail()?.issue.first_seen ?? 0)}>
                                       {timeAgo(detail()?.issue.first_seen ?? 0)}
@@ -633,14 +629,14 @@ export function ErrorsView({
                                     </span>
                                   </div>
                                   {(detail()?.recent.length ?? 0) > 0 && (
-                                    <ol class="log-list">
+                                    <ol>
                                       {(detail()?.recent ?? []).map((line) => (
                                         <li
                                           key={line.seq}
-                                          class={`log-line is-${line.stream}`}
+                                          class={x(ui.logLine)}
                                           title={line.mapped ? line.line : undefined}
                                         >
-                                          <span class="log-stream" aria-hidden="true">
+                                          <span class={x(ui.shrink0)} aria-hidden="true">
                                             {line.stream === "stderr" ? "!" : ">"}
                                           </span>
                                           <code>{line.mapped ?? line.line}</code>

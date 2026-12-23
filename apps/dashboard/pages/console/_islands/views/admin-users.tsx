@@ -281,8 +281,8 @@ export function AdminUsersCard() {
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Users">
       <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
-        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0)}`}>Users</h2>
-        <p class={`${x(ui.textSm, ui.opacity70, ui.minW0, ui.m0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0)}`}>Users</h2>
+        <p class={`${x(ui.textSm, ui.opacity70, ui.minW0)}`}>
           Every account on Outer. Bans refuse sign-in and park the owner's apps as stopped,
           canceling a live subscription without refund; unbans restore sign-in only (apps stay
           stopped until restored); deletes remove the account and apps without collaborators — an
@@ -291,7 +291,7 @@ export function AdminUsersCard() {
           sends you through sign-in, come back and retry.
         </p>
         {Object.keys(sourceCounts()).length > 0 ? (
-          <p class={`${x(ui.textXs, ui.opacity70, ui.minW0, ui.m0)}`}>
+          <p class={`${x(ui.textXs, ui.opacity70, ui.minW0)}`}>
             Sources:{" "}
             {Object.entries(sourceCounts())
               .sort((a, b) => b[1] - a[1])

@@ -228,8 +228,8 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
   return (
     <section class={`${card()} ${x(ui.minW0)}`}>
       <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
-        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0)}`}>All apps</h2>
-        <p class={`${x(ui.textSm, ui.opacity70, ui.minW0, ui.m0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0)}`}>All apps</h2>
+        <p class={`${x(ui.textSm, ui.opacity70, ui.minW0)}`}>
           Every app on Outer. Opening one signs you in as its admin: reads and writes are audited,
           and acting on an app needs a fresh sign-in (15&nbsp;min) — if the Console sends you
           through sign-in, come back and retry.

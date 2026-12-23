@@ -153,7 +153,7 @@ export function DataBreadcrumb({ crumbs }: { crumbs: Crumb[] }) {
 export function DetailPanel({ children, title }: { children?: View; title: string }) {
   return (
     <aside aria-label="Details" class={x(s.detail)}>
-      <h2 class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.fontSemibold)} title={title}>
+      <h2 class={x(ui.minW0, ui.truncate, ui.textSm, ui.fontSemibold)} title={title}>
         {title}
       </h2>
       {children}

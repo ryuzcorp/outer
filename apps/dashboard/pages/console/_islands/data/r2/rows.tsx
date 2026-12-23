@@ -213,7 +213,7 @@ export function R2ColumnRows({
 }) {
   return (
     <div class={x(ui.minH0, ui.flex1, ui.overflowAuto)}>
-      <ul class={x(ui.m0, ui.p2, ui.flexCol, ui.gap05)}>
+      <ul class={x(ui.p2, ui.flexCol, ui.gap05)}>
         {folders.map((folder) => (
           <li key={folder.prefix} class={x(ui.minW0)}>
             <button

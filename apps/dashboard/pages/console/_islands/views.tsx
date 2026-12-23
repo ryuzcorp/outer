@@ -362,8 +362,8 @@ export function EmptyState({
           {icon}
         </span>
       )}
-      <h3 class={x(ui.m0, ui.minW0, ui.textBase, ui.fontSemibold)}>{title}</h3>
-      {children && <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>{children}</p>}
+      <h3 class={x(ui.minW0, ui.textBase, ui.fontSemibold)}>{title}</h3>
+      {children && <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>{children}</p>}
       {action}
     </div>
   );
@@ -814,7 +814,7 @@ export function OverviewView({
                 Deploys your agent ships will show up here.
               </EmptyState>
             ) : (
-              <ul class={`${itemGroup()} ${x(ui.minW0, ui.flushList)}`}>
+              <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
                 <DeployRow deploy={app.deploys[0]} />
               </ul>
             )}
@@ -846,7 +846,7 @@ export function OverviewView({
               </div>
             )}
             {actions.kind === "error" && (
-              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.opacity60)} role="alert">
+              <p class={x(ui.minW0, ui.breakWords, ui.opacity60)} role="alert">
                 Couldn't load actions: {actions.message}
               </p>
             )}
@@ -856,7 +856,7 @@ export function OverviewView({
                   Your agent's tool calls will show up here.
                 </EmptyState>
               ) : (
-                <ul class={`${itemGroup()} ${x(ui.minW0, ui.flushList)}`}>
+                <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
                   {actions.state.actions.slice(0, 5).map((a) => (
                     <li key={a.id} class={`${item()} ${x(ui.minW0, ui.textSm2)}`}>
                       <span class={`${outcomeBadge(a.outcome)} ${x(ui.shrink0)}`} title={a.outcome}>
@@ -893,7 +893,7 @@ export function OverviewView({
                 View all
               </a>
             </div>
-            <ul class={`${itemGroup()} ${x(ui.minW0, ui.flushList)}`}>
+            <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
               {errors.value.issues
                 .filter((i) => i.status === "open")
                 .slice(0, 3)
@@ -993,7 +993,7 @@ function TrafficList({ title, entries }: { title: string; entries: TrafficEntry[
         {title}
       </h3>
       {entries.length === 0 ? (
-        <p class={x(ui.m0, ui.textXs, ui.opacity60)}>Nothing yet.</p>
+        <p class={x(ui.textXs, ui.opacity60)}>Nothing yet.</p>
       ) : (
         <div class={`${tableContainer()} ${x(ui.minW0)}`}>
           <table class={`${table()} ${x(v.tableFixed, ui.wFull)}`}>
@@ -1180,7 +1180,7 @@ export function MetricsView({
             </EmptyState>
           ) : (
             <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
-              <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
+              <p class={x(ui.textSm, ui.opacity60)}>
                 {summary.traffic.pageviews.toLocaleString()} pageviews ·{" "}
                 {summary.traffic.visitors.toLocaleString()} visitors. Script-free: document loads
                 only, no cookies, no script.
@@ -1299,7 +1299,7 @@ export function ActionsView({
           </table>
         </div>
         {moreError && (
-          <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.opacity60)} role="alert">
+          <p class={x(ui.minW0, ui.breakWords, ui.opacity60)} role="alert">
             Couldn't load more actions: {moreError}
           </p>
         )}
@@ -1513,7 +1513,7 @@ export function DeploysView({
             </a>
             <CopyButton value={app.preview.url} label="Copy preview URL" />
           </div>
-          <p class={x(ui.m0, ui.mt1, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)}>
+          <p class={x(ui.mt1, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)}>
             Trial URL with a fresh, empty data namespace. Live is untouched until you promote.
           </p>
           <div class={x(ui.mt2, ui.flex, ui.minW0, ui.flexWrap, ui.gap2)}>
@@ -1650,10 +1650,7 @@ export function DeploysView({
                     </span>
                   </div>
                   {d.message && (
-                    <p
-                      class={`${alert({ variant: "destructive" })} ${x(ui.m0, ui.minW0)}`}
-                      role="alert"
-                    >
+                    <p class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
                       <span class={x(ui.minW0, ui.breakAll)} title={d.message}>
                         {d.message}
                       </span>
@@ -1716,7 +1713,7 @@ export function DeploysView({
                 {target.message}
               </p>
             )}
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Makes a new commit restoring this version's files, then deploys it. Counts against
               today's rollback budget.
             </p>
@@ -1772,7 +1769,7 @@ export function DeploysView({
                 {retrying.message}
               </p>
             )}
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Queues a new production attempt for the same commit. The failed attempt stays in the
               list.
             </p>
@@ -1820,7 +1817,7 @@ export function DeploysView({
             >
               Promote preview {shortSha(app.preview.sha)} to live?
             </h3>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Fast-forwards main to the preview commit and deploys it normally. The preview goes
               away and the live URL serves the promoted version.
             </p>
@@ -1868,7 +1865,7 @@ export function DeploysView({
             >
               Discard preview {shortSha(app.preview.sha)}?
             </h3>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Stops the preview fleet and removes its trial state. Live is untouched.
             </p>
             {error() && (
@@ -2008,7 +2005,7 @@ export function SecretsView({
     <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="About secrets">
         <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
-          <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.opacity60)}>
+          <p class={x(ui.minW0, ui.breakWords, ui.opacity60)}>
             Add them here or have your agent set them over MCP. Values are write-only: they're
             encrypted on the server, never shown again, and reach the app as Worker env vars when it
             redeploys.
@@ -2077,7 +2074,7 @@ export function SecretsView({
               </label>
             </div>
             <p
-              class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
+              class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
               title="Names match ^[A-Z_][A-Z0-9_]{0,63}$; values are at most 4 KiB."
             >
               Names match ^[A-Z_][A-Z0-9_]&#123;0,63&#125;$, values at most 4 KiB.
@@ -2218,7 +2215,7 @@ export function SecretsView({
             >
               Replace {replacing}
             </h3>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               The old value stops working on the next deploy. The new value is write-only and never
               shown again.
             </p>
@@ -2292,7 +2289,7 @@ export function SecretsView({
             >
               Remove {removing}?
             </h3>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               The app loses this secret on the next deploy. This cannot be undone.
             </p>
             {error() && (
@@ -2398,7 +2395,7 @@ export function DomainsCard({
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Custom domain">
       <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
-          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>
             Custom domain
           </h2>
           {!isPro && (
@@ -2447,7 +2444,7 @@ export function DomainsCard({
                 </button>
               </form>
             ) : (
-              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+              <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
                 Custom domains need Outer Pro — one per app. Upgrade in billing, then add your
                 hostname here (or ask your agent to call `add_domain`).
               </p>
@@ -2471,9 +2468,7 @@ export function DomainsCard({
               </span>
             </div>
             {domain.status === "failed" && domain.reason && (
-              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity70)}>
-                {domain.reason}
-              </p>
+              <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity70)}>{domain.reason}</p>
             )}
             {domain.status !== "active" && (
               <dl class={x(ui.m0, ui.minW0, ui.flexCol, ui.gap2, ui.roundedLg, ui.sunken, ui.p3)}>
@@ -2550,7 +2545,7 @@ export function DomainsCard({
           >
             <div class={`${dialogContent()} ${x(ui.minW0)}`}>
               <h3
-                class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
+                class={x(ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
                 title={domain.hostname}
               >
                 Remove {domain.hostname}?
@@ -2678,9 +2673,7 @@ export function CollaboratorsCard({
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Collaborators">
       <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
-          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.textBase)}`}>
-            Collaborators
-          </h2>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.flex1, ui.textBase)}`}>Collaborators</h2>
           <span
             class={`${badge({ variant: "outline" })} ${x(v.badgeSm, ui.shrink0)}`}
             title={`${entries.length} of 10 collaborator slots used`}
@@ -2697,13 +2690,13 @@ export function CollaboratorsCard({
           )}
         </div>
         {isOwner && !isPro && (
-          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+          <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>
             Collaborators are a Pro feature. Upgrade to Pro to invite people to your apps — up to 10
             per app.
           </p>
         )}
         {!isOwner && (
-          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+          <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>
             Shared with you — you can change this app, but only the owner manages collaborators.
           </p>
         )}
@@ -2739,13 +2732,13 @@ export function CollaboratorsCard({
           </div>
         )}
         {isOwner && (
-          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+          <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>
             Collaborators can change and deploy the code, and every deploy makes the app's secrets
             available to that code as env vars — so they can read every secret.
           </p>
         )}
         {error() && (
-          <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
+          <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
             {error()}
           </p>
         )}
@@ -2832,7 +2825,7 @@ export function CollaboratorsCard({
           <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Confirm removal">
             <div class={`${dialogContent()} ${x(ui.minW0)}`}>
               <h3
-                class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
+                class={x(ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
                 title={`Remove ${confirming()}`}
               >
                 Remove {confirming()}?
@@ -3021,7 +3014,7 @@ function VisibilityCard({
   ) {
     return (
       <label
-        class={`${x(ui.flex, ui.minW0, ui.cursorPointer, ui.itemsStart, ui.gap3, v.roundedBox, v.bordered, ui.hairline, ui.p3)}${disabled ? ` ${x(ui.opacity60)}` : ""}`}
+        class={`${x(ui.flex, ui.minW0, ui.itemsStart, ui.gap3, v.roundedBox, v.bordered, ui.hairline, ui.p3)}${disabled ? "" : ` ${x(ui.cursorPointer)}`}`}
       >
         <Radio
           value={value}
@@ -3158,7 +3151,7 @@ function VisitorAccessCard({
   ) {
     return (
       <label
-        class={`${x(ui.flex, ui.minW0, ui.cursorPointer, ui.itemsStart, ui.gap3, v.roundedBox, v.bordered, ui.hairline, ui.p3)}${disabled ? ` ${x(ui.opacity60)}` : ""}`}
+        class={`${x(ui.flex, ui.minW0, ui.itemsStart, ui.gap3, v.roundedBox, v.bordered, ui.hairline, ui.p3)}${disabled ? "" : ` ${x(ui.cursorPointer)}`}`}
       >
         <Radio
           value={value}
@@ -3284,7 +3277,7 @@ function VisitorAccessCard({
               </button>
             </div>
           ) : (
-            <p class={x(ui.m0, ui.mt2, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+            <p class={x(ui.mt2, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
               A PIN or password gate needs Outer Pro. Upgrade in billing, then set it here (or ask
               your agent to call `set_access`).
             </p>
@@ -3353,7 +3346,7 @@ function AdultsOnlyCard({ app, onRefresh }: { app: AppDetail; onRefresh: () => v
             <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />
           )}
         </h2>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+        <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           When on, visitors confirm they are 18 or older before the app serves them — after the
           visitor gate, when one is set. The confirmation lasts 30 days per address.
         </p>
@@ -3424,7 +3417,7 @@ function BrowserTelemetryCard({ app, onRefresh }: { app: AppDetail; onRefresh: (
             <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />
           )}
         </h2>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+        <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           When on, the app reports page crashes and failed page loads as browser-source issues in
           Errors. Turn it off to stop the capture.
         </p>
@@ -3490,7 +3483,7 @@ function ExportCard({ app, plan }: { app: AppDetail; plan: string }) {
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Export code">
       <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
         <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
-          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>
             Export code
           </h2>
           {!isPro && (
@@ -3502,7 +3495,7 @@ function ExportCard({ app, plan }: { app: AppDetail; plan: string }) {
             </span>
           )}
         </div>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+        <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           Download the whole app as a zip at the picked version. The link works for one hour.
         </p>
         <div class={x(ui.minW0, v.rowSmEnd)}>
@@ -3612,7 +3605,7 @@ function KeepWarmCard({
             <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />
           )}
         </h2>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+        <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           Warm apps skip the idle sleep, so owners never wait out the cold start. On Free the switch
           stays off.
         </p>
@@ -3688,12 +3681,12 @@ function NotifyCard({ app, onRefresh }: { app: AppDetail; onRefresh: () => void 
             <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />
           )}
         </h2>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+        <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           {app.role === "owner"
             ? "The app can email you when something happens — contact forms, new signups, alerts."
             : "The app can email you when something happens — contact forms, new signups, alerts. Your toggle only affects your own address."}
         </p>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+        <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           Everyone subscribed shares one daily budget: 20 emails on Free, 500 on Pro.
         </p>
         <div class={`${field()} ${x(ui.minW0)}`}>
@@ -3720,7 +3713,7 @@ function NotifyCard({ app, onRefresh }: { app: AppDetail; onRefresh: () => void 
         </div>
         {app.role === "owner" && (
           <div class={x(ui.minW0, ui.borderT, ui.hairline, v.pt3)}>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
               If a token leaks, rotate it. Every issued token stops working at once; the app must
               redeploy to pick up the new one.
             </p>
@@ -3782,7 +3775,7 @@ function DangerZone({ app, onDeleted }: { app: AppDetail; onDeleted: () => void 
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate, ui.dangerText)}`} title="Danger zone">
           Danger zone
         </h2>
-        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+        <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
           Slug <code class={x(ui.fontMono)}>{app.slug}</code> — hosted apps keep their slug; it
           can't be changed.
         </p>
@@ -3815,7 +3808,7 @@ function DangerZone({ app, onDeleted }: { app: AppDetail; onDeleted: () => void 
             >
               Delete {app.slug}?
             </h3>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Deletes the app, its code, data and files. The name is free to claim again
               immediately.
             </p>
@@ -3942,7 +3935,7 @@ function ModerationStatsCard({
     return (
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Overview">
         <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Overview</h2>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.textBase)}`}>Overview</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
       </section>
@@ -3954,7 +3947,7 @@ function ModerationStatsCard({
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Overview">
       <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
-        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Overview</h2>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.textBase)}`}>Overview</h2>
         <div class={x(ui.minW0, v.gridAdmin)}>
           <StatCell
             label="Accounts"
@@ -3974,7 +3967,7 @@ function ModerationStatsCard({
         </div>
         {s.beta && (
           <>
-            <h3 class={x(ui.m0, ui.minW0, ui.truncate, v.pt1, ui.textSm, ui.fontSemibold)}>
+            <h3 class={x(ui.minW0, ui.truncate, v.pt1, ui.textSm, ui.fontSemibold)}>
               Validation (spec §1.3)
             </h3>
             <div class={x(ui.minW0, v.gridAdmin)}>
@@ -4000,7 +3993,7 @@ function ModerationStatsCard({
           </>
         )}
         {plans && (
-          <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={plans}>
+          <p class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={plans}>
             {plans}
           </p>
         )}
@@ -4155,7 +4148,7 @@ function ModerationQueueCard({
     return (
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Moderation queue">
         <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Moderation queue</h2>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.textBase)}`}>Moderation queue</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
       </section>
@@ -4166,7 +4159,7 @@ function ModerationQueueCard({
   return (
     <section class={`${card()} ${x(ui.minW0)}`} aria-label="Moderation queue">
       <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, ui.minW0)}`}>
-        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Moderation queue</h2>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.textBase)}`}>Moderation queue</h2>
         {notice() && (
           <div class={`${alert()} ${x(v.toneSuccess, ui.minW0)}`} role="status">
             <span class={x(ui.minW0, ui.breakWords)}>{notice()}</span>
@@ -4213,7 +4206,7 @@ function ModerationQueueCard({
                     </div>
                     {item.owner_email && (
                       <p
-                        class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
+                        class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
                         title={item.owner_email}
                       >
                         {item.owner_email}
@@ -4279,7 +4272,7 @@ function ModerationQueueCard({
                     )}
                     {item.reviewed_by && (
                       <p
-                        class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
+                        class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
                         title={item.reviewed_by}
                       >
                         Reviewed by {item.reviewed_by}
@@ -4364,9 +4357,7 @@ function ModerationQueueCard({
               >
                 {target.title}
               </h3>
-              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
-                {target.detail}
-              </p>
+              <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>{target.detail}</p>
               {target.needsReason && (
                 <label class={`${field()} ${x(ui.mt3, ui.minW0)}`} for="moderation-ban-reason">
                   <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween, ui.minW0)}>

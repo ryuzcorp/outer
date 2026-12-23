@@ -200,7 +200,7 @@ export const BackupsPanel = ({
   return (
     <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap3, ui.p4)}>
       <div class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
-        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>
+        <p class={x(ui.textSm, ui.mutedText)}>
           Daily dumps for active apps (a request or deploy in the last 24 h), newest 3 kept (Pro:
           30, any day restorable). Downloads are full .sql restores.
         </p>

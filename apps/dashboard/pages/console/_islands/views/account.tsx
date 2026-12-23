@@ -350,14 +350,14 @@ export function ConnectionsView({
       )}
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="OAuth connections">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Connections</h2>
-          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+          <h2 class={`${cardTitle()}`}>Connections</h2>
+          <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>
             Apps and agents signed in with OAuth on your account. Revoking signs that client out
             everywhere.
           </p>
           {conns.length === 0 ? (
             <p
-              class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`}
+              class={`${x(ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`}
               role="status"
             >
               No connections — sign in with Claude, Codex or ChatGPT to add one.
@@ -408,7 +408,7 @@ export function ConnectionsView({
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="API keys">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
           <div class={x(ui.minW0, ui.flex, ui.itemsCenter, ui.justifyBetween, ui.gap2)}>
-            <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1)}`}>API keys</h2>
+            <h2 class={`${cardTitle()} ${x(ui.minW0, ui.flex1)}`}>API keys</h2>
             <button
               type="button"
               class={`${button({ size: "sm" })} ${x(ui.shrink0)}`}
@@ -421,13 +421,13 @@ export function ConnectionsView({
               Create key
             </button>
           </div>
-          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+          <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>
             For clients without OAuth: scripts and older agent harnesses. Keys are shown once, at
             creation.
           </p>
           {list.length === 0 ? (
             <p
-              class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`}
+              class={`${x(ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`}
               role="status"
             >
               No API keys yet.
@@ -753,7 +753,7 @@ export function UsageView({
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Plan">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
           <div class={x(ui.minW0, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
-            <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1)}`}>Plan</h2>
+            <h2 class={`${cardTitle()} ${x(ui.minW0, ui.flex1)}`}>Plan</h2>
             <span
               class={`${isPro ? badge() : badge({ variant: "secondary" })} ${x(ui.shrink0)}`}
               title={`On the ${summary.plan} plan`}
@@ -792,7 +792,7 @@ export function UsageView({
             )}
           </div>
           <p
-            class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
+            class={x(ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
             title={`Member since ${when(summary.member_since)}`}
           >
             Member since {when(summary.member_since)}
@@ -807,17 +807,14 @@ export function UsageView({
           )}
           {canceled && isPro && (
             <p
-              class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
+              class={x(ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
               title="Subscription canceled at period end"
             >
               Subscription canceled — Pro until the period ends.
             </p>
           )}
           {canceled && !isPro && (
-            <p
-              class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
-              title="Downgraded to Free"
-            >
+            <p class={x(ui.minW0, ui.truncate, ui.textSm, ui.opacity60)} title="Downgraded to Free">
               Downgraded to Free — upgrade to restore Pro.
             </p>
           )}
@@ -830,7 +827,7 @@ export function UsageView({
       </section>
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Today's usage">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap4)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Today</h2>
+          <h2 class={`${cardTitle()}`}>Today</h2>
           <QuotaBar
             label="Code changes"
             used={usage.code_changes_today}
@@ -844,9 +841,7 @@ export function UsageView({
             hint="App slots on your plan"
           />
           {usage.rollbacks.length === 0 ? (
-            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
-              No apps yet — nothing to roll back.
-            </p>
+            <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>No apps yet — nothing to roll back.</p>
           ) : (
             usage.rollbacks.map((row) => (
               <QuotaBar
@@ -870,7 +865,7 @@ export function UsageView({
                 {formatMinutes(usage.build_ms_today)}
               </span>
             </div>
-            <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+            <p class={x(ui.minW0, ui.textXs, ui.opacity60)}>
               {usage.build_minutes_limit} min per day on your plan · Resets at {summary.resets_at}
             </p>
           </div>
@@ -878,8 +873,8 @@ export function UsageView({
       </section>
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="This month">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>This month</h2>
-          <dl class={`${x(ui.m0, ui.minW0, s.statsGrid3)}`}>
+          <h2 class={`${cardTitle()}`}>This month</h2>
+          <dl class={`${x(ui.minW0, s.statsGrid3)}`}>
             <div class={x(ui.minW0)}>
               <dt
                 class={x(ui.truncate, ui.textXs, ui.opacity60)}
@@ -923,7 +918,7 @@ export function UsageView({
               </dd>
             </div>
           </dl>
-          <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+          <p class={x(ui.minW0, ui.textXs, ui.opacity60)}>
             Metered from your apps' traffic. Over the soft cap (
             {usage.requests_limit.toLocaleString()}/month) the apps keep serving; the owner gets one
             upgrade email a month.
@@ -932,7 +927,7 @@ export function UsageView({
       </section>
       {upgradeOpen() && (
         <ShellModal label="Outer Pro" onClose={closeUpgrade}>
-          <ul class={`${x(ui.m0, ui.minW0, ui.textSm, s.bullets)}`}>
+          <ul class={`${x(ui.minW0, ui.textSm, s.bullets)}`}>
             <li>20 app slots, 1,000 code changes and 300 build minutes a day</li>
             <li>Public visibility, 10 collaborators and custom domains</li>
             <li>Code export, R2 file uploads, 30-day log and error history</li>
@@ -942,7 +937,7 @@ export function UsageView({
           </ul>
           {summary.billing_enabled ? (
             <div class={x(ui.minW0, ui.flexCol, ui.gap2)}>
-              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
+              <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
                 Pro is $8/month
                 {summary.plan === "free" &&
                   summary.launch_discount_active &&
@@ -1005,7 +1000,7 @@ export function UsageView({
             </div>
           ) : (
             <div class={x(ui.minW0, ui.flexCol, ui.gap2)}>
-              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
+              <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
                 Pro is $8/month. Billing isn't wired up yet — there is nothing to pay today, and
                 this button goes nowhere on purpose.
               </p>
@@ -1118,8 +1113,8 @@ function EmailAlertsCard({
       aria-label="Email notifications"
     >
       <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
-        <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Email notifications</h2>
-        <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+        <h2 class={`${cardTitle()}`}>Email notifications</h2>
+        <p class={x(ui.minW0, ui.textSm, ui.opacity60)}>
           Choose which emails you get. You can also unsubscribe from the link in any email.
         </p>
         {visible.map((row) => (
@@ -1159,7 +1154,7 @@ function EmailAlertsCard({
             </Switch>
           </label>
         ))}
-        <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+        <p class={x(ui.minW0, ui.textXs, ui.opacity60)}>
           Sign-in codes are only ever sent when you ask for one, and carry no unsubscribe link.
         </p>
         <div class={x(ui.minW0)}>
@@ -1172,7 +1167,7 @@ function EmailAlertsCard({
             Turn off all email
           </button>
           {turnedAllOff() && (
-            <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+            <p class={x(ui.minW0, ui.textXs, ui.opacity60)}>
               Every email switch is now off. Flip any switch back on to hear from us again.
             </p>
           )}
@@ -1308,8 +1303,8 @@ export function AccountView({
       )}
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Account">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Account</h2>
-          <dl class={`${x(ui.m0, ui.minW0, s.statsGrid2)}`}>
+          <h2 class={`${cardTitle()}`}>Account</h2>
+          <dl class={`${x(ui.minW0, s.statsGrid2)}`}>
             <div class={x(ui.minW0)}>
               <dt class={x(ui.truncate, ui.textXs, ui.opacity60)}>Email</dt>
               <dd class={x(ui.m0, ui.minW0, ui.truncate)} title={summary.email}>
@@ -1349,8 +1344,8 @@ export function AccountView({
       />
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Danger zone">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
-          <h2 class={`${cardTitle()} ${x(ui.m0, ui.dangerText)}`}>Danger zone</h2>
-          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity70)}>
+          <h2 class={`${cardTitle()} ${x(ui.dangerText)}`}>Danger zone</h2>
+          <p class={x(ui.minW0, ui.textSm, ui.opacity70)}>
             Deleting your account removes your apps and signs every session out. Apps shared with
             you stay with their owners, and an app you own passes to its oldest collaborator with an
             active account instead of deleting. This cannot be undone.

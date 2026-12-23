@@ -9,6 +9,7 @@
 // Modes (env):
 //   CANNED_EMPTY=1      `/api/console/apps` answers `[]` (empty account).
 //   CANNED_SIGNEDOUT=1  every `/api/*` answers 401 (signed-out flow).
+//   CANNED_FAIL=1       app data endpoints answer 500 (failed states).
 //
 // Usage: `bun apps/dashboard/test/canned-server.ts [port] [distDir]`
 // (`dev:dashboard` from the repo root builds the console and serves it
@@ -17,6 +18,7 @@ const port = Number(process.argv[2] ?? 4422);
 const dist = process.argv[3] ?? new URL("../dist/client", import.meta.url).pathname;
 const EMPTY = process.env.CANNED_EMPTY === "1";
 const SIGNEDOUT = process.env.CANNED_SIGNEDOUT === "1";
+const FAIL = process.env.CANNED_FAIL === "1";
 // A fixed clock for pixel comparisons: every server in a run shares one
 // CANNED_NOW, so relative times and chart axes match across builds.
 const now = Number(process.env.CANNED_NOW ?? Date.now());
@@ -343,6 +345,10 @@ Bun.serve({
     const u = new URL(req.url);
     const method = req.method;
     if (u.pathname.startsWith("/api/")) {
+      // Data endpoints fail; the app root itself still answers, so views
+      // load and show their own error states (never an app-level 404).
+      if (FAIL && /^\/api\/console\/apps\/[^/]+\/.+/.test(u.pathname))
+        return json({ error: "unavailable", message: "could not load" }, 500);
       if (SIGNEDOUT) return json({ error: "unauthorized", message: "signed out" }, 401);
       // The D1 grid reads rows with POST (filters ride the body).
       if (
@@ -422,7 +428,8 @@ Bun.serve({
             });
           return json(errorsSummary);
         }
-        if (rest.startsWith("/logs")) return json(logs);
+        if (rest.startsWith("/logs"))
+          return json({ lines: logs, next_since: logs.at(-1)?.seq ?? null });
         if (rest === "/secrets")
           return json({
             secrets: [

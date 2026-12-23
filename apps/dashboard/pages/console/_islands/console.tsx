@@ -132,6 +132,7 @@ import {
   routeUrl,
   type ActionsPanel,
   type Panel,
+  errorMessage,
   type Route,
   type ViewId,
 } from "./common.tsx";
@@ -856,8 +857,8 @@ export function Console() {
             land(
               "metrics",
               false,
-              () => metrics.set({ kind: "error", message: String(err) }),
-              String(err),
+              () => metrics.set({ kind: "error", message: errorMessage(err) }),
+              errorMessage(err),
             );
           }),
       );
@@ -898,8 +899,8 @@ export function Console() {
             land(
               "actions",
               false,
-              () => actions.set({ kind: "error", message: String(err) }),
-              String(err),
+              () => actions.set({ kind: "error", message: errorMessage(err) }),
+              errorMessage(err),
             );
           }),
       );
@@ -922,8 +923,8 @@ export function Console() {
             land(
               "errors",
               false,
-              () => errors.set({ kind: "error", message: String(err) }),
-              String(err),
+              () => errors.set({ kind: "error", message: errorMessage(err) }),
+              errorMessage(err),
             );
           }),
       );
@@ -942,8 +943,8 @@ export function Console() {
             land(
               "logs",
               false,
-              () => logs.set({ kind: "error", message: String(err) }),
-              String(err),
+              () => logs.set({ kind: "error", message: errorMessage(err) }),
+              errorMessage(err),
             );
           }),
       );
@@ -963,8 +964,8 @@ export function Console() {
             land(
               "secrets",
               false,
-              () => secrets.set({ kind: "error", message: String(err) }),
-              String(err),
+              () => secrets.set({ kind: "error", message: errorMessage(err) }),
+              errorMessage(err),
             );
           }),
       );
@@ -983,8 +984,8 @@ export function Console() {
             land(
               "collaborators",
               false,
-              () => collaborators.set({ kind: "error", message: String(err) }),
-              String(err),
+              () => collaborators.set({ kind: "error", message: errorMessage(err) }),
+              errorMessage(err),
             );
           }),
       );
@@ -1005,8 +1006,8 @@ export function Console() {
             land(
               "domains",
               false,
-              () => domains.set({ kind: "error", message: String(err) }),
-              String(err),
+              () => domains.set({ kind: "error", message: errorMessage(err) }),
+              errorMessage(err),
             );
           }),
       );
@@ -1082,7 +1083,7 @@ export function Console() {
         }
       } catch (err: unknown) {
         if (fresh()) {
-          const message = String(err);
+          const message = errorMessage(err);
           connections.set({ kind: "error", message });
           apiKeys.set({ kind: "error", message });
         }
@@ -1101,7 +1102,7 @@ export function Console() {
       }
     } catch (err: unknown) {
       if (fresh()) {
-        accountSummary.set({ kind: "error", message: String(err) });
+        accountSummary.set({ kind: "error", message: errorMessage(err) });
       }
     }
   }
@@ -1140,7 +1141,7 @@ export function Console() {
       await loadViewData(r.app, r.view, r.range, myEpoch, false, force);
     } catch (err: unknown) {
       if (fresh()) {
-        const message = String(err);
+        const message = errorMessage(err);
         detail.set({ kind: "error", message });
         setTitle(r, null);
       }
@@ -1243,7 +1244,7 @@ export function Console() {
         }
         actions.set({
           kind: "ready",
-          state: { ...latest.state, loadingMore: false, moreError: String(err) },
+          state: { ...latest.state, loadingMore: false, moreError: errorMessage(err) },
         });
       });
   }
@@ -1397,7 +1398,7 @@ export function Console() {
         await enter(r, epoch);
       })
       .catch((err: unknown) => {
-        apps.set({ kind: "error", message: String(err) });
+        apps.set({ kind: "error", message: errorMessage(err) });
         const r = route();
         if (isAccountView(r.view)) {
           // Account views never need the app list: a failing
@@ -1407,7 +1408,7 @@ export function Console() {
           void enter(r, epoch);
           return;
         }
-        detail.set({ kind: "error", message: String(err) });
+        detail.set({ kind: "error", message: errorMessage(err) });
       });
     // ⌘K + WebMCP wiring: `webmcpCtx` already carries the bridge for the
     // navigation actions and the confirm gate; here only the
@@ -1525,8 +1526,8 @@ export function Console() {
     return (
       <div class={x(shell.center)} role="status">
         <img src="/logo.svg" alt="Outer home" width={28} height={28} />
-        <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0)}>No apps yet</h1>
-        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>
+        <h1 class={x(ui.textXl, ui.fontSemibold)}>No apps yet</h1>
+        <p class={x(ui.textSm, ui.mutedText)}>
           Apps are created by your agent. In Claude or ChatGPT, add Outer from the{" "}
           <a
             class={x(shell.link)}
@@ -1815,7 +1816,7 @@ export function Console() {
                   <CloseIcon size={14} />
                 </button>
               </div>
-              <p class={x(ui.m0, ui.minW0, ui.textSm, ui.mutedText)}>
+              <p class={x(ui.minW0, ui.textSm, ui.mutedText)}>
                 There is no click-to-create here. Ask your agent to create an app. In Claude or
                 ChatGPT, add Outer from the{" "}
                 <a
@@ -1837,7 +1838,7 @@ export function Console() {
                 </a>
                 ; other agents connect over MCP:
               </p>
-              <p class={x(ui.m0, ui.mt2, ui.flex, ui.itemsCenter, ui.gap2, ui.minW0)}>
+              <p class={x(ui.mt2, ui.flex, ui.itemsCenter, ui.gap2, ui.minW0)}>
                 <code
                   class={`${x(shell.code)} ${x(ui.minW0, ui.flex1, ui.truncate)}`}
                   title="https://outer.now/mcp"
@@ -1846,7 +1847,7 @@ export function Console() {
                 </code>
                 <CopyButton value="https://outer.now/mcp" label="Copy MCP URL" />
               </p>
-              <p class={x(ui.m0, ui.mt2, ui.minW0, ui.textXs, ui.mutedText)}>
+              <p class={x(ui.mt2, ui.minW0, ui.textXs, ui.mutedText)}>
                 Press <kbd class={kbd()}>Esc</kbd> to close
               </p>
             </PopoverContent>
@@ -2004,7 +2005,7 @@ export function Console() {
             <div class={x(shell.sideHead)}>
               <div class={x(ui.minW0, ui.flex1)}>
                 <p
-                  class={x(ui.m0, ui.minW0, ui.breakWords, ui.textBase, ui.fontSemibold)}
+                  class={x(ui.minW0, ui.breakWords, ui.textBase, ui.fontSemibold)}
                   title={active.slug}
                 >
                   {active.slug}
@@ -2110,7 +2111,7 @@ export function Console() {
                 </a>
               )}
               <p
-                class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textXs, ui.mutedText)}
+                class={x(ui.minW0, ui.truncate, ui.fontMono, ui.textXs, ui.mutedText)}
                 title={active.url}
               >
                 {active.url}
@@ -2155,7 +2156,7 @@ export function Console() {
                   </button>
                 </span>
                 <h1
-                  class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)}
+                  class={x(ui.textXl, ui.fontSemibold, ui.minW0, ui.flex1, ui.truncate)}
                   title={VIEW_TITLES[r.view]}
                 >
                   {VIEW_TITLES[r.view]}
@@ -2364,8 +2365,8 @@ export function Console() {
                             if (current === null || !sameKey(current, key)) {
                               return;
                             }
-                            logs.set({ kind: "error", message: String(err) });
-                            fetchReg.set(settleFetch(reg, "logs", key, false, String(err)));
+                            logs.set({ kind: "error", message: errorMessage(err) });
+                            fetchReg.set(settleFetch(reg, "logs", key, false, errorMessage(err)));
                           });
                       }}
                       onJumpToIssue={(fingerprint) => {
@@ -2458,13 +2459,10 @@ export function Console() {
           >
             <div class={x(shell.sideHead)}>
               <div class={x(ui.minW0, ui.flex1)}>
-                <p
-                  class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
-                  title="Account"
-                >
+                <p class={x(ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title="Account">
                   Account
                 </p>
-                <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.mutedText)} title={email()}>
+                <p class={x(ui.minW0, ui.truncate, ui.textXs, ui.mutedText)} title={email()}>
                   {email() || "Signed in"}
                 </p>
               </div>
@@ -2510,7 +2508,7 @@ export function Console() {
                   Upgrade to Pro
                 </a>
               )}
-              <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.mutedText)} title={email()}>
+              <p class={x(ui.minW0, ui.truncate, ui.textXs, ui.mutedText)} title={email()}>
                 {email()}
               </p>
             </div>
@@ -2543,7 +2541,7 @@ export function Console() {
                   </button>
                 </span>
                 <h1
-                  class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)}
+                  class={x(ui.textXl, ui.fontSemibold, ui.minW0, ui.flex1, ui.truncate)}
                   title={hubTitle(r)}
                 >
                   {hubTitle(r)}
@@ -2577,7 +2575,7 @@ export function Console() {
             <main class={x(shell.main)} id="console-main" tabindex={-1}>
               <div class={x(shell.mainHead)}>
                 <h1
-                  class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)}
+                  class={x(ui.textXl, ui.fontSemibold, ui.minW0, ui.flex1, ui.truncate)}
                   title={VIEW_TITLES[r.view]}
                 >
                   {VIEW_TITLES[r.view]}
@@ -2621,12 +2619,12 @@ export function Console() {
             aria-label={`Confirm ${pendingConfirm()?.action.title ?? "action"}`}
           >
             <h3
-              class={x(ui.m0, ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
+              class={x(ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
               title={pendingConfirm()?.action.title}
             >
               Run "{pendingConfirm()?.action.title}"?
             </h3>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.mutedText)}>
+            <p class={x(ui.minW0, ui.breakWords, ui.textSm, ui.mutedText)}>
               An in-browser agent asked to run this consequential action as you. Target:{" "}
               <code class={x(shell.code)}>{confirmTargetOf(pendingConfirm()?.input ?? {})}</code>.
               Confirm only if you asked for this.

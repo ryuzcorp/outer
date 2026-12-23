@@ -155,7 +155,7 @@ function DoInstancePanel({ instance, preview }: { instance: DoInstance; preview:
 
   if (preview === null) {
     body = (
-      <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
+      <p class={x(ui.textSm, ui.opacity60)}>
         Preview unavailable — the instance is not running, or the object has no <code>?read=1</code>{" "}
         handler. Durable Object storage has no generic read API: the app opts in to previews by
         answering that route.
@@ -210,14 +210,14 @@ function DoInstancePanel({ instance, preview }: { instance: DoInstance; preview:
 
   return (
     <DetailPanel title={instance.id}>
-      <p class={x(ui.m0, ui.minW0, ui.flex, ui.itemsCenter, ui.gap2, ui.textXs, ui.opacity60)}>
+      <p class={x(ui.minW0, ui.flex, ui.itemsCenter, ui.gap2, ui.textXs, ui.opacity60)}>
         <span class={`${badge({ variant: "secondary" })} ${x(ui.shrink0)}`}>Scope</span>
         <span class={x(ui.truncate, ui.fontMono)} title={instance.scope}>
           {instance.scope}
         </span>
       </p>
       {body}
-      <p class={x(ui.m0, ui.mtAuto, ui.textXs, ui.opacity60)}>
+      <p class={x(ui.mtAuto, ui.textXs, ui.opacity60)}>
         Read-only. Cello keeps an instance's storage in its cell; this preview is the app's own{" "}
         <code>?read=1</code> response.
       </p>
@@ -286,7 +286,7 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
   };
 
   if (loadError() && instances() === null) {
-    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
+    return <p class={x(ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (instances() === null) {
@@ -467,7 +467,7 @@ export function DoView({ slug }: { slug: string }) {
   });
 
   if (loadError() && classes() === null) {
-    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
+    return <p class={x(ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (classes() === null) {
@@ -489,8 +489,8 @@ export function DoView({ slug }: { slug: string }) {
           <span class={x(s.iconCircle, ui.sunken)} aria-hidden="true">
             <DatabaseIcon />
           </span>
-          <h3 class={x(ui.m0, ui.textBase, ui.fontSemibold)}>No Durable Objects yet</h3>
-          <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
+          <h3 class={x(ui.textBase, ui.fontSemibold)}>No Durable Objects yet</h3>
+          <p class={x(ui.textSm, ui.opacity60)}>
             Declare a <code>durable_objects</code> binding in <code>void.config.ts</code> and
             deploy. This view lists each class's instances and previews whatever the app's{" "}
             <code>?read=1</code> handler returns.

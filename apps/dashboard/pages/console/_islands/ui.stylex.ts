@@ -78,16 +78,13 @@ export const ui = stylex.create({
   overflowYAuto: { overflowY: "auto" },
   // --- text ----------------------------------------------------------------
   // Nav rows are never underlined: the coatx `menuItem`/`tabsTab` recipes
-  // draw the row but leave the UA link underline alone.
+  // draw the row but leave the UA link underline alone. Content links
+  // keep their underline; only nav rows opt out, next to the markup.
   plainLink: { textDecoration: "none" },
-  // Lists that carry a coatx group recipe still get the UA list chrome
-  // (40px indent, block margins): the recipes draw rows, not list resets.
-  flushList: { listStyle: "none", margin: 0, padding: 0 },
-  // Palette option rows: the coatx `commandItem` recipe draws the row but
-  // leaves the UA button chrome (border, background, shrink-to-fit width)
-  // alone. Rows are full-width and borderless; the recipe's `highlighted`
-  // variant marks the active one.
-  rowButton: { borderWidth: 0, backgroundColor: "transparent", width: "100%" },
+  // Log and code line lists (`ol > li > marker + code`, shared by the
+  // logs, errors and code views) lost their row layout with the old CSS
+  // framework: one shared row, not per-view patches.
+  logLine: { display: "flex", alignItems: "baseline", gap: "0.75rem" },
   truncate: {
     overflow: "hidden",
     textOverflow: "ellipsis",
