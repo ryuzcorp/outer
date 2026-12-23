@@ -297,6 +297,26 @@ mod tests {
             assert!(validate_slug(slug).is_ok(), "should accept {slug:?}");
         }
     }
+
+    #[test]
+    fn artboard_suffixed_slugs_are_refused() {
+        // Studio serves its artboard frames from `sNN--artboard.<apex>`,
+        // so no tenant app may claim the class. The refusal lands before
+        // the shape rule, like the preview suffix. No existing shape check
+        // forbids `--`: interiors may double-hyphenate (`a--b` passes
+        // `slug_shape_ok`), which is why the suffix needs its own refusal.
+        for slug in ["foo--artboard", "s01--artboard", "a--artboard"] {
+            assert_eq!(
+                validate_slug(slug),
+                Err(SlugError::Reserved(slug.to_string())),
+                "artboard slug {slug:?} must be refused"
+            );
+        }
+        // Bare `artboard` and interior single hyphens never collide.
+        for slug in ["artboard", "my-artboard", "artboard-app"] {
+            assert!(validate_slug(slug).is_ok(), "should accept {slug:?}");
+        }
+    }
     #[test]
     fn brand_tokens_and_long_substrings_are_refused() {
         // Whole-token hits (any entry length) and substring hits (5+

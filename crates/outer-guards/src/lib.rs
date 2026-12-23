@@ -260,11 +260,20 @@ pub const RESERVED_SLUGS: &[&str] = &[
 /// One DNS label, so `*.outer.now` covers `<slug>--preview.outer.now`.
 pub const PREVIEW_HOST_SUFFIX: &str = "--preview";
 
+/// The host infix marking a Studio artboard frame pool hostname:
+/// `sNN--artboard.<apex>` (the apex is Outer's own domain in production).
+/// A tenant app called `foo--artboard` would share an origin class with
+/// Studio's frames, so the suffix refuses like the preview suffix. Bare
+/// `artboard` stays claimable: only the `*--artboard` class collides.
+pub const ARTBOARD_HOST_SUFFIX: &str = "--artboard";
+
 /// Whether `slug` is refused before the shape rule: on the reserved list,
-/// or carrying the preview suffix (a live app there would collide with its
-/// own preview hostname).
+/// or carrying the preview or artboard suffix (a live app there would
+/// collide with its own preview hostname or Studio's artboard frames).
 pub fn slug_is_reserved(slug: &str) -> bool {
-    RESERVED_SLUGS.contains(&slug) || slug.ends_with(PREVIEW_HOST_SUFFIX)
+    RESERVED_SLUGS.contains(&slug)
+        || slug.ends_with(PREVIEW_HOST_SUFFIX)
+        || slug.ends_with(ARTBOARD_HOST_SUFFIX)
 }
 
 fn slug_edge_ok(b: u8) -> bool {
@@ -559,7 +568,11 @@ mod tests {
         assert!(slug_is_reserved("console"));
         assert!(slug_is_reserved("www"));
         assert!(slug_is_reserved("foo--preview"));
+        assert!(slug_is_reserved("foo--artboard"));
+        assert!(slug_is_reserved("s01--artboard"));
         assert!(!slug_is_reserved("my-app"));
+        assert!(!slug_is_reserved("artboard"));
+        assert!(!slug_is_reserved("my-artboard"));
     }
 
     #[test]

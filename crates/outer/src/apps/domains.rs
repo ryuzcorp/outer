@@ -148,7 +148,10 @@ pub fn normalize_hostname(raw: &str) -> Result<String, DomainError> {
 
 /// Refuse our own platform and app hosts: a custom domain may never be
 /// `outer.now`, a subdomain of it, an app host, or the CNAME target
-/// itself (which would loop back onto the fallback origin).
+/// itself (which would loop back onto the fallback origin). A first label
+/// ending in `--artboard` under our own domains is refused with its own
+/// error: those hosts belong to Studio's artboard frame pool. A
+/// customer's own domain may use whatever labels it likes.
 pub fn check_platform(
     hostname: &str,
     platform_domain: &str,
@@ -161,7 +164,18 @@ pub fn check_platform(
     let under = |suffix: &str| {
         !suffix.is_empty() && (hostname == suffix || hostname.ends_with(&format!(".{suffix}")))
     };
-    if under(&platform) || (apps != platform && under(&apps)) {
+    let under_ours = under(&platform) || (apps != platform && under(&apps));
+    if under_ours
+        && hostname
+            .split('.')
+            .next()
+            .is_some_and(|first| first.ends_with(outer_guards::ARTBOARD_HOST_SUFFIX))
+    {
+        return Err(DomainError::InvalidArgument(format!(
+            "bad hostname {hostname:?}: names ending in --artboard under Outer's own domains belong to Studio's artboard frames; use your own domain instead"
+        )));
+    }
+    if under_ours {
         return Err(DomainError::InvalidArgument(format!(
             "bad hostname {hostname:?}: custom domains can't be the platform domain or a subdomain of it"
         )));
@@ -281,6 +295,16 @@ mod tests {
         assert!(bad("outer.localhost").is_err());
         assert!(bad("domains.outer.now").is_err());
         assert!(bad("shop.example.com").is_ok());
+        // The artboard class under our own domains names its own refusal;
+        // a customer's own domain may use the suffix freely.
+        let artboard =
+            |h: &str| check_platform(h, "outer.now", "outer.localhost", "domains.outer.now");
+        for h in ["s01--artboard.outer.now", "foo--artboard.outer.localhost"] {
+            let err = artboard(h).unwrap_err().to_string();
+            assert!(err.contains("--artboard"), "{h:?}: {err:?}");
+        }
+        assert!(artboard("foo--artboard.example.com").is_ok());
+        assert!(artboard("artboard.example.com").is_ok());
         assert_eq!(cname_target("outer.now"), "domains.outer.now");
         assert_eq!(cname_target(".outer.now."), "domains.outer.now");
     }
