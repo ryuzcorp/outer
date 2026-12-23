@@ -16,7 +16,7 @@
     "dev:dashboard": "vp run --filter outer-dashboard build && bun apps/dashboard/test/canned-server.ts 4422 apps/dashboard/dist/client"
   },
   "devDependencies": {
-    "coatx": "^0.1.0-beta.5",
+    "coatx": "catalog:",
     "ilha": "catalog:",
     "ultracite": "8.3.2",
     "vite-plus": "catalog:"
@@ -34,11 +34,15 @@
     "@ui-sdk/core": "0.1.0-beta.25",
     "astro": "7.4.12",
     "blume": "^2.3.1",
-    "coatx": "^0.1.0-beta.4",
+    "coatx": "^0.1.0-beta.5",
     "ilha": "^0.17.4",
     "lucide": "^1.94.0",
     "simple-icons": "^16.37.0",
-    "typescript": "6.0.3",
-    "vite-plus": "^1.11.0"
+    "typescript": "7.1.2",
+    "vite-plus": "^1.11.0",
+    "void": "^1.18.1",
+    "@ilha/void": "^0.1.10",
+    "@stylexjs/unplugin": "0.19.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000"
   }
 }

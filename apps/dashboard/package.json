@@ -20,17 +20,17 @@
     "@ilha/ui-sdk": "catalog:",
     "@stylexjs/stylex": "catalog:",
     "@ui-sdk/core": "catalog:",
-    "coatx": "^0.1.0-beta.5",
+    "coatx": "catalog:",
     "ilha": "catalog:",
     "lucide": "catalog:"
   },
   "devDependencies": {
     "@hono/node-server": "^2.0.0",
-    "@ilha/void": "^0.1.10",
-    "@stylexjs/unplugin": "0.19.2",
-    "typescript": "7.1.2",
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
+    "@ilha/void": "catalog:",
+    "@stylexjs/unplugin": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
     "vite-plus": "catalog:",
-    "void": "^1.18.1"
+    "void": "catalog:"
   }
 }

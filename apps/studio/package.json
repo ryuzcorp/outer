@@ -28,17 +28,17 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261217.1",
-    "@ilha/void": "^0.1.10",
+    "@ilha/void": "catalog:",
     "@modelcontextprotocol/sdk": "1.32.3",
-    "@stylexjs/unplugin": "0.19.2",
+    "@stylexjs/unplugin": "catalog:",
     "@types/node": "26.6.11",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-basic-ssl": "^2.1.0",
     "playwright": "1.65.1",
-    "typescript": "7.1.2",
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
+    "typescript": "catalog:",
+    "vite": "catalog:",
     "vite-plus": "catalog:",
-    "void": "^1.18.1",
+    "void": "catalog:",
     "ws": "^8.23.1"
   }
 }
