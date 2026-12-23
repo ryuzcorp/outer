@@ -4,28 +4,16 @@
  * interface in accounts.ts, which the unit tests fake — so no unit test
  * imports worker-only modules.
  */
-import { and, db, eq, lt, sql } from "void/db";
+import { and, db, eq, sql } from "void/db";
 import type { DrizzleD1Database } from "void/db";
 import { createDb } from "void/db";
 
-import { agentKeys, projects } from "../db/schema.ts";
+import { projects } from "../db/schema.ts";
 import type * as schema from "../db/schema.ts";
 import { MAX_PROJECTS } from "./accounts.ts";
 import type { ProjectRecord, StudioStore } from "./accounts.ts";
 
-/** Agent keys older than this are pruned on the next remembered answer. */
-const AGENT_KEY_TTL_MS = 86_400_000;
-
 const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
-  agentAnswerByKey: async (accountId, key) => {
-    const rows = await database
-      .select()
-      .from(agentKeys)
-      .where(and(eq(agentKeys.key, key), eq(agentKeys.accountId, accountId)))
-      .limit(1);
-
-    return rows[0]?.answer ?? null;
-  },
   deleteProject: async (id, accountId) => {
     const deleted = await database
       .delete(projects)
@@ -54,12 +42,6 @@ const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
       .from(projects)
       .where(eq(projects.accountId, accountId))
       .orderBy(projects.updatedAt),
-  rememberAgentAnswer: async (answer) => {
-    // First write wins: a concurrent retry keeps the first call's answer.
-    await database.insert(agentKeys).values(answer).onConflictDoNothing();
-
-    await database.delete(agentKeys).where(lt(agentKeys.createdAt, Date.now() - AGENT_KEY_TTL_MS));
-  },
   renameProject: async (id, accountId, name, updatedAt) => {
     const renamed = await database
       .update(projects)

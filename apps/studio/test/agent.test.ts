@@ -115,12 +115,14 @@ test("without a secret the endpoint does not exist, with a wrong one it refuses"
 });
 
 test("malformed calls are 400, unknown names too", async () => {
-  for (const body of [
+  const malformed: JsonValue[] = [
     {},
     { account_id: "a1", args: [], name: "projects" },
     { account_id: "a1", args: "nope", key: "k", name: "projects" },
     { account_id: "a1", args: [], key: "", name: "projects" },
-  ]) {
+  ];
+
+  for (const body of malformed) {
     // eslint-disable-next-line no-await-in-loop -- each malformed body earns its own answer.
     const answer = await call(body);
 

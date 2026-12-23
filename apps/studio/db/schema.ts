@@ -30,19 +30,3 @@ export const projects = sqliteTable(
   },
   (table) => [index("projects_account_id_idx").on(table.accountId)],
 );
-
-/**
- * Agent idempotency keys: one stored answer per account and key, so a
- * retried write answers the first result instead of applying twice.
- * Keys expire after a day; a retry of a pruned key runs again.
- */
-export const agentKeys = sqliteTable(
-  "agent_keys",
-  {
-    accountId: text("account_id").notNull(),
-    answer: text("answer").notNull(),
-    createdAt: integer("created_at").notNull(),
-    key: text("key").primaryKey().notNull(),
-  },
-  (table) => [index("agent_keys_account_id_idx").on(table.accountId)],
-);

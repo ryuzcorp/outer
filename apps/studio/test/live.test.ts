@@ -68,10 +68,16 @@ test("only live token sockets hear, and marks carry the token", () => {
  * proves, everything else 401. Revocations and outages flip per test;
  * the verifier cache is cleared between tests so each starts unproved.
  */
-const tokenAccounts = {
-  "token-a1": { accountId: "a1", displayName: "Ada" },
-  "token-b9": { accountId: "b9", displayName: "Bo" },
-} satisfies Record<string, { accountId: string; displayName: string }>;
+/** Outer's answers by token: the stub proves these two, nothing else. */
+interface TokenAccount {
+  readonly accountId: string;
+  readonly displayName: string;
+}
+
+const tokenAccounts = new Map<string, TokenAccount>([
+  ["token-a1", { accountId: "a1", displayName: "Ada" }],
+  ["token-b9", { accountId: "b9", displayName: "Bo" }],
+]);
 
 let outerDown = false;
 const revokedTokens = new Set<string>();
@@ -93,7 +99,7 @@ beforeEach(() => {
 
       const authorization = new Headers(init?.headers).get("authorization") ?? "";
       const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-      const account = tokenAccounts[token];
+      const account = tokenAccounts.get(token);
 
       if (account === undefined || revokedTokens.has(token)) {
         return Response.json({ error: "invalid_token" }, { status: 401 });

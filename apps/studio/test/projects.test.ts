@@ -30,10 +30,16 @@ import type { FakeStore } from "./fake-store.ts";
 const ORIGIN = "https://studio.test";
 const env: StudioEnv = { OUTER_URL: "https://outer.test", STUDIO_ORIGIN: ORIGIN };
 
-const tokenAccounts = {
-  "token-acct-1": { accountId: "acct-1", displayName: "Ada" },
-  "token-acct-9": { accountId: "acct-9", displayName: "Bo" },
-} satisfies Record<string, { accountId: string; displayName: string }>;
+/** Outer's answers by token: the stub proves these two, nothing else. */
+interface TokenAccount {
+  readonly accountId: string;
+  readonly displayName: string;
+}
+
+const tokenAccounts = new Map<string, TokenAccount>([
+  ["token-acct-1", { accountId: "acct-1", displayName: "Ada" }],
+  ["token-acct-9", { accountId: "acct-9", displayName: "Bo" }],
+]);
 
 let outerDown = false;
 const realFetch = globalThis.fetch;
@@ -51,7 +57,7 @@ beforeEach(() => {
 
       const authorization = new Headers(init?.headers).get("authorization") ?? "";
       const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-      const account = tokenAccounts[token];
+      const account = tokenAccounts.get(token);
 
       if (account === undefined) {
         return Response.json({ error: "invalid_token" }, { status: 401 });

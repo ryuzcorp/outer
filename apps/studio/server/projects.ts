@@ -8,7 +8,7 @@ import type { JsonValue } from "areia/live";
 import { checkName } from "areia/live";
 import { Schema } from "effect";
 
-import { isProjectId, newProjectId } from "./accounts.ts";
+import { isProjectId, newProjectId, projectIdForKey } from "./accounts.ts";
 import type { StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
 import { OuterFetchError } from "./oauth-client.ts";
@@ -124,22 +124,16 @@ export class ProjectCreateError extends Error {
   }
 }
 
-const decodeSummary = Schema.decodeUnknownSync(
-  Schema.Struct({
-    id: Schema.String,
-    name: Schema.String,
-    updatedAt: Schema.Number,
-  }),
-);
-
 /**
  * Create a project row and seed its room once. Throws ProjectCreateError
  * past 100 projects (403) and when the seed fails (503, the row
  * is removed again); the HTTP and agent routes answer those.
  *
- * With a key the call is safe to retry: a repeated key answers the first
- * call's project instead of creating another, like the room's attempt
- * keys do for edits.
+ * With a key the call is safe to retry: the key derives the id, so a
+ * repeated key meets the existing row instead of creating another — the
+ * same safety as the room's attempt keys, with no table to prune. The
+ * cap still holds atomically: concurrent creates share the one capped
+ * insert, and a lost primary-key race re-reads the winner.
  */
 export const createProjectRow = async (
   store: StudioStore,
@@ -149,24 +143,52 @@ export const createProjectRow = async (
   key: string | null = null,
   now: number = Date.now(),
 ): Promise<ProjectSummary> => {
-  if (key !== null) {
-    const remembered = await store.agentAnswerByKey(accountId, key);
+  const project = {
+    accountId,
+    createdAt: now,
+    id: key === null ? newProjectId() : await projectIdForKey(accountId, key),
+    name,
+    updatedAt: now,
+  };
 
-    if (remembered !== null) {
-      try {
-        // The first call's answer, verbatim: even the name is the stored
-        // one, so a retry with a different name still answers the same.
-        return decodeSummary(JSON.parse(remembered));
-      } catch {
-        // A row this version cannot read is answered by creating again:
-        // the key is replaced below, never trusted blindly.
-      }
+  // A retry meets its own row: the first call's answer, verbatim.
+  const existing = await store.projectById(project.id);
+
+  if (existing !== null) {
+    if (existing.accountId !== accountId) {
+      // A different account's row under a derived id: only a SHA-256
+      // collision names it, so this fails loudly instead of answering
+      // across accounts.
+      throw new Error(`project id ${project.id} belongs to another account`);
     }
+
+    return { id: existing.id, name: existing.name, updatedAt: existing.updatedAt };
   }
 
-  const project = { accountId, createdAt: now, id: newProjectId(), name, updatedAt: now };
+  let inserted: boolean;
 
-  if (!(await store.insertProjectCapped(project))) {
+  try {
+    inserted = await store.insertProjectCapped(project);
+  } catch (error) {
+    // A concurrent same-key create landed first: answer its row.
+    const raced = await store.projectById(project.id);
+
+    if (raced !== null && raced.accountId === accountId) {
+      return { id: raced.id, name: raced.name, updatedAt: raced.updatedAt };
+    }
+
+    throw error;
+  }
+
+  if (!inserted) {
+    // Past the cap — or a same-key create landed between the read and
+    // the insert. The row decides which.
+    const raced = await store.projectById(project.id);
+
+    if (raced !== null && raced.accountId === accountId) {
+      return { id: raced.id, name: raced.name, updatedAt: raced.updatedAt };
+    }
+
     throw new ProjectCreateError(403);
   }
 
@@ -178,18 +200,7 @@ export const createProjectRow = async (
     throw new ProjectCreateError(503);
   }
 
-  const summary = { id: project.id, name: project.name, updatedAt: project.updatedAt };
-
-  if (key !== null) {
-    await store.rememberAgentAnswer({
-      accountId,
-      answer: JSON.stringify(summary),
-      createdAt: now,
-      key,
-    });
-  }
-
-  return summary;
+  return { id: project.id, name: project.name, updatedAt: project.updatedAt };
 };
 
 /** `POST /studio/projects`: create a project, seed its room once. */

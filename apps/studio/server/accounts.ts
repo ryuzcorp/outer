@@ -24,11 +24,6 @@ export interface Authorized {
 
 /** What the routes and the room need from D1. */
 export interface StudioStore {
-  /**
-   * The first answer stored under this account's key, for an agent write
-   * retried with the same key. Null when the key is new to the account.
-   */
-  readonly agentAnswerByKey: (accountId: string, key: string) => Promise<string | null>;
   readonly deleteProject: (id: string, accountId: string) => Promise<boolean>;
   /**
    * Insert the project only when the account holds fewer than
@@ -38,26 +33,12 @@ export interface StudioStore {
   readonly insertProjectCapped: (project: ProjectRecord) => Promise<boolean>;
   readonly projectById: (id: string) => Promise<ProjectRecord | null>;
   readonly projectsByAccount: (accountId: string) => Promise<ProjectRecord[]>;
-  /**
-   * Remember an agent write's answer under the call's key, answered again
-   * when the call is retried instead of applying twice. Keys are per
-   * account and expire after a day; a retry of a pruned key runs again.
-   */
-  readonly rememberAgentAnswer: (answer: AgentAnswerRecord) => Promise<void>;
   readonly renameProject: (
     id: string,
     accountId: string,
     name: string,
     updatedAt: number,
   ) => Promise<ProjectRecord | null>;
-}
-
-/** One stored agent answer: the call's key, its account, and its JSON. */
-export interface AgentAnswerRecord {
-  readonly accountId: string;
-  readonly answer: string;
-  readonly createdAt: number;
-  readonly key: string;
 }
 
 /** At most this many projects per account. */
@@ -83,6 +64,31 @@ export const newProjectId = (): string => {
  * any room is touched.
  */
 export const isProjectId = (id: string): boolean => PROJECT_ID_PATTERN.test(id);
+
+/**
+ * The project id a call key names: the first 16 base-36 characters of the
+ * SHA-256 over account id, NUL, key. Retrying a create with the same key
+ * derives the same id, so the second attempt answers the existing row
+ * instead of creating another — the same safety as the room's attempt
+ * keys, with no table to prune. Different accounts hash differently, so
+ * a key names at most one account's project.
+ */
+export const projectIdForKey = async (accountId: string, key: string): Promise<string> => {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${accountId}\0${key}`),
+  );
+
+  const bytes = new Uint8Array(digest).slice(0, 11);
+
+  let n = 0n;
+
+  for (const byte of bytes) {
+    n = n * 256n + BigInt(byte);
+  }
+
+  return n.toString(36).padStart(16, "0").slice(0, 16);
+};
 
 /** A project name: free text, 1 to 80 characters. */
 export const validProjectName = (name: string): boolean => name.length >= 1 && name.length <= 80;
