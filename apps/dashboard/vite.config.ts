@@ -15,6 +15,12 @@ import { voidPlugin } from "void";
 const IS_TEST = Boolean(process.env.VITEST);
 
 export default defineConfig({
+  build: {
+    // Hashed console assets live under `_console/`, never the website's
+    // `_astro/`: the Rust server caches that folder as immutable, and the
+    // assemble step copies only `console*.html` + `_console/`.
+    assetsDir: "_console",
+  },
   test: {
     environment: "node",
     include: ["pages/**/*.test.{ts,tsx}"],
@@ -22,9 +28,11 @@ export default defineConfig({
   run: {
     tasks: {
       // No cache: Void's own caches defeat file tracking, and a stale
-      // console must never ship.
+      // console must never ship. The strip step runs after every build
+      // (see scripts/strip-hole-styles.mjs): prerendered hole styles
+      // must never reach the served HTML.
       build: {
-        command: "bun ./node_modules/vite-plus/bin/vp build",
+        command: "bun ./node_modules/vite-plus/bin/vp build && bun ./scripts/strip-hole-styles.mjs",
         cache: false,
       },
     },
