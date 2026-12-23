@@ -472,7 +472,11 @@ export const InfiniteCanvas = (props: CanvasProps) => {
     syncVisible();
   };
 
-  const fitted = atom.lazy(() => ({ done: false }), { snapshot: false });
+  /** Where the view stood on open, until the first fit: then null. */
+  const opened = atom.lazy<{ value: { pan: { x: number; y: number }; zoom: number } | null }>(
+    () => ({ value: untrack(() => ({ pan: pan(), zoom: props.zoom() })) }),
+    { snapshot: false },
+  );
 
   const toWorld = (clientX: number, clientY: number) => {
     const rect = box().rect ?? { left: 0, top: 0 };
@@ -627,27 +631,6 @@ export const InfiniteCanvas = (props: CanvasProps) => {
       { signal },
     );
 
-    // Start fitted to the whole project, once the room is measured and
-    // the first artboards have arrived: the live document loads after
-    // mount, and a one-shot frame would fit an empty project and mark it
-    // done, leaving the raw initial pan. Only the first fit is automatic.
-    const fitWhenReady = (): void => {
-      if (fitted().done) {
-        return;
-      }
-
-      if (box().byId.size === 0 || box().size.width === 0) {
-        requestAnimationFrame(fitWhenReady);
-
-        return;
-      }
-
-      fitted().done = true;
-      fit();
-    };
-
-    requestAnimationFrame(fitWhenReady);
-
     signal.addEventListener("abort", () => {
       ro.disconnect();
       box().ro = null;
@@ -658,6 +641,27 @@ export const InfiniteCanvas = (props: CanvasProps) => {
       box().emitRect = null;
     });
   });
+
+  /**
+   * Start fitted to the whole project, once the room is measured and its
+   * first artboards are here: a live document arrives after mount. Whoever
+   * already panned or zoomed keeps their view.
+   */
+  const fitFirst = (): void => {
+    const first = opened().value;
+
+    if (first === null || box().byId.size === 0 || roomSize().width === 0) {
+      return;
+    }
+
+    opened().value = null;
+
+    queueMicrotask(() => {
+      if (untrack(() => pan()) === first.pan && untrack(() => props.zoom()) === first.zoom) {
+        fit();
+      }
+    });
+  };
 
   const reportViewport = (): void => {
     const zoom = untrack(() => props.zoom());
@@ -770,6 +774,7 @@ export const InfiniteCanvas = (props: CanvasProps) => {
   props.cards.canvasRenders += 1;
   syncGrid();
   ensureVirtualizers();
+  fitFirst();
 
   return (
     <div
@@ -852,7 +857,7 @@ export const InfiniteCanvas = (props: CanvasProps) => {
         >
           <Icon icon={Minus} />
         </button>
-        <button aria-label="Zoom to fit" class={zoomWideButton} onclick={fit} type="button">
+        <button title="Zoom to fit" class={zoomWideButton} onclick={fit} type="button">
           Fit · {Math.round(zoom() * 100)}%
         </button>
       </div>

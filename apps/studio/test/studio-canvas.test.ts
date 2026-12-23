@@ -416,14 +416,12 @@ test("an edit during a hanging load recovers on the repaired text", async () => 
 
   expect(fixed).toBe(true);
 
-  const card = await page.$('[data-artboard="pricing"] iframe[title]');
-  const frame = await card?.contentFrame();
-
-  expect(frame).not.toBeNull();
-
-  await frame?.waitForFunction((want) => document.body.textContent.includes(want), "Fjord", {
-    timeout: 60_000,
-  });
+  // The hung frame may have to go: whichever frame the card has by then.
+  await page
+    .frameLocator('[data-artboard="pricing"] iframe[title]')
+    .getByText("Fjord")
+    .first()
+    .waitFor({ timeout: 60_000 });
 
   expect(await page.evaluate(() => window.__studio.dead("pricing"))).toBeNull();
 }, 240_000);
@@ -1254,7 +1252,7 @@ test("an open text editor keeps focus, text and caret while pictures arrive", as
     const active = document.activeElement;
 
     const input =
-      active instanceof HTMLInputElement && Object.hasOwn(active.dataset, "textOverlay")
+      active instanceof HTMLTextAreaElement && Object.hasOwn(active.dataset, "textOverlay")
         ? active
         : null;
 

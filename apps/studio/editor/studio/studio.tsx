@@ -1920,6 +1920,7 @@ export const Studio = () => {
       <div {...stylex.attrs(styles.main)}>
         <div {...stylex.attrs(styles.column)} style={{ flexGrow: 1 }}>
           <InfiniteCanvas
+            key="canvas"
             actions={actions}
             artboards={state.manifest.artboards}
             cards={cards()}
@@ -1933,6 +1934,7 @@ export const Studio = () => {
           />
           {selected?.duration && !backed ? (
             <Transport
+              key="transport"
               composition={{
                 duration: selected.duration,
                 frameRate: 30,
@@ -1951,6 +1953,7 @@ export const Studio = () => {
         </div>
         {backed ? null : (
           <RightPanel
+            key="panel"
             element={picked}
             files={state.shown}
             onStyle={editStyle}
