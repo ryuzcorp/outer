@@ -49,44 +49,6 @@ function printArg(value) {
   }
 }
 
-// What JSON cannot carry, in the agent's words: functions, symbols,
-// BigInts, undefined and cycles have no JSON form, so they fail the run
-// with a message that says what to return instead. `path` names the spot.
-// Runs inside the loaded worker (embedded below), so it takes no outer scope.
-function checkJson(value, path, seen) {
-  if (value === undefined) {
-    throw new Error(
-      `${path} is undefined, which has no JSON form; return null or a value instead`,
-    );
-  }
-  if (typeof value === "function") {
-    throw new Error(
-      `${path} is a function, which cannot leave the sandbox; return a JSON value instead`,
-    );
-  }
-  if (typeof value === "symbol") {
-    throw new Error(
-      `${path} is a symbol, which cannot leave the sandbox; return a JSON value instead`,
-    );
-  }
-  if (typeof value === "bigint") {
-    throw new Error(
-      `${path} is a BigInt, which has no JSON form; return a number or string instead`,
-    );
-  }
-  if (value !== null && typeof value === "object") {
-    if (seen.has(value)) {
-      throw new Error(`${path} is circular; return JSON values without cycles instead`);
-    }
-    seen.add(value);
-    if (Array.isArray(value)) {
-      value.forEach((item, index) => checkJson(item, `${path}[${index}]`, seen));
-    } else {
-      for (const key of Object.keys(value)) checkJson(value[key], `${path}.${key}`, seen);
-    }
-  }
-}
-
 // The program's worker: built per run from the helpers above (same source,
 // no drift) plus the studio object, which reaches back over the socket
 // through the API binding. `program.js` holds the agent's code. The
@@ -98,7 +60,6 @@ const mainSource = (wrapped) => `import { WorkerEntrypoint } from "cloudflare:wo
 const shapeIsWrapped = ${wrapped ? "true" : "false"};
 const NAMES = ${JSON.stringify(NAMES)};
 const printArg = ${printArg.toString()};
-const checkJson = ${checkJson.toString()};
 const MAX_LOG_ENTRIES = ${MAX_LOG_ENTRIES};
 const MAX_LOG_CHARS = ${MAX_LOG_CHARS};
 const MAX_RESULT_BYTES = ${MAX_RESULT_BYTES};
@@ -153,26 +114,27 @@ export default class extends WorkerEntrypoint {
       // The expression form wraps the program so studio is in scope (see
       // the wrapper below): a whole-program arrow arrives as a function
       // the wrapper returned, so call it once with the studio object.
-      // Anything deeper is a value the agent returned, and functions fail
-      // below.
       if (typeof value === "function" && shapeIsWrapped) value = await value(studio);
-      try {
-        checkJson(value, "the result", new Set());
-      } catch (error) {
-        return JSON.stringify({ error: error?.message ?? String(error), logs });
+      // JSON semantics: a program that ends without a return answers null
+      // (its studio calls already happened). A top-level function or
+      // symbol has no JSON form; BigInts and cycles throw below. Anything
+      // nested follows JSON.stringify silently.
+      if (typeof value === "function" || typeof value === "symbol") {
+        return JSON.stringify({
+          error: "the result is a function or symbol, which has no JSON form; return a JSON value instead",
+          logs,
+        });
       }
       let text;
       try {
         text = JSON.stringify(value);
-      } catch (error) {
+      } catch {
         return JSON.stringify({
-          error: \`the result cannot leave the sandbox (\${error?.message ?? error}); return JSON values only\`,
+          error: "the result cannot leave the sandbox; return JSON values only",
           logs,
         });
       }
-      if (text === undefined) {
-        return JSON.stringify({ error: "the program returned undefined; return a JSON value instead", logs });
-      }
+      if (text === undefined) text = "null";
       if (text.length > MAX_RESULT_BYTES) {
         return JSON.stringify({
           error: \`the result is \${text.length} bytes, over the \${MAX_RESULT_BYTES} byte cap; return less\`,
@@ -271,11 +233,11 @@ export class Run extends DurableObject {
     });
   }
 
-  async start({ code, cpuMs }) {
+  async start({ code, cpuMs, form }) {
     // One run per object: a second opener is a bug, not a second run.
     if (this.started) return;
     this.started = true;
-    const done = await this.run(code, cpuMs);
+    const done = await this.run(code, cpuMs, form);
     try {
       this.ws?.send(JSON.stringify({ done }));
     } catch {
@@ -288,11 +250,10 @@ export class Run extends DurableObject {
     }
   }
 
-  // One attempt: load the worker with `program` as the agent's module and
-  // run it. Answers null when the module itself never parsed (the loader
-  // reports only `No such module "program.js"`, never the syntax error —
-  // Outer validates with a real parser before dialing, so this is just
-  // the fallback path), else the run's answer.
+  // Load the worker with `program` as the agent's module and run it.
+  // Outer validated the program with a real parser and named its form
+  // before dialing, so a loader refusal here is unexpected: one plain
+  // sentence, never a hang.
   async attempt(cpu, program, wrapped) {
     let out;
     try {
@@ -316,54 +277,36 @@ export class Run extends DurableObject {
       typeof out.error === "string" &&
       out.error.includes('No such module "program.js"')
     ) {
-      return null;
+      return { error: "the program failed to load in the runner; try again" };
     }
     return out;
   }
 
-  async run(code, cpuMs) {
+  async run(code, cpuMs, form) {
     if (typeof code !== "string" || code.length === 0 || code.length > MAX_CODE_BYTES) {
       return { error: "the program must be 1 to 65536 characters of plain JavaScript" };
     }
+    if (form !== "expression" && form !== "statements") {
+      return { error: "the run needs a form of expression or statements" };
+    }
     const cpu = Math.min(MAX_CPU_MS, Math.max(1, Number.isFinite(cpuMs) ? Math.floor(cpuMs) : 200));
-    // Models write both plain statements with `return` and a single
-    // `async () => {...}` arrow function. An arrow (or any other
-    // expression) goes in as the module's default export and is called
-    // with the studio object when it is a function; statements go in as
-    // the body of an async function. The expression form goes first, so a
-    // bare `studio.projects()` answers its value while `return ...`
-    // statements still work. A module that never parses fails its import
-    // with only `No such module "program.js"` (probed: the loader keeps
-    // the real syntax error; `new AsyncFunction` probing is blocked as
-    // code generation in this context), so the other shape is tried next
-    // and a program that parses neither way fails below without hanging.
-    // Outer parses every program with a real parser before dialing and
-    // reports the actual syntax error there.
-    let shape = "expression";
-    let out = await this.attempt(cpu, `export default ((studio) => (${code}\n))`, true);
-    if (out === null) {
-      shape = "body";
-      out = await this.attempt(cpu, `export default async (studio) => {\n${code}\n}`, false);
-    }
-    if (out === null) {
-      return { error: "the program does not parse as an expression or as function statements" };
-    }
-    if (typeof out !== "object") {
+    // Outer parses the program before dialing and sends its form: a
+    // single expression goes in as the module's default export (called
+    // with the studio object when it is a function, so a whole-program
+    // arrow works); statements go in as the body of an async function.
+    // The statements wrapper sits on the agent's first line, so
+    // program.js line numbers are the agent's own, with no rewriting.
+    const program =
+      form === "expression"
+        ? `export default ((studio) => (${code}\n))`
+        : `export default async (studio) => {${code}\n}`;
+    const out = await this.attempt(cpu, program, form === "expression");
+    if (typeof out !== "object" || out === null) {
       return { error: "the run produced no answer; try again" };
     }
     const logs = Array.isArray(out.logs) ? out.logs.filter((line) => typeof line === "string") : [];
     if (out.error !== undefined) {
-      // Statements wrap in one extra function line, so the agent's first
-      // line is file line 2: shift program.js frames back. Expressions
-      // start on file line 1 already.
-      const error =
-        shape === "body" && typeof out.error === "string"
-          ? out.error.replace(
-              /program\.js:(\d+)/g,
-              (_, line) => `program.js:${Math.max(1, Number(line) - 1)}`,
-            )
-          : out.error;
-      return { error: String(error), logs };
+      return { error: String(out.error), logs };
     }
     return { value: out.value ?? null, logs };
   }
