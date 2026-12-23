@@ -520,10 +520,12 @@ test("the frame page answers only on artboard hosts, and the editor only on its 
   // The editor serves the app and 404s the frame page: the frame never
   // shares the editor's origin, so per-hostname processes cannot collapse.
   // Its policy names only its own frames (the fixed pool) and frames no
-  // one: a self-navigating frame is refused anywhere else.
-  const editorRoot = await fetch(app.url);
+  // one: a self-navigating frame is refused anywhere else. Unsigned, the
+  // root is the sign-in trip, not the app.
+  const editorRoot = await fetch(app.url, { redirect: "manual" });
 
-  expect(editorRoot.status).toBe(200);
+  expect(editorRoot.status).toBe(302);
+  expect(editorRoot.headers.get("location")).toContain("/auth/sign-in?next=");
 
   const editorPolicy = editorRoot.headers.get("content-security-policy") ?? "";
 

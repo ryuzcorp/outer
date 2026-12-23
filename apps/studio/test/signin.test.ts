@@ -11,10 +11,12 @@ import type { StudioEnv } from "../server/auth.ts";
 import { loginCookie, readLogin } from "../server/auth.ts";
 import type { ClientDocument } from "../server/oauth-client.ts";
 import { clientDocument } from "../server/oauth-client.ts";
+import { projectPageResponse } from "../server/projects.ts";
 import { currentAccount, finishSignIn, signOut, startSignIn } from "../server/signin.ts";
 import { clearTokenCache } from "../server/studio-token.ts";
 import { startFakeOuter } from "./fake-outer.ts";
 import type { FakeOuter } from "./fake-outer.ts";
+import { fakeStore } from "./fake-store.ts";
 
 const STUDIO = "https://studio.test";
 
@@ -201,6 +203,85 @@ test("three trips started at once each land on their own next", async () => {
     expect(cleared).toHaveLength(1);
     expect(new URL(trip.back).searchParams.get("state")).not.toBe(null);
   }
+});
+
+test("a first visit chains straight to the project, no page in between", async () => {
+  const store = fakeStore();
+  const now = Date.now();
+
+  await store.insertProjectCapped({
+    accountId: "acct-test-1",
+    createdAt: now,
+    id: "aaa0000000000001",
+    name: "First",
+    updatedAt: now,
+  });
+
+  const page = (cookie: string): Request =>
+    new Request(`${STUDIO}/p/aaa0000000000001`, { headers: { cookie } });
+
+  // No token: straight into the sign-in trip, keeping where to land.
+  const gated = await projectPageResponse(page(""), env, store, "aaa0000000000001", STUDIO);
+
+  expect(gated?.status).toBe(302);
+  expect(gated?.headers.get("location")).toBe("/auth/sign-in?next=%2Fp%2Faaa0000000000001");
+
+  // One trip: sign-in redirects to Outer, Outer approves at once, and the
+  // callback lands on the project. No page renders in between.
+  const trip = await startSignIn(new Request(`${STUDIO}${gated?.headers.get("location")}`), env);
+  expect(trip.status).toBe(302);
+
+  const tripTo = new URL(trip.headers.get("location") ?? "");
+  expect(tripTo.origin).toBe(outer.url);
+  expect(tripTo.pathname).toBe("/oauth/authorize");
+
+  const approval = await fetch(trip.headers.get("location") ?? "", { redirect: "manual" });
+  expect(approval.status).toBe(302);
+
+  const landing = await finishSignIn(
+    new Request(approval.headers.get("location") ?? "", {
+      headers: { cookie: cookiesOf(trip) },
+    }),
+    env,
+  );
+
+  expect(landing.status).toBe(302);
+  expect(landing.headers.get("location")).toBe("/p/aaa0000000000001");
+
+  // Exactly one round trip: one authorize, one code trade, one account
+  // proof at the callback.
+  expect(outer.authorizeRequests.length).toBe(1);
+  expect(outer.tokenRequests.length).toBe(1);
+  expect(outer.accountRequests.length).toBe(1);
+
+  // The token opens the project at once, proving a second time.
+  const open = await projectPageResponse(
+    page(cookiesOf(landing)),
+    env,
+    store,
+    "aaa0000000000001",
+    STUDIO,
+  );
+
+  expect(open).toBe(null);
+  expect(outer.accountRequests.length).toBe(2);
+});
+
+test("blocked cookies end on a page, never in a loop", async () => {
+  const start = await startSignIn(new Request(`${STUDIO}/auth/sign-in?next=/p/abc`), env);
+  const approval = await fetch(start.headers.get("location") ?? "", { redirect: "manual" });
+
+  // The browser kept nothing: the callback has no login cookie at all.
+  const answer = await finishSignIn(
+    new Request(approval.headers.get("location") ?? "", { headers: {} }),
+    env,
+  );
+
+  expect(answer.status).toBe(200);
+  expect(await answer.text()).toContain("Try again");
+  // A page, not another redirect: following the link starts a new trip
+  // by hand instead of bouncing on its own.
+  expect(answer.headers.get("location")).toBe(null);
 });
 
 test("twenty abandoned trips stay under header limits", () => {
