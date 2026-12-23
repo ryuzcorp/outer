@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 
-import type { JsonValue, TransactionOrigin } from "areia/live";
-import { LiveError, decodeUpdate, encodeUpdate } from "areia/live";
+import { LiveError, decodeUpdate, encodeUpdate, parseClient, parseServer } from "areia/live";
+import type { JsonValue, ServerMessage, TransactionOrigin } from "areia/live";
 import { Schema } from "effect";
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
@@ -9,7 +9,7 @@ import * as Y from "yjs";
 import { originAllowed, tokensEqual } from "../server/live/auth.ts";
 import { readJsonBody } from "../server/live/body.ts";
 import { updateCost, ProjectGates } from "../server/live/budgets.ts";
-import { StudioClient } from "../server/live/client.ts";
+import { StudioClient } from "areia/live";
 import {
   DurableStore,
   rotateStudioToken,
@@ -22,8 +22,6 @@ import { handleMcp, readProjectContent } from "../server/live/mcp.ts";
 import type { McpNet } from "../server/live/mcp.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
-import { parseClient, parseServer } from "../server/live/protocol.ts";
-import type { ServerMessage } from "../server/live/protocol.ts";
 import {
   ConnectionRates,
   announce,

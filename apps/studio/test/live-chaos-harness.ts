@@ -16,14 +16,12 @@
  * (validation, persist-before-broadcast, restart replay, compaction) keeps
  * that promise. Cases are deterministic per seed; failures print the seed.
  */
-import { docFingerprint } from "areia/live";
+import { docFingerprint, parseClient } from "areia/live";
 
-import type { ClientOptions, StudioClient } from "../server/live/client.ts";
+import type { ClientOptions, ServerMessage, StudioClient } from "areia/live";
 import { AUTH_TIMEOUT_MS, MAX_STORE_VALUE_CHARS } from "../server/live/limits.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
-import { parseClient } from "../server/live/protocol.ts";
-import type { ServerMessage } from "../server/live/protocol.ts";
 import { ConnectionRates, joined, onMessage } from "../server/live/room.ts";
 import type { RoomSender } from "../server/live/room.ts";
 

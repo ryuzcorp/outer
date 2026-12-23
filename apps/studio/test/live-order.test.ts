@@ -1,8 +1,7 @@
-import { LiveError, decodeUpdate, docFingerprint } from "areia/live";
+import { LiveError, StudioClient, decodeUpdate, docFingerprint } from "areia/live";
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
-import { StudioClient } from "../server/live/client.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
 import { Sim, installFakes, runChaosSeed } from "./live-chaos-harness.ts";

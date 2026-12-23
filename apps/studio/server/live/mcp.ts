@@ -6,7 +6,7 @@ import type * as JsonSchema from "effect/JsonSchema";
 
 import { bearerToken, tokensEqual } from "./auth.ts";
 import { MAX_FILE_SIZE } from "./limits.ts";
-import { cappedText } from "./protocol.ts";
+import { cappedText } from "areia/live";
 
 /**
  * The Studio MCP endpoint (streamable HTTP, JSON responses): five tools that

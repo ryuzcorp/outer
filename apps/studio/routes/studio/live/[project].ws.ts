@@ -1,5 +1,5 @@
-import { LiveError } from "areia/live";
-import type { CanvasOp } from "areia/live";
+import { LiveError, clientMessage, parseClient, serverMessage } from "areia/live";
+import type { CanvasOp, ClientMessage } from "areia/live";
 import { defineRoom } from "void/ws";
 
 import { updateCost, ProjectGates } from "../../../server/live/budgets.ts";
@@ -14,8 +14,6 @@ import {
 } from "../../../server/live/limits.ts";
 import type { LivePool } from "../../../server/live/pool.ts";
 import type { Presence } from "../../../server/live/project.ts";
-import { clientMessage, parseClient, serverMessage } from "../../../server/live/protocol.ts";
-import type { ClientMessage } from "../../../server/live/protocol.ts";
 import {
   ConnectionRates,
   announce,

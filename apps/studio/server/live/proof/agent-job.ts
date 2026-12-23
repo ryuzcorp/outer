@@ -3,7 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { JsonValue } from "areia/live";
 import { Schema } from "effect";
 
-import { StudioClient } from "../client.ts";
+import { StudioClient } from "areia/live";
 import { readProjectContent } from "../mcp.ts";
 import { backendFlags, resolveBackend } from "./backend.ts";
 

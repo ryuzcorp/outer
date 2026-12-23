@@ -3,7 +3,7 @@ import { decodeVector } from "areia/live";
 import { originAllowed, tokensEqual } from "./auth.ts";
 import { AUTH_TIMEOUT_MS, MAX_MESSAGE_BYTES, RateLimiter } from "./limits.ts";
 import type { LivePool } from "./pool.ts";
-import type { ClientMessage, ServerMessage } from "./protocol.ts";
+import type { ClientMessage, ServerMessage } from "areia/live";
 
 /**
  * One socket as the audience sees it: an id, the connection's own

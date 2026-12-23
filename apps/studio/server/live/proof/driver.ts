@@ -1,4 +1,4 @@
-import { StudioClient } from "../client.ts";
+import { StudioClient } from "areia/live";
 import type { ProofWindowLive } from "./live-window.ts";
 
 /**

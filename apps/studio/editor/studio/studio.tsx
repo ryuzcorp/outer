@@ -1422,8 +1422,12 @@ export const Studio = () => {
     // Requests share one encode at a time; a failure clears the way for
     // the next one instead of wedging the queue behind a rejection.
     box().shotQueue = run.then(
-      () => {},
-      () => {},
+      (shot) => {
+        void shot;
+      },
+      (error) => {
+        void error;
+      },
     );
 
     return run;
@@ -1515,6 +1519,11 @@ export const Studio = () => {
         studio.canvas([{ id, op: "move", x, y }]) === null,
       canvas: (ops: readonly CanvasOp[]): string | null => studio.canvas(ops),
       text: (edits: readonly TextEdit[]): void => applyText(edits),
+      // An outside edit, as the room would deliver it: the agent origin
+      // trips the remote arrival, so the canvas reloads what it touched.
+      // No explicit changed here: the arrival already schedules it.
+      agent: (edits: readonly TextEdit[]): boolean => studio.agentText(edits),
+      agentCanvas: (ops: readonly CanvasOp[]): string | null => studio.agentCanvas(ops),
       note: () => studio.state().note,
       presence: () => studio.presence(),
       pick,
