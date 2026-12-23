@@ -15,10 +15,14 @@ export interface StudioEnv {
   readonly STUDIO_SECRET?: string;
 }
 
-/** What a sign-in attempt carries across the trip to Outer and back. */
+/**
+ * What a sign-in attempt carries across the trip to Outer and back. The
+ * state rides in the cookie's name (one cookie per trip, so tabs restored
+ * at once never overwrite each other); the value holds only where to land
+ * and the PKCE verifier, keeping abandoned trips small.
+ */
 const LoginStateSchema = Schema.Struct({
   next: Schema.String,
-  state: Schema.String,
   verifier: Schema.String,
 });
 
@@ -84,9 +88,16 @@ const cookieValue = (headers: Headers, origin: string, base: string): string | n
   }
 };
 
-/** Read the login attempt a callback must complete, if it parses. */
-export const readLogin = (origin: string, req: Request): LoginState | null => {
-  const raw = cookieValue(req.headers, origin, "studio_login");
+/** The login cookie's base name; the trip's state names the full cookie. */
+const loginCookieBase = (state: string): string => `studio_login_${state}`;
+
+/**
+ * Read the login attempt a callback must complete: only the cookie the
+ * callback's `state` names. Anything else — absent, tampered, another
+ * trip's — completes nothing.
+ */
+export const readLogin = (origin: string, req: Request, state: string): LoginState | null => {
+  const raw = cookieValue(req.headers, origin, loginCookieBase(state));
 
   if (raw === null) {
     return null;
@@ -118,9 +129,18 @@ export const readToken = (origin: string, req: Request): string | null => {
   }
 };
 
-/** A `Set-Cookie` value for the login attempt; null clears it. */
-export const loginCookie = (origin: string, login: LoginState | null): string =>
-  bakeCookie(origin, "studio_login", login === null ? null : JSON.stringify(login), LOGIN_TTL_S);
+/**
+ * A `Set-Cookie` value for the login attempt; null clears it. Each trip
+ * sets and clears only its own cookie, named by its state; abandoned
+ * trips die with the short Max-Age, so leftovers stay bounded.
+ */
+export const loginCookie = (origin: string, state: string, login: LoginState | null): string =>
+  bakeCookie(
+    origin,
+    loginCookieBase(state),
+    login === null ? null : JSON.stringify(login),
+    LOGIN_TTL_S,
+  );
 
 /**
  * A `Set-Cookie` value for the Outer token; null clears it. The lifetime

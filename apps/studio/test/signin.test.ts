@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 
 import type { StudioEnv } from "../server/auth.ts";
-import { readLogin } from "../server/auth.ts";
+import { loginCookie, readLogin } from "../server/auth.ts";
 import type { ClientDocument } from "../server/oauth-client.ts";
 import { clientDocument } from "../server/oauth-client.ts";
 import { currentAccount, finishSignIn, signOut, startSignIn } from "../server/signin.ts";
@@ -37,9 +37,20 @@ const cookiesOf = (response: Response): string =>
     .join("; ");
 
 const loginCookieValue = (setCookie: string): string => {
-  const match = /(?:^|; )(?:__Host-)?studio_login=(?<value>[^;]*)/u.exec(setCookie);
+  const match = /(?:^|; )(?:__Host-)?studio_login_[^=]*=(?<value>[^;]*)/u.exec(setCookie);
 
   return match?.groups?.["value"] === undefined ? "" : decodeURIComponent(match.groups["value"]);
+};
+
+/** Merge a response's cookies into the jar, browser-style: names win. */
+const mergeCookies = (jar: string[], response: Response): string[] => {
+  const names = new Map(jar.map((cookie) => [cookie.split("=")[0], cookie] as const));
+
+  for (const set of response.headers.getSetCookie()) {
+    names.set(set.split(";")[0]?.split("=")[0] ?? "", set.split(";")[0] ?? "");
+  }
+
+  return [...names.values()].filter((cookie) => cookie !== "");
 };
 
 /** Run the whole trip: sign-in, approval, callback. Returns the callback's answer. */
@@ -64,11 +75,12 @@ test("signing in lands on next with Outer's token, verified again on use", async
   expect(answer.status).toBe(302);
   expect(answer.headers.get("location")).toBe("/p/abc");
 
-  // The token cookie lands, the login cookie is cleared, and Studio
-  // keeps nothing of its own: the account proves again on every use.
+  // The token cookie lands, the trip's login cookie is cleared, and
+  // Studio keeps nothing of its own: the account proves again on every
+  // use.
   const set = answer.headers.getSetCookie().join("\n");
   expect(set).toMatch(/studio_session=/u);
-  expect(set).toMatch(/studio_login=;/u);
+  expect(set).toMatch(/studio_login_.*=;/u);
 
   // Outer saw one studio grant for this origin's resource: the callback
   // traded the code and asked who it belongs to, once each.
@@ -149,18 +161,75 @@ test("an open redirect in next lands on /", async () => {
   expect(answer.headers.get("location")).toBe("/");
 });
 
+test("three trips started at once each land on their own next", async () => {
+  const nexts = ["/p/one", "/p/two", "/p/three"];
+  const trips: { back: string; jar: string }[] = [];
+  let jar: string[] = [];
+
+  for (const next of nexts) {
+    // eslint-disable-next-line no-await-in-loop -- trips start in order, like tabs restoring.
+    const start = await startSignIn(
+      new Request(`${STUDIO}/auth/sign-in?next=${encodeURIComponent(next)}`),
+      env,
+    );
+
+    jar = mergeCookies(jar, start);
+    // eslint-disable-next-line no-await-in-loop -- approvals follow their own trips, in order.
+    const approval = await fetch(start.headers.get("location") ?? "", { redirect: "manual" });
+
+    trips.push({ back: approval.headers.get("location") ?? "", jar: jar.join("; ") });
+  }
+
+  // Every trip set its own cookie: no trip overwrote another.
+  expect(jar.filter((cookie) => cookie.includes("studio_login_"))).toHaveLength(3);
+
+  for (const [index, trip] of trips.entries()) {
+    // eslint-disable-next-line no-await-in-loop -- callbacks land in order, like tabs completing.
+    const answer = await finishSignIn(
+      new Request(trip.back, { headers: { cookie: trip.jar } }),
+      env,
+    );
+
+    expect(answer.status).toBe(302);
+    expect(answer.headers.get("location")).toBe(nexts[index]);
+
+    // Only this trip's login cookie is cleared; the others stay standing.
+    const cleared = answer.headers
+      .getSetCookie()
+      .filter((cookie) => cookie.includes("studio_login_"));
+
+    expect(cleared).toHaveLength(1);
+    expect(new URL(trip.back).searchParams.get("state")).not.toBe(null);
+  }
+});
+
+test("twenty abandoned trips stay under header limits", () => {
+  const states = Array.from({ length: 20 }, (_, index) => `abandoned-state-${index}`);
+
+  const jar = states.map(
+    (state) =>
+      loginCookie(STUDIO, state, { next: "/p/abc", verifier: `verifier-${state}` }).split(";")[0] ??
+      "",
+  );
+
+  // A browser sends every trip cookie on every request: 20 abandoned
+  // trips stay far under the usual 8 KB header limit.
+  expect(jar.join("; ").length).toBeLessThan(4096);
+});
+
 test("a tampered verifier fails the PKCE check and signs nobody in", async () => {
   const start = await startSignIn(new Request(`${STUDIO}/auth/sign-in`), env);
   const raw = loginCookieValue(cookiesOf(start));
   // SAFETY: the login cookie was just written by startSignIn above, so it
   // parses; the test only replaces the verifier inside it.
-  const parsed = JSON.parse(raw) as { verifier?: unknown };
+  const parsed = JSON.parse(raw) as { next?: unknown; verifier?: unknown };
   const forged = JSON.stringify({ ...parsed, verifier: "forged" });
   const approval = await fetch(start.headers.get("location") ?? "", { redirect: "manual" });
+  const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
 
   const answer = await finishSignIn(
     new Request(approval.headers.get("location") ?? "", {
-      headers: { cookie: `__Host-studio_login=${encodeURIComponent(forged)}` },
+      headers: { cookie: `__Host-studio_login_${state}=${encodeURIComponent(forged)}` },
     }),
     env,
   );
@@ -276,13 +345,17 @@ test("the client document names Outer Studio with both redirect URIs", () => {
 test("a login cookie that does not parse completes nothing", async () => {
   const answer = await finishSignIn(
     new Request(`${STUDIO}/auth/callback?code=x&state=y`, {
-      headers: { cookie: "__Host-studio_login=%%%" },
+      headers: { cookie: "__Host-studio_login_y=%%%" },
     }),
     env,
   );
 
   expect(await answer.text()).toContain("did not work");
   expect(
-    readLogin(STUDIO, new Request(STUDIO, { headers: { cookie: "__Host-studio_login=%%%" } })),
+    readLogin(
+      STUDIO,
+      new Request(STUDIO, { headers: { cookie: "__Host-studio_login_y=%%%" } }),
+      "y",
+    ),
   ).toBe(null);
 });

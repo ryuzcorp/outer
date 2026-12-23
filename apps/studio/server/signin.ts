@@ -82,11 +82,8 @@ export const startSignIn = async (req: Request, env: StudioEnv): Promise<Respons
     }
   }
 
-  const login = {
-    next,
-    state: randomId(),
-    verifier: randomId(),
-  };
+  const state = randomId();
+  const login = { next, verifier: randomId() };
 
   return new Response(null, {
     headers: {
@@ -96,9 +93,11 @@ export const startSignIn = async (req: Request, env: StudioEnv): Promise<Respons
         redirectUri: new URL("/auth/callback", origin).href,
         resource: origin,
         scope: "studio",
-        state: login.state,
+        state,
       }),
-      "Set-Cookie": loginCookie(origin, login),
+      // This trip's cookie alone: tabs restored at once start one trip
+      // each and never overwrite one another.
+      "Set-Cookie": loginCookie(origin, state, login),
     },
     status: 302,
   });
@@ -117,18 +116,13 @@ export const finishSignIn = async (req: Request, env: StudioEnv): Promise<Respon
     return unconfigured(req);
   }
 
-  const clear = loginCookie(origin, null);
   const query = new URL(req.url).searchParams;
-  const login = readLogin(origin, req);
+  const state = query.get("state") ?? "";
+  const login = readLogin(origin, req, state);
+  const clear = loginCookie(origin, state, null);
   const code = query.get("code");
 
-  if (
-    login === null ||
-    code === null ||
-    code === "" ||
-    query.get("state") !== login.state ||
-    query.get("iss") !== outerUrl(env)
-  ) {
+  if (login === null || code === null || code === "" || query.get("iss") !== outerUrl(env)) {
     return failed([clear]);
   }
 
