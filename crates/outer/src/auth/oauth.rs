@@ -1968,7 +1968,7 @@ async fn user_banned(pool: &sqlx::SqlitePool, user_id: &str, now: i64) -> bool {
             .unwrap_or(None);
     match row {
         None => true,
-        Some((banned, expires)) => banned != 0 && expires.is_none_or(|until| now < until),
+        Some((banned, expires)) => super::ban_active(banned != 0, expires, now),
     }
 }
 
@@ -2034,7 +2034,7 @@ async fn exchange_refresh(
     if auth.client_id != client_id {
         return bad("invalid_grant", "client_id does not match the grant");
     }
-    if banned != 0 && ban_expires.is_none_or(|until| now < until) {
+    if super::ban_active(banned != 0, ban_expires, now) {
         return bad("invalid_grant", "the account is no longer active");
     }
     // Outer always writes `resources` and `expiresAt`; `None` comes only
@@ -2512,7 +2512,7 @@ async fn account(
     if session_user != account_id || now > session_expires {
         return unauthorized().await;
     }
-    if banned != 0 && ban_expires.is_none_or(|until| now < until) {
+    if super::ban_active(banned != 0, ban_expires, now) {
         return unauthorized().await;
     }
     if !scopes.split(' ').any(|scope| scope == "studio") {

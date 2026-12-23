@@ -339,6 +339,14 @@ pub struct AccountRow {
     pub email: String,
     pub terms_version: Option<String>,
     pub banned: bool,
+    pub ban_expires: Option<i64>,
+}
+
+/// Whether a ban row locks the account out right now: set, and permanent
+/// or not yet expired. The one rule every check uses — a temporary ban
+/// that ran out is the same as no ban.
+pub fn ban_active(banned: bool, ban_expires: Option<i64>, now: i64) -> bool {
+    banned && ban_expires.is_none_or(|until| now < until)
 }
 
 impl AccountRow {
@@ -346,20 +354,43 @@ impl AccountRow {
     pub fn terms_accepted(&self, cfg: &AuthConfig) -> bool {
         self.terms_version.as_deref() == Some(cfg.terms_version.as_str())
     }
+
+    /// Whether this account is locked out right now (see [`ban_active`]).
+    pub fn ban_active(&self, now: i64) -> bool {
+        ban_active(self.banned, self.ban_expires, now)
+    }
 }
 
+/// One account lookup row: id, email, terms, banned flag, ban expiry.
+type AccountLookupRow = (String, String, Option<String>, i64, Option<i64>);
+/// One session account row: the account lookup plus the session row's id
+/// and expiry.
+type SessionAccountRow = (
+    String,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+    String,
+    i64,
+);
+
 async fn account_by_email(pool: &SqlitePool, email: &str) -> anyhow::Result<Option<AccountRow>> {
-    let row: Option<(String, String, Option<String>, i64)> =
-        sqlx::query_as("SELECT id, email, termsVersion, banned FROM user WHERE email = ?")
-            .bind(email)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(id, email, terms_version, banned)| AccountRow {
-        id,
-        email,
-        terms_version,
-        banned: banned != 0,
-    }))
+    let row: Option<AccountLookupRow> = sqlx::query_as(
+        "SELECT id, email, termsVersion, banned, banExpires FROM user WHERE email = ?",
+    )
+    .bind(email)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(id, email, terms_version, banned, ban_expires)| AccountRow {
+            id,
+            email,
+            terms_version,
+            banned: banned != 0,
+            ban_expires,
+        },
+    ))
 }
 
 /// Better Auth email-OTP identifier for an address: the `verification`
@@ -438,7 +469,7 @@ pub async fn send_code(
         .await
         .map_err(|err| AuthError::new("db", format!("account lookup failed: {err}")))?;
     if let Some(account) = &existing {
-        if account.banned {
+        if account.ban_active(now) {
             return Err(AuthError::new(
                 "forbidden",
                 "this account is banned".to_string(),
@@ -784,10 +815,11 @@ pub async fn verify_code_attributed(
                 email: email.clone(),
                 terms_version: None,
                 banned: false,
+                ban_expires: None,
             }
         }
     };
-    if account.banned {
+    if account.ban_active(now) {
         return Err(AuthError::new(
             "forbidden",
             "this account is banned".to_string(),
@@ -903,7 +935,7 @@ pub async fn reviewer_sign_in_attributed(
         .ok_or_else(|| {
             AuthError::new("db", "the account row vanished after creation".to_string())
         })?;
-    if account.banned {
+    if account.ban_active(now) {
         return Err(AuthError::new(
             "forbidden",
             "this account is banned".to_string(),
@@ -1203,10 +1235,12 @@ pub async fn resolve_bearer(
              JOIN user u ON u.id = c.userId \
              WHERE t.token = ? AND t.expiresAt > ? \
                AND (t.revoked IS NULL OR t.revoked = 0) \
-               AND c.revokedAt IS NULL AND u.banned = 0 \
+               AND c.revokedAt IS NULL \
+               AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?)) \
                AND (t.resources = ? OR t.resources IS NULL)",
         )
         .bind(&hash)
+        .bind(now)
         .bind(now)
         .bind(&cfg.resource)
         .fetch_optional(pool)
@@ -1235,10 +1269,12 @@ pub async fn resolve_bearer(
     let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
         "SELECT k.id, k.referenceId, u.email, k.lastRequest \
          FROM apikey k JOIN user u ON u.id = k.referenceId \
-         WHERE k.key = ? AND k.enabled != 0 AND u.banned = 0 \
+         WHERE k.key = ? AND k.enabled != 0 \
+           AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?)) \
            AND (k.expiresAt IS NULL OR k.expiresAt > ?)",
     )
     .bind(&hash)
+    .bind(now)
     .bind(now)
     .fetch_optional(pool)
     .await?;
@@ -1344,23 +1380,27 @@ pub async fn account_session(
 ) -> anyhow::Result<Option<(AccountRow, String, i64)>> {
     let now = now_ms();
     let hash = tokens::sha256_hex(session_id.trim());
-    let row: Option<(String, String, Option<String>, i64, String, i64)> = sqlx::query_as(
-        "SELECT u.id, u.email, u.termsVersion, u.banned, s.id, s.expiresAt FROM session s \
-         JOIN user u ON u.id = s.userId \
-         WHERE s.token = ? AND s.expiresAt > ? AND u.banned = 0",
-    )
-    .bind(&hash)
-    .bind(now)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<SessionAccountRow> =
+        sqlx::query_as(
+            "SELECT u.id, u.email, u.termsVersion, u.banned, u.banExpires, s.id, s.expiresAt FROM session s \
+             JOIN user u ON u.id = s.userId \
+             WHERE s.token = ? AND s.expiresAt > ? \
+               AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?))",
+        )
+        .bind(&hash)
+        .bind(now)
+        .bind(now)
+        .fetch_optional(pool)
+        .await?;
     Ok(row.map(
-        |(id, email, terms_version, banned, session_row, expires_at)| {
+        |(id, email, terms_version, banned, ban_expires, session_row, expires_at)| {
             (
                 AccountRow {
                     id,
                     email,
                     terms_version,
                     banned: banned != 0,
+                    ban_expires,
                 },
                 session_row,
                 expires_at,

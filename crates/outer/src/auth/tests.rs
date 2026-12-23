@@ -4632,6 +4632,115 @@ async fn forged_decision_before_terms_shows_terms_not_a_code() {
     assert!(code_hash.is_none(), "a forged decision mints no code");
 }
 
+/// A temporary ban that ran out is the same as no ban on every check: the
+/// account signs in, exchanges, reads `/oauth/account` and still resolves
+/// on the MCP path — while a live temporary ban refuses the sign-in.
+#[tokio::test]
+async fn expired_temporary_ban_signs_in_again() {
+    let flow = studio_flow().await;
+    // Create the account and hold an MCP token for it: terms are accepted
+    // from here on, so later code steps land on consent, not terms.
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "ban-new").await;
+    let (status, _) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK);
+    let redirect_uri = "https://app.example/cb";
+    let client_id = dcr_client(&flow.app, redirect_uri).await;
+    let (status, _, body) = send(&flow.app, get(&authorize_url(&client_id, redirect_uri))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
+    let (status, _, _) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", "ana@example.com"),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = captured(&flow.codes, "ana@example.com");
+    let (status, headers, body) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "code"),
+                ("email", "ana@example.com"),
+                ("code", &code),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = set_session(&headers);
+    assert!(body.contains(">Allow<"), "terms are accepted: {body}");
+    let params = allow(&flow, &request_id, &csrf, &session).await;
+    let apps_tokens: serde_json::Value = exchange(&flow, &client_id, &params, redirect_uri).await;
+    let apps_access = apps_tokens["access_token"].as_str().unwrap().to_string();
+
+    // Expired temporary ban: a full sign-in works again, on every check.
+    sqlx::query("UPDATE user SET banned = 1, banExpires = ? WHERE email = 'ana@example.com'")
+        .bind(auth::now_ms() - 1000)
+        .execute(&flow.state.pool)
+        .await
+        .unwrap();
+    let (_request_id, _csrf, _session, params) =
+        fp_sign_in(&flow, "ana@example.com", "ban-expired").await;
+    let (status, tokens) = fp_exchange(&flow, &params).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let (status, _, _) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        auth::resolve_bearer(&flow.state.pool, &flow.state.config, &apps_access)
+            .await
+            .unwrap()
+            .is_some(),
+        "an expired temporary ban no longer counts on the MCP path"
+    );
+
+    // Live temporary ban: the sign-in is refused at the email step.
+    sqlx::query("UPDATE user SET banned = 1, banExpires = ? WHERE email = 'ana@example.com'")
+        .bind(auth::now_ms() + 60_000)
+        .execute(&flow.state.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = send(&flow.app, get(&fp_authorize_url("ban-live"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
+    let (status, _, body) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", "ana@example.com"),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // And the MCP token stops resolving while the ban is live.
+    assert!(
+        auth::resolve_bearer(&flow.state.pool, &flow.state.config, &apps_access)
+            .await
+            .unwrap()
+            .is_none(),
+        "a live temporary ban still locks the MCP path"
+    );
+}
+
 #[tokio::test]
 async fn studio_token_dies_with_its_session() {
     let flow = studio_flow().await;
