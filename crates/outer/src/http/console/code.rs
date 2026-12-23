@@ -714,7 +714,7 @@ mod tests {
                 .expect("test stub");
         stub.seed_deploy("h-groceries", &c1, "serving").await;
         stub.seed_deploy("h-groceries", &c2, "serving").await;
-        let session = create_session(pool, "acct-ana@example.com").await.unwrap();
+        let (session, _) = create_session(pool, "acct-ana@example.com").await.unwrap();
         (format!("__Host-outer_sid={session}"), c1, c2)
     }
 
@@ -1103,7 +1103,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let bob = create_session(&pool, "acct-bob").await.unwrap();
+        let (bob, _) = create_session(&pool, "acct-bob").await.unwrap();
         let bob = format!("__Host-outer_sid={bob}");
         let (status, _) = send(&app, authed("/api/console/apps/groceries/code/tree", &bob)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1154,7 +1154,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let bruno = create_session(&pool, "acct-bruno@example.com")
+        let (bruno, _) = create_session(&pool, "acct-bruno@example.com")
             .await
             .unwrap();
         let bruno = format!("__Host-outer_sid={bruno}");

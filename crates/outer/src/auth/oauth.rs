@@ -79,10 +79,10 @@ pub fn router(state: AuthState) -> Router {
         .route("/oauth/authorize", get(authorize_get).post(authorize_post))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(revoke));
-    // Studio's account endpoint only exists when the Studio resource is
+    // Studio's account endpoint only exists when the Studio origin is
     // configured: unset, the path falls through exactly as before (the
     // platform fallback, then the site).
-    let router = if state.config.studio_resource.is_some() {
+    let router = if state.config.studio.is_some() {
         router.route("/oauth/account", get(account))
     } else {
         router
@@ -181,12 +181,15 @@ fn html(status: StatusCode, page: maud::Markup, cookie: Option<String>) -> Respo
     html_with_csp(status, page, cookie, pages::CSP)
 }
 
-/// The consent page: its Allow/Deny form answers with a redirect to the
-/// client, and browsers apply CSP `form-action` to the redirect target of a
-/// form submission too. With only `'self'` the browser silently drops the
-/// 302 to the app (the user stays on the consent page — found with
-/// Perplexity), so this page also allows the request's own redirect origin.
-fn consent(page: maud::Markup, redirect_uri: &str, cookie: Option<String>) -> Response {
+/// A form POST that hands the browser back to the client: its Allow/Deny
+/// form answers with a redirect to the client, and browsers apply CSP
+/// `form-action` to the redirect target of a form submission too. With only
+/// `'self'` the browser silently drops the 302 to the app (the user stays
+/// on the consent page — found with Perplexity), so the answer also allows
+/// the request's own redirect origin. Studio's first-party sign-in answers
+/// its form POSTs the same way (a `<meta refresh>` page, never a 302: the
+/// refresh is a fresh navigation that `form-action` doesn't govern).
+fn form_redirect(page: maud::Markup, redirect_uri: &str, cookie: Option<String>) -> Response {
     let csp = pages::consent_csp(redirect_uri);
     html_with_csp(StatusCode::OK, page, cookie, &csp)
 }
@@ -237,12 +240,12 @@ async fn protected_resource(State(state): State<AuthState>) -> Response {
 }
 
 /// `GET /.well-known/oauth-authorization-server` (spec §6.1). The `studio`
-/// scope is listed only when the Studio resource is configured: unset, the
+/// scope is listed only when the Studio origin is configured: unset, the
 /// document is byte for byte what it was before.
 async fn authorization_server(State(state): State<AuthState>) -> Response {
     let issuer = &state.config.issuer;
     let mut scopes = vec!["apps", "offline_access"];
-    if state.config.studio_resource.is_some() {
+    if state.config.studio.is_some() {
         scopes.push("studio");
     }
     json_nostore(json!({
@@ -273,6 +276,11 @@ struct PendingRequest {
     resource: Option<String>,
     account_id: Option<String>,
     csrf: String,
+    /// The web session that approved this request (Studio first-party
+    /// sign-in only): the token exchange refuses the code once this
+    /// session is gone. `None` until a live session is bound, or when the
+    /// session row was deleted meanwhile.
+    session_id: Option<String>,
     /// First-touch signup attribution from the authorize URL. Read at
     /// account creation (the `code`/`password` steps) with the client's
     /// name as `via`; never written to an existing account.
@@ -289,6 +297,7 @@ impl std::fmt::Debug for PendingRequest {
             .field("state", &self.state)
             .field("scope", &self.scope)
             .field("account_id", &self.account_id)
+            .field("session_id", &self.session_id)
             .field("attribution", &self.attribution)
             .field("csrf", &"<redacted>")
             .finish()
@@ -296,8 +305,8 @@ impl std::fmt::Debug for PendingRequest {
 }
 
 /// One pending authorization row: id, client_id, redirect_uri, state,
-/// code_challenge, scope, resource, userId, csrf, expires_at, then the
-/// five `src*` signup-attribution columns.
+/// code_challenge, scope, resource, userId, csrf, expires_at, sessionId,
+/// then the five `src*` signup-attribution columns.
 type PendingRow = (
     String,
     String,
@@ -314,9 +323,10 @@ type PendingRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 /// One issued authorization code row: id, client_id, redirect_uri, state,
-/// code_challenge, scope, resource, userId, expires_at.
+/// code_challenge, scope, resource, userId, expires_at, sessionId.
 type CodeRow = (
     String,
     String,
@@ -327,6 +337,7 @@ type CodeRow = (
     Option<String>,
     Option<String>,
     i64,
+    Option<String>,
 );
 /// One refresh token row: row id, consent id, userId, clientId, scopes,
 /// resources, expiresAt, rotatedAt, the public-client replay payload and its
@@ -348,8 +359,12 @@ type RefreshRow = (
     Option<i64>,
 );
 /// One Studio `/oauth/account` lookup row: token expiry, consent id,
-/// account id, display name, email, plan, the grant's last use, and the
-/// account's ban flag plus its expiry.
+/// account id, display name, email, plan, the grant's last use, the
+/// account's ban flag plus its expiry, and the bound session's expiry plus
+/// its user. The session join is what binds the token to a live sign-in:
+/// after `DELETE FROM session` (sign-out, sign-out-others, expiry, prune,
+/// account deletion) there is no row to join and the token 401s; a row
+/// whose `sessionId` NULLed out (or that never had one) never matches.
 type StudioAccountRow = (
     i64,
     String,
@@ -360,6 +375,8 @@ type StudioAccountRow = (
     Option<i64>,
     i64,
     Option<i64>,
+    i64,
+    String,
 );
 async fn load_request(
     pool: &SqlitePool,
@@ -368,7 +385,7 @@ async fn load_request(
 ) -> anyhow::Result<Option<PendingRequest>> {
     let row: Option<PendingRow> =
         sqlx::query_as(
-            "SELECT id, client_id, redirect_uri, state, code_challenge, scope, resource, userId, csrf, expires_at, \
+            "SELECT id, client_id, redirect_uri, state, code_challenge, scope, resource, userId, csrf, expires_at, sessionId, \
              srcSource, srcMedium, srcCampaign, srcReferrer, srcLang \
              FROM oauth_request WHERE id = ?",
         )
@@ -387,6 +404,7 @@ async fn load_request(
             account_id,
             csrf,
             _,
+            session_id,
             src_source,
             src_medium,
             src_campaign,
@@ -401,6 +419,7 @@ async fn load_request(
             resource,
             account_id,
             csrf,
+            session_id,
             attribution: super::attribution::SignupAttribution {
                 source: src_source,
                 medium: src_medium,
@@ -433,6 +452,239 @@ fn normalize_scope(raw: Option<&str>, studio_allowed: bool) -> Option<String> {
     scopes.sort_unstable();
     scopes.dedup();
     Some(scopes.join(" "))
+}
+
+/// The sign-in pages need a client label; the first-party client has no
+/// fetched document, so it is labeled from config. It is shown as Studio,
+/// never as an unverified third party.
+fn first_party_client(studio: &crate::config::StudioConfig) -> cimd::ClientDoc {
+    cimd::ClientDoc {
+        client_id: studio.client_id(),
+        name: "Studio".to_string(),
+        host: url::Url::parse(&studio.origin)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| studio.origin.clone()),
+        redirect_uris: vec![studio.callback()],
+        verified: true,
+        loopback_only: false,
+    }
+}
+
+/// Studio's closed door: an account outside `OUTER_STUDIO_ACCOUNTS` gets
+/// this 403 and never a code, on every path that could issue one. The
+/// person is signed in to Outer, so the fresh session cookie still goes
+/// out with it.
+fn studio_closed(cookie: Option<String>) -> Response {
+    html(StatusCode::FORBIDDEN, pages::studio_closed_page(), cookie)
+}
+
+/// Whether the account accepted the current terms, read from the database
+/// (the verify-time flag may predate a version bump, and a forged decision
+/// carries no flag at all).
+async fn terms_accepted(pool: &SqlitePool, config: &AuthConfig, account_id: &str) -> bool {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT termsVersion FROM user WHERE id = ?")
+            .bind(account_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    row.is_some_and(|(version,)| version.as_deref() == Some(config.terms_version.as_str()))
+}
+
+/// Signed in just now: mint the web session, bind the account (and, for
+/// first-party, the session row) to the pending request, and continue.
+/// The one function both the `code` and `password` steps call after a
+/// successful sign-in: the closed door (with the session cookie — the
+/// person is signed in to Outer), the terms page when owed, the consent
+/// page, or straight to the client for first-party.
+async fn signed_in(
+    state: &AuthState,
+    pending: &PendingRequest,
+    client: &cimd::ClientDoc,
+    account_id: &str,
+    terms_ok: bool,
+    fp: bool,
+    now: i64,
+) -> Response {
+    let error = |message: &str| {
+        html(
+            StatusCode::BAD_REQUEST,
+            pages::error_page("Sign in failed", message),
+            None,
+        )
+    };
+    let Ok((raw_session, session_row)) = super::create_session(&state.pool, account_id).await
+    else {
+        return error("sign-in is unavailable right now");
+    };
+    let cookie = super::set_session_cookie(&raw_session);
+    let bind: Option<&str> = if fp { Some(&session_row) } else { None };
+    sqlx::query("UPDATE oauth_request SET userId = ?, sessionId = ? WHERE id = ?")
+        .bind(account_id)
+        .bind(bind)
+        .bind(&pending.id)
+        .execute(&state.pool)
+        .await
+        .ok();
+    if fp {
+        if !state.config.studio_allowed(account_id) {
+            return studio_closed(Some(cookie));
+        }
+        if !terms_ok {
+            return html(
+                StatusCode::OK,
+                pages::terms_page(
+                    &state.config.terms_version,
+                    &pending.id,
+                    &pending.csrf,
+                    None,
+                ),
+                Some(cookie),
+            );
+        }
+        return first_party_issue(
+            state,
+            pending,
+            account_id,
+            Some(&session_row),
+            Some(cookie),
+            now,
+        )
+        .await;
+    }
+    if !terms_ok {
+        return html(
+            StatusCode::OK,
+            pages::terms_page(
+                &state.config.terms_version,
+                &pending.id,
+                &pending.csrf,
+                None,
+            ),
+            Some(cookie),
+        );
+    }
+    form_redirect(
+        pages::consent_page(client, &pending.scope, &pending.id, &pending.csrf),
+        &pending.redirect_uri,
+        Some(cookie),
+    )
+}
+
+/// Mint the authorization code on a pending request and hand the browser
+/// to the client, answering a form POST with the same `<meta refresh>`
+/// page the consent decision uses (a 302 answer to a form POST gets stuck
+/// on `form-action`; see `form_redirect`). The one function every POST
+/// path that reaches the client goes through, so the allowlist check, the
+/// terms check and the session binding cannot be forgotten on one of
+/// them. `bind` carries the approving web session's row id when the caller
+/// just proved it live (`code`/`password` mint a fresh one); otherwise the
+/// row's own binding stands, and the exchange re-checks it is still alive.
+/// Terms are read from the database, never trusted from the caller: no
+/// path can skip them.
+async fn first_party_issue(
+    state: &AuthState,
+    pending: &PendingRequest,
+    account_id: &str,
+    bind: Option<&str>,
+    cookie: Option<String>,
+    now: i64,
+) -> Response {
+    let error = |message: &str| {
+        html(
+            StatusCode::BAD_REQUEST,
+            pages::error_page("Sign in failed", message),
+            None,
+        )
+    };
+    if !state.config.studio_allowed(account_id) {
+        return studio_closed(cookie.clone());
+    }
+    if !terms_accepted(&state.pool, &state.config, account_id).await {
+        return html(
+            StatusCode::OK,
+            pages::terms_page(
+                &state.config.terms_version,
+                &pending.id,
+                &pending.csrf,
+                None,
+            ),
+            cookie,
+        );
+    }
+    let session_row = bind
+        .map(str::to_string)
+        .or_else(|| pending.session_id.clone());
+    let Some(session_row) = session_row else {
+        return error("this sign-in expired, start over from the app");
+    };
+    let Some(code) = mint_pending_code(&state.pool, &pending.id, &session_row, now).await else {
+        return error("sign-in is unavailable right now");
+    };
+    let Ok(url) = callback_url(
+        &pending.redirect_uri,
+        &[("code", &code)],
+        pending.state.as_deref(),
+        &state.config.issuer,
+    ) else {
+        return error("redirect_uri is not a URL");
+    };
+    let host = url
+        .host_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}:", url.scheme()));
+    form_redirect(
+        pages::return_page(url.as_str(), &host),
+        &pending.redirect_uri,
+        cookie,
+    )
+}
+
+/// Store a fresh authorization code (60 s, single use) on a pending
+/// request, bound to the approving web session's row id. `None` when the
+/// row cannot be updated.
+async fn mint_pending_code(
+    pool: &SqlitePool,
+    request_id: &str,
+    session_row_id: &str,
+    now: i64,
+) -> Option<String> {
+    let (code, code_hash) = tokens::new_auth_code();
+    let updated = sqlx::query(
+        "UPDATE oauth_request SET code_hash = ?, expires_at = ?, sessionId = ? WHERE id = ?",
+    )
+    .bind(&code_hash)
+    .bind(now + AUTH_CODE_TTL_MS)
+    .bind(session_row_id)
+    .bind(request_id)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected() == 1)
+    .unwrap_or(false);
+    updated.then_some(code)
+}
+
+/// The callback URL with `code`/`error`, `state` and `iss` (RFC 9207).
+/// Shared by the form-POST answer (`redirect`) and the first-party 302.
+fn callback_url(
+    base: &str,
+    params: &[(&str, &str)],
+    state: Option<&str>,
+    issuer: &str,
+) -> Result<url::Url, ()> {
+    let mut url = url::Url::parse(base).map_err(|_| ())?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in params {
+            pairs.append_pair(key, value);
+        }
+        if let Some(state) = state {
+            pairs.append_pair("state", state);
+        }
+        pairs.append_pair("iss", issuer);
+    }
+    Ok(url)
 }
 
 /// A grant belongs to exactly one resource: `apps` only with Outer's MCP
@@ -512,7 +764,7 @@ async fn authorize_get(
     if query.get("code_challenge_method").map(String::as_str) != Some("S256") {
         return error("code_challenge_method must be S256");
     }
-    let studio = state.config.studio_resource.is_some();
+    let studio = state.config.studio.is_some();
     let Some(scope) = normalize_scope(query.get("scope").map(String::as_str), studio) else {
         return error(if studio {
             "scope must be a subset of \"apps offline_access studio\""
@@ -539,7 +791,37 @@ async fn authorize_get(
             "scope \"studio\" needs the Studio resource"
         });
     }
-    let client =
+    // Studio's own sign-in is decided here, before any CIMD fetch: the
+    // client id is known from config, and anything mentioning scope or
+    // resource `studio` that is not exactly that sign-in is refused. The
+    // publish callback (same id, `/outer/callback`, MCP scope) is not this
+    // sign-in and flows on as an ordinary third-party client below.
+    // Decided here, before any CIMD fetch: the client id is known from
+    // config and never fetched. Anything else mentioning scope or resource
+    // `studio` is refused below.
+    let fp = state
+        .config
+        .is_first_party(client_id, redirect_uri, &scope, resource.as_deref());
+    if !fp {
+        let studio_mentioned = scope.split(' ').any(|part| part == "studio")
+            || state.config.is_studio_resource(resource.as_deref());
+        let studio_callback = state.config.studio.as_ref().is_some_and(|studio| {
+            client_id.as_str() == studio.client_id() && redirect_uri.as_str() == studio.callback()
+        });
+        if studio_mentioned || studio_callback {
+            return error("Studio signs in with scope \"studio\" on its own callback only");
+        }
+    }
+    let client = if fp {
+        // Known from config: no document fetch, no network.
+        first_party_client(
+            state
+                .config
+                .studio
+                .as_ref()
+                .expect("first-party needs Studio"),
+        )
+    } else {
         match cimd::resolve_client(&state.pool, &state.config, client_id, redirect_uri).await {
             Ok(client) => client,
             Err(err) => {
@@ -547,7 +829,8 @@ async fn authorize_get(
                 tracing::info!(client_id, redirect_uri, error = %err, "oauth client refused");
                 return error(&clinic_error(&err));
             }
-        };
+        }
+    };
     let id = tokens::new_id();
     let csrf = tokens::new_csrf();
     // First-touch attribution rides the pending row, the same state the
@@ -591,7 +874,44 @@ async fn authorize_get(
     }
     // Returning session: the sign-in already happened, skip email and code.
     if let Some(session_id) = super::session_from_headers(&headers) {
-        if let Ok(Some(account)) = super::account_from_session(&state.pool, &session_id).await {
+        if fp {
+            // First-party: a live session plus accepted terms goes 302
+            // straight to the callback with the code — no page, no consent.
+            let row = super::account_session(&state.pool, &session_id)
+                .await
+                .unwrap_or(None);
+            if let Some((account, session_row, _)) = row {
+                sqlx::query("UPDATE oauth_request SET userId = ?, sessionId = ? WHERE id = ?")
+                    .bind(&account.id)
+                    .bind(&session_row)
+                    .bind(&id)
+                    .execute(&state.pool)
+                    .await
+                    .ok();
+                if !state.config.studio_allowed(&account.id) {
+                    return studio_closed(None);
+                }
+                if !account.terms_accepted(&state.config) {
+                    return html(
+                        StatusCode::OK,
+                        pages::terms_page(&state.config.terms_version, &id, &csrf, None),
+                        None,
+                    );
+                }
+                let Some(code) = mint_pending_code(&state.pool, &id, &session_row, now).await
+                else {
+                    return error("sign-in is unavailable right now");
+                };
+                return found_302(
+                    redirect_uri,
+                    &[("code", &code)],
+                    query.get("state").map(String::as_str),
+                    &state.config.issuer,
+                );
+            }
+        } else if let Ok(Some(account)) =
+            super::account_from_session(&state.pool, &session_id).await
+        {
             sqlx::query("UPDATE oauth_request SET userId = ? WHERE id = ?")
                 .bind(&account.id)
                 .bind(&id)
@@ -605,9 +925,8 @@ async fn authorize_get(
                     None,
                 );
             }
-            let studio = state.config.is_studio_resource(resource.as_deref());
-            return consent(
-                pages::consent_page(&client, &scope, studio, &id, &csrf),
+            return form_redirect(
+                pages::consent_page(&client, &scope, &id, &csrf),
                 redirect_uri,
                 None,
             );
@@ -668,16 +987,34 @@ async fn authorize_post(
             None,
         );
     }
-    let client = match cimd::resolve_client(
-        &state.pool,
-        &state.config,
+    // The pending row re-states the authorize request, so the first-party
+    // decision is recomputed from it — again before any CIMD fetch.
+    let fp = state.config.is_first_party(
         &pending.client_id,
         &pending.redirect_uri,
-    )
-    .await
-    {
-        Ok(client) => client,
-        Err(err) => return error(&clinic_error(&err)),
+        &pending.scope,
+        pending.resource.as_deref(),
+    );
+    let client = if fp {
+        first_party_client(
+            state
+                .config
+                .studio
+                .as_ref()
+                .expect("first-party needs Studio"),
+        )
+    } else {
+        match cimd::resolve_client(
+            &state.pool,
+            &state.config,
+            &pending.client_id,
+            &pending.redirect_uri,
+        )
+        .await
+        {
+            Ok(client) => client,
+            Err(err) => return error(&clinic_error(&err)),
+        }
     };
     match step.as_str() {
         "email" => {
@@ -743,39 +1080,7 @@ async fn authorize_post(
             .await
             {
                 Ok((account_id, terms_ok)) => {
-                    sqlx::query("UPDATE oauth_request SET userId = ? WHERE id = ?")
-                        .bind(&account_id)
-                        .bind(&pending.id)
-                        .execute(&state.pool)
-                        .await
-                        .ok();
-                    let session = super::create_session(&state.pool, &account_id)
-                        .await
-                        .ok()
-                        .map(|id| super::set_session_cookie(&id));
-                    if !terms_ok {
-                        return html(
-                            StatusCode::OK,
-                            pages::terms_page(
-                                &state.config.terms_version,
-                                &pending.id,
-                                &pending.csrf,
-                                None,
-                            ),
-                            session,
-                        );
-                    }
-                    consent(
-                        pages::consent_page(
-                            &client,
-                            &pending.scope,
-                            state.config.is_studio_resource(pending.resource.as_deref()),
-                            &pending.id,
-                            &pending.csrf,
-                        ),
-                        &pending.redirect_uri,
-                        session,
-                    )
+                    signed_in(&state, &pending, &client, &account_id, terms_ok, fp, now).await
                 }
                 Err(err) => {
                     // Same 429 + `Retry-After` backoff as the email step for
@@ -821,39 +1126,7 @@ async fn authorize_post(
             .await
             {
                 Ok((account_id, terms_ok)) => {
-                    sqlx::query("UPDATE oauth_request SET userId = ? WHERE id = ?")
-                        .bind(&account_id)
-                        .bind(&pending.id)
-                        .execute(&state.pool)
-                        .await
-                        .ok();
-                    let session = super::create_session(&state.pool, &account_id)
-                        .await
-                        .ok()
-                        .map(|id| super::set_session_cookie(&id));
-                    if !terms_ok {
-                        return html(
-                            StatusCode::OK,
-                            pages::terms_page(
-                                &state.config.terms_version,
-                                &pending.id,
-                                &pending.csrf,
-                                None,
-                            ),
-                            session,
-                        );
-                    }
-                    consent(
-                        pages::consent_page(
-                            &client,
-                            &pending.scope,
-                            state.config.is_studio_resource(pending.resource.as_deref()),
-                            &pending.id,
-                            &pending.csrf,
-                        ),
-                        &pending.redirect_uri,
-                        session,
-                    )
+                    signed_in(&state, &pending, &client, &account_id, terms_ok, fp, now).await
                 }
                 Err(err) => {
                     let status = if err.code == "rate_limited" {
@@ -897,9 +1170,14 @@ async fn authorize_post(
             {
                 return error("sign-in is unavailable right now");
             }
-            let studio = state.config.is_studio_resource(pending.resource.as_deref());
-            consent(
-                pages::consent_page(&client, &pending.scope, studio, &pending.id, &pending.csrf),
+            if fp {
+                // First-party: the session is already bound (the `code`
+                // step or the returning-session `GET` proved it live); the
+                // exchange re-checks it is still alive.
+                return first_party_issue(&state, &pending, account_id, None, None, now).await;
+            }
+            form_redirect(
+                pages::consent_page(&client, &pending.scope, &pending.id, &pending.csrf),
                 &pending.redirect_uri,
                 None,
             )
@@ -908,7 +1186,30 @@ async fn authorize_post(
             if pending.account_id.is_none() {
                 return error("sign in with email first");
             }
+            if fp {
+                // No page of ours ever posts a first-party decision: the
+                // consent step is skipped, so this is forged or replayed.
+                // Refuse it — answering would let someone skip the terms
+                // step and mint a code for any bound account.
+                return error("this sign-in expired, start over from the app");
+            }
             if form.get("allow").map(String::as_str) == Some("yes") {
+                // The consent page only shows after the terms step, but a
+                // forged decision can arrive first: the code waits for
+                // accepted terms, read from the database.
+                let account_id = pending.account_id.clone().expect("checked above");
+                if !terms_accepted(&state.pool, &state.config, &account_id).await {
+                    return html(
+                        StatusCode::OK,
+                        pages::terms_page(
+                            &state.config.terms_version,
+                            &pending.id,
+                            &pending.csrf,
+                            None,
+                        ),
+                        None,
+                    );
+                }
                 let (code, code_hash) = tokens::new_auth_code();
                 sqlx::query("UPDATE oauth_request SET code_hash = ?, expires_at = ? WHERE id = ?")
                     .bind(&code_hash)
@@ -940,26 +1241,13 @@ async fn authorize_post(
 /// `pages::return_page` for why it isn't a 302). The URL carries `iss`
 /// (RFC 9207) plus `state` when sent.
 fn redirect(base: &str, params: &[(&str, &str)], state: Option<&str>, issuer: &str) -> Response {
-    let mut url = match Url::parse(base) {
-        Ok(url) => url,
-        Err(_) => {
-            return html(
-                StatusCode::BAD_REQUEST,
-                pages::error_page("Sign in failed", "redirect_uri is not a URL"),
-                None,
-            )
-        }
+    let Ok(url) = callback_url(base, params, state, issuer) else {
+        return html(
+            StatusCode::BAD_REQUEST,
+            pages::error_page("Sign in failed", "redirect_uri is not a URL"),
+            None,
+        );
     };
-    {
-        let mut pairs = url.query_pairs_mut();
-        for (key, value) in params {
-            pairs.append_pair(key, value);
-        }
-        if let Some(state) = state {
-            pairs.append_pair("state", state);
-        }
-        pairs.append_pair("iss", issuer);
-    }
     let host = match url.host_str() {
         Some(host) => host.to_string(),
         None => format!("{}:", url.scheme()),
@@ -969,6 +1257,25 @@ fn redirect(base: &str, params: &[(&str, &str)], state: Option<&str>, issuer: &s
         pages::return_page(url.as_str(), &host),
         None,
     )
+}
+
+/// A first-party answer to a `GET`: a real 302 straight to the callback.
+/// (Only `GET` answers 302: form POSTs go through `first_party_issue`,
+/// whose `<meta refresh>` page a `form-action` CSP lets through.)
+fn found_302(base: &str, params: &[(&str, &str)], state: Option<&str>, issuer: &str) -> Response {
+    let Ok(url) = callback_url(base, params, state, issuer) else {
+        return html(
+            StatusCode::BAD_REQUEST,
+            pages::error_page("Sign in failed", "redirect_uri is not a URL"),
+            None,
+        );
+    };
+    (
+        StatusCode::FOUND,
+        [("location", url.as_str()), ("cache-control", "no-store")],
+        "",
+    )
+        .into_response()
 }
 
 /// `POST /oauth/register` (RFC 7591): HTTPS or loopback redirects, public or
@@ -1390,7 +1697,7 @@ async fn exchange_code(
     let hash = tokens::sha256_hex(code);
     let row: Option<CodeRow> =
         sqlx::query_as(
-            "SELECT id, client_id, redirect_uri, state, code_challenge, scope, resource, userId, expires_at \
+            "SELECT id, client_id, redirect_uri, state, code_challenge, scope, resource, userId, expires_at, sessionId \
              FROM oauth_request WHERE code_hash = ?",
         )
         .bind(&hash)
@@ -1407,6 +1714,7 @@ async fn exchange_code(
         stored_resource,
         account_id,
         expires_at,
+        session_row_id,
     )) = row
     else {
         return bad("invalid_grant", "the authorization code is unknown");
@@ -1461,7 +1769,160 @@ async fn exchange_code(
     }
     let scope = scope.unwrap_or_else(|| "apps".to_string());
     let resource = stored_resource.unwrap_or_else(|| state.config.resource.clone());
+    // Studio's first-party code: bound to the web session that approved it,
+    // and that session must still be alive (it may have ended between
+    // authorize and exchange). The token dies with the session, so no
+    // refresh token is issued.
+    if state
+        .config
+        .is_first_party(&client_id, &stored_redirect, &scope, Some(&resource))
+    {
+        let Some(session_row_id) = session_row_id else {
+            return bad("invalid_grant", "the session ended, sign in again");
+        };
+        let live: Option<(i64, String)> =
+            sqlx::query_as("SELECT expiresAt, userId FROM session WHERE id = ?")
+                .bind(&session_row_id)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None);
+        let Some((session_expires, session_user)) = live else {
+            return bad("invalid_grant", "the session ended, sign in again");
+        };
+        if session_user != account_id || now > session_expires {
+            return bad("invalid_grant", "the session ended, sign in again");
+        }
+        if !state.config.studio_allowed(&account_id) {
+            return bad("invalid_grant", "this account may not use Studio");
+        }
+        return issue_studio_grant(
+            state,
+            &client_id,
+            &account_id,
+            &session_row_id,
+            session_expires,
+            now,
+        )
+        .await;
+    }
+    // Anything mentioning Studio that is not exactly that sign-in never
+    // reaches the exchange (authorize refuses it first); fail closed here
+    // too rather than minting a cross-product grant.
+    if scope.split(' ').any(|part| part == "studio")
+        || state.config.is_studio_resource(Some(&resource))
+    {
+        return bad("invalid_grant", "the grant does not fit its resource");
+    }
     issue_grant(state, &client_id, &account_id, &scope, &resource, now).await
+}
+
+/// Mint a Studio first-party grant plus its session-bound access token.
+/// The token expires with the web session (up to 30 days) and there is no
+/// refresh token: Studio signs in again when the session ends. The grant
+/// row is reused while live, so signing in does not pile a consent row per
+/// visit — and these grants are sign-in, not connections, so
+/// `list_connections` never shows them either.
+///
+/// The `oauthClient` anchor row is `kind = 'cimd'` with no fresh fetch, so
+/// it stays invisible to both client lookups: `dcr_client` filters on kind
+/// and `cached_doc` requires a fresh `fetchedAt`. Studio's publish
+/// connection (the same client id with `/outer/callback`) still fetches
+/// its document as today.
+async fn issue_studio_grant(
+    state: &AuthState,
+    client_id: &str,
+    account_id: &str,
+    session_row_id: &str,
+    session_expires: i64,
+    now: i64,
+) -> Response {
+    let studio = state
+        .config
+        .studio
+        .as_ref()
+        .expect("first-party needs Studio");
+    sqlx::query(
+        "INSERT OR IGNORE INTO oauthClient (id, clientId, kind, name, host, redirectUris, verified, createdAt, updatedAt) \
+         VALUES (?, ?, 'cimd', 'Studio', ?, ?, 1, ?, ?)",
+    )
+    .bind(tokens::new_id())
+    .bind(client_id)
+    .bind(
+        url::Url::parse(&studio.origin)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| studio.origin.clone()),
+    )
+    .bind(
+        serde_json::to_string(&vec![studio.callback(), studio.publish_callback()])
+            .unwrap_or_default(),
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .ok();
+    let grant_id: String = match sqlx::query_scalar(
+        "SELECT id FROM oauthConsent \
+         WHERE clientId = ? AND userId = ? AND scopes = 'studio' AND resources = ? AND revokedAt IS NULL \
+         LIMIT 1",
+    )
+    .bind(client_id)
+    .bind(account_id)
+    .bind(&studio.origin)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(id)) => {
+            sqlx::query("UPDATE oauthConsent SET updatedAt = ? WHERE id = ?")
+                .bind(now)
+                .bind(&id)
+                .execute(&state.pool)
+                .await
+                .ok();
+            id
+        }
+        _ => {
+            let id = tokens::new_id();
+            sqlx::query(
+                "INSERT INTO oauthConsent (id, clientId, userId, scopes, resources, createdAt, updatedAt) \
+                 VALUES (?, ?, ?, 'studio', ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(client_id)
+            .bind(account_id)
+            .bind(&studio.origin)
+            .bind(now)
+            .bind(now)
+            .execute(&state.pool)
+            .await
+            .ok();
+            id
+        }
+    };
+    let (access, access_hash) = tokens::new_access_token();
+    sqlx::query(
+        "INSERT INTO oauthAccessToken (id, token, clientId, userId, referenceId, sessionId, scopes, resources, expiresAt, createdAt) \
+         VALUES (?, ?, ?, ?, ?, ?, 'studio', ?, ?, ?)",
+    )
+    .bind(tokens::new_id())
+    .bind(&access_hash)
+    .bind(client_id)
+    .bind(account_id)
+    .bind(&grant_id)
+    .bind(session_row_id)
+    .bind(&studio.origin)
+    .bind(session_expires)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .ok();
+    json_nostore(json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": (session_expires - now).max(0) / 1000,
+        "scope": "studio",
+    }))
 }
 
 /// Refresh-token reuse: revoke the consent and drop all of its tokens. One
@@ -1507,7 +1968,7 @@ async fn user_banned(pool: &sqlx::SqlitePool, user_id: &str, now: i64) -> bool {
             .unwrap_or(None);
     match row {
         None => true,
-        Some((banned, expires)) => banned != 0 && expires.is_none_or(|until| now < until),
+        Some((banned, expires)) => super::ban_active(banned != 0, expires, now),
     }
 }
 
@@ -1573,7 +2034,7 @@ async fn exchange_refresh(
     if auth.client_id != client_id {
         return bad("invalid_grant", "client_id does not match the grant");
     }
-    if banned != 0 && ban_expires.is_none_or(|until| now < until) {
+    if super::ban_active(banned != 0, ban_expires, now) {
         return bad("invalid_grant", "the account is no longer active");
     }
     // Outer always writes `resources` and `expiresAt`; `None` comes only
@@ -1938,10 +2399,13 @@ fn ttl_ms(ttl: std::time::Duration, fallback_ms: i64) -> i64 {
 }
 
 /// `GET /oauth/account` for Studio: the account behind a valid, unexpired,
-/// unrevoked Studio access token. Only routed when the Studio resource is
+/// session-bound Studio access token. Only routed when the Studio origin is
 /// configured. Anything else — a missing, unknown, expired or revoked
-/// token, an Outer MCP (`apps`) token, a suspended or deleted account —
-/// gets 401 with a `WWW-Authenticate` challenge, like any invalid token.
+/// token, an Outer MCP (`apps`) token, a token whose session ended
+/// (sign-out, sign-out-others, expiry, prune, account deletion), a
+/// suspended, deleted or no-longer-allowed account — gets 401 with a
+/// `WWW-Authenticate` challenge, like any invalid token. `429`/`5xx`
+/// (rate limit, busy database) mean "try again later", never a sign-out.
 /// Never an email address or part of one: `display_name` is null until the
 /// person sets a name. Answers `Cache-Control: no-store`.
 async fn account(
@@ -1950,7 +2414,7 @@ async fn account(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
     let now = now_ms();
-    let Some(studio) = state.config.studio_resource.clone() else {
+    let Some(studio) = state.config.studio.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // Every Studio user reaches this through Studio's one address, so a
@@ -2004,20 +2468,25 @@ async fn account(
     else {
         return unauthorized().await;
     };
-    // The Studio resource only: pre-Studio rows store NULL and mean Outer's
+    // The Studio origin only: pre-Studio rows store NULL and mean Outer's
     // MCP, so they never match. The `user` join rejects deleted accounts;
     // a live ban rejects below, an expired temporary one no longer counts.
+    // The `session` join is the sign-in binding: it must be the same live
+    // session that approved the grant, and a row whose `sessionId` NULLed
+    // out (or that never had one) joins nothing and fails closed.
     let row: Result<Option<StudioAccountRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT t.expiresAt, t.referenceId, u.id, u.name, t.scopes, u.plan, c.lastUsedAt, u.banned, u.banExpires \
+        "SELECT t.expiresAt, t.referenceId, u.id, u.name, t.scopes, u.plan, c.lastUsedAt, u.banned, u.banExpires, \
+                s.expiresAt, s.userId \
          FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
          JOIN user u ON u.id = c.userId \
+         JOIN session s ON s.id = t.sessionId \
          WHERE t.token = ? AND t.expiresAt > ? \
            AND (t.revoked IS NULL OR t.revoked = 0) \
-           AND c.revokedAt IS NULL AND t.resources = ?",
+           AND c.revokedAt IS NULL AND t.resources = ? AND t.sessionId IS NOT NULL",
     )
     .bind(tokens::sha256_hex(token))
     .bind(now)
-    .bind(&studio)
+    .bind(&studio.origin)
     .fetch_optional(&state.pool)
     .await;
     // A busy database is no reason to sign anyone out.
@@ -2034,14 +2503,22 @@ async fn account(
         last_used_at,
         banned,
         ban_expires,
+        session_expires,
+        session_user,
     )) = row
     else {
         return unauthorized().await;
     };
-    if banned != 0 && ban_expires.is_none_or(|until| now < until) {
+    if session_user != account_id || now > session_expires {
+        return unauthorized().await;
+    }
+    if super::ban_active(banned != 0, ban_expires, now) {
         return unauthorized().await;
     }
     if !scopes.split(' ').any(|scope| scope == "studio") {
+        return unauthorized().await;
+    }
+    if !state.config.studio_allowed(&account_id) {
         return unauthorized().await;
     }
     if let Some(response) = limited(format!("account:{account_id}")).await {
@@ -2062,12 +2539,58 @@ async fn account(
 }
 
 /// `POST /oauth/revoke` (RFC 7009): always 200, even for unknown tokens.
+///
+/// A Studio first-party token ends its own web session: Studio calls this
+/// to sign out, and Outer's sign-out is the session row going away. What an
+/// attacker holding only a Studio token can do, and nothing more: end that
+/// one session (the token, bound to it, dies with it) and read the
+/// account's id, display name and plan through `GET /oauth/account`.
+/// `resolve_bearer` keeps refusing the token everywhere else — it only
+/// accepts Outer MCP-resource grants — so the MCP, the console and other
+/// sessions are untouched.
 async fn revoke(
     State(state): State<AuthState>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     if let Some(token) = form.get("token") {
         let hash = tokens::sha256_hex(token.trim());
+        // Decided by the token's resource, however often it is sent: a
+        // Studio token deletes its own token row and, if still bound, its
+        // session — and nothing else. The grant row (reused across the
+        // account's sessions) and every other token on it stay live, so a
+        // retry, or a revoke after sign-out-others NULLed the binding,
+        // can never take down another session's token. A second revoke
+        // finds no token row and falls through to the harmless 200 below.
+        if let Some(origin) = state.config.studio_origin() {
+            let session: Option<(Option<String>,)> = sqlx::query_as(
+                "SELECT sessionId FROM oauthAccessToken WHERE token = ? AND resources = ?",
+            )
+            .bind(&hash)
+            .bind(origin)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+            if let Some((session_row,)) = session {
+                sqlx::query("DELETE FROM oauthAccessToken WHERE token = ?")
+                    .bind(&hash)
+                    .execute(&state.pool)
+                    .await
+                    .ok();
+                if let Some(session_row) = session_row {
+                    sqlx::query("DELETE FROM session WHERE id = ?")
+                        .bind(&session_row)
+                        .execute(&state.pool)
+                        .await
+                        .ok();
+                }
+                return (
+                    StatusCode::OK,
+                    [("cache-control", "no-store"), ("pragma", "no-cache")],
+                    "",
+                )
+                    .into_response();
+            }
+        }
         let mut grant: Option<(String,)> =
             sqlx::query_as("SELECT referenceId FROM oauthAccessToken WHERE token = ?")
                 .bind(&hash)
@@ -2205,6 +2728,7 @@ mod tests {
                 resource: None,
                 account_id: None,
                 csrf: "csrf-live-token".to_string(),
+                session_id: None,
                 attribution: super::super::attribution::SignupAttribution::default(),
             }
         );

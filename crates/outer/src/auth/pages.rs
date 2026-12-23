@@ -148,42 +148,25 @@ pub fn terms_page(version: &str, request_id: &str, csrf: &str, error: Option<&st
         },
     )
 }
-/// `is_studio` names the Studio grant: it says what Studio may do
-/// (`Create and edit your Studio projects`) and never the apps wording.
-pub fn consent_page(
-    client: &ClientDoc,
-    scope: &str,
-    is_studio: bool,
-    request_id: &str,
-    csrf: &str,
-) -> Markup {
+/// What the consent page allows: acting as the user on Outer (Studio's
+/// first-party sign-in never shows this page; it goes straight to the
+/// callback with no consent step).
+pub fn consent_page(client: &ClientDoc, scope: &str, request_id: &str, csrf: &str) -> Markup {
     let offline = scope.split(' ').any(|part| part == "offline_access");
     layout(
         "Allow access",
         html! {
-            @if is_studio {
-                p {
-                    "Allow " strong { (client.name) } " (" (client.host) ") to work on your Studio projects?"
-                }
-                ul {
-                    li { "Create and edit your Studio projects." }
-                    @if offline {
-                        li { "Stay signed in after this browser session." }
-                    }
-                }
-            } @else {
-                p {
-                    "Allow " strong { (client.name) } " (" (client.host) ") to act as you on Outer?"
-                }
-                ul {
-                    li { "Read your apps' code, database rows, logs and live pages." }
-                    li { "Create, change and deploy apps, and delete apps or your whole account." }
-                    li { "Set app secrets, API keys, sharing, visitor access and custom domains." }
-                    li { "See and revoke your other connections to Outer." }
-                    li { "Email people you name, such as collaborator invites." }
-                    @if offline {
-                        li { "Stay signed in after this browser session." }
-                    }
+            p {
+                "Allow " strong { (client.name) } " (" (client.host) ") to act as you on Outer?"
+            }
+            ul {
+                li { "Read your apps' code, database rows, logs and live pages." }
+                li { "Create, change and deploy apps, and delete apps or your whole account." }
+                li { "Set app secrets, API keys, sharing, visitor access and custom domains." }
+                li { "See and revoke your other connections to Outer." }
+                li { "Email people you name, such as collaborator invites." }
+                @if offline {
+                    li { "Stay signed in after this browser session." }
                 }
             }
             p { "It cannot change your plan or pay for anything; billing stays in the console." }
@@ -237,6 +220,20 @@ pub fn error_page(title: &str, message: &str) -> Markup {
         title,
         html! {
             p role="alert" style="color:#a00;" { (message) }
+            p { a href="/" { "Back to Outer" } }
+        },
+    )
+}
+
+/// Studio's closed door: the account is signed in to Outer (the response
+/// still sets the session cookie) but may not use Studio yet. It links the
+/// console, so the page is no dead end.
+pub fn studio_closed_page() -> Markup {
+    layout(
+        "Studio is not open yet",
+        html! {
+            p role="alert" style="color:#a00;" { "Studio is not open for this account yet." }
+            p { a href="/console" { "Continue to the console" } }
             p { a href="/" { "Back to Outer" } }
         },
     )
@@ -320,7 +317,7 @@ mod csp_tests {
             render(email_page(&client, "req", "csrf", None, None)),
             render(code_page("user@example.com", "req", "csrf", None)),
             render(terms_page("3", "req", "csrf", None)),
-            render(consent_page(&client, "read", false, "req", "csrf")),
+            render(consent_page(&client, "read", "req", "csrf")),
             render(return_page(
                 "https://client.example/callback?code=x",
                 "client.example",

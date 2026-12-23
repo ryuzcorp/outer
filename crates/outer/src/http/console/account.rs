@@ -202,13 +202,7 @@ async fn api_connections(
         Ok(account) => account,
         Err(res) => return *res,
     };
-    match auth::list_connections(
-        &mcp.pool,
-        mcp.auth.config.studio_resource.as_deref(),
-        &account.id,
-    )
-    .await
-    {
+    match auth::list_connections(&mcp.pool, mcp.auth.config.studio_origin(), &account.id).await {
         Ok(grants) => ok_json(json!({
             "console_session": "web",
             "connections": grants.iter().map(|g| json!({
@@ -878,7 +872,7 @@ mod tests {
     }
 
     async fn session_cookie(pool: &SqlitePool, account_id: &str) -> String {
-        let id = crate::auth::create_session(pool, account_id).await.unwrap();
+        let (id, _) = crate::auth::create_session(pool, account_id).await.unwrap();
         format!("{}={id}", crate::auth::SESSION_COOKIE)
     }
 

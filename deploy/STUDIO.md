@@ -35,11 +35,12 @@ An older version also brings back its own copy of `worker.env`.
 2. On the host: `install -d -m 0700 /srv/outer-studio`, then `studio.env` and `worker.env` from `deploy/studio.env.example` and `deploy/studio.worker.env.example`, both `chmod 600`.
 3. Run the release script.
 4. Add the Studio lines of `deploy/cloudflared/config.yml` to `/etc/cloudflared/config.yml` and check them with `cloudflared tunnel --config /etc/cloudflared/config.yml ingress validate`. A restart of cloudflared interrupts every site and SSH for a moment. To avoid that, start a second one with the new file first (`systemd-run --unit=cloudflared-next …`), restart the service, then stop the second.
-5. Set `OUTER_STUDIO_RESOURCE=https://studio.outer.now/mcp` in `/srv/outer/outer.env` and release Outer. Without it, Outer does not know the `studio` scope and nobody can sign in.
+5. Set `OUTER_STUDIO_ORIGIN=https://studio.outer.now` in `/srv/outer/outer.env` and release Outer. Without it, Outer does not know the `studio` scope and nobody can sign in. Signed in to Outer means signed in to Studio: the same account, the same session, no extra click or consent. Studio's own sign-in goes straight back to Studio; its publish connection (`/outer/callback`) still shows the consent page as before.
+6. For the code-mode tool: mint one shared secret and put the same value on both sides — `OUTER_STUDIO_SECRET` in `/srv/outer/outer.env` and `STUDIO_SECRET` in `/srv/outer-studio/worker.env` (`openssl rand -hex 32`, at least 32 characters) — and set `OUTER_RUNNER=ws://172.30.93.2:8080` in `/srv/outer/outer.env`. Outer's release uploads the runner code to `/srv/outer/runner` and starts the jailed `runner` compose service itself (a missing or failed runner never blocks Outer's start; without it the tool stays hidden). A mismatched secret answers 401 and the tool refuses, naming the operator fix.
 
 ## Who may use it
 
-`STUDIO_ACCOUNTS` in `worker.env`: Outer account ids, or `*`. Removing an id cuts that account's open tabs within a minute after the release.
+`OUTER_STUDIO_ACCOUNTS` in `/srv/outer/outer.env`: Outer account ids, or `*`. Unset admits nobody. The allowlist lives only in Outer; Studio has none. Removing an id stops that account's next `/oauth/account` check, and its open tabs sign out within a minute after the release.
 
 ## Look at it
 

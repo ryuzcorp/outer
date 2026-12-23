@@ -58,13 +58,15 @@ fn about_structured(ctx: &Ctx<'_>) -> Value {
     })
 }
 /// The topics the caller may read: every guide plus `studio` for
-/// `studio_exec`-allowed callers only (contract C4).
+/// `studio_exec`-allowed callers only.
 fn visible_topics(ctx: &Ctx<'_>) -> Vec<&'static str> {
     let mut topics = docs::topic_list();
     if super::studio::studio_visible(
-        &ctx.state.studio.config,
+        &ctx.state.auth.config,
         ctx.principal.as_ref().map(|p| p.account_id.as_str()),
-    ) {
+    )
+    .is_some()
+    {
         topics.push("studio");
     }
     topics
@@ -85,9 +87,10 @@ pub async fn docs(input: DocsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     };
     if topic == "studio"
         && super::studio::studio_visible(
-            &ctx.state.studio.config,
+            &ctx.state.auth.config,
             ctx.principal.as_ref().map(|p| p.account_id.as_str()),
         )
+        .is_some()
     {
         return Ok(ok(
             "Outer guide: studio".to_string(),
@@ -193,7 +196,7 @@ async fn api_keys_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, To
 async fn connections_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, ToolError> {
     let grants = auth::list_connections(
         &ctx.state.pool,
-        ctx.state.auth.config.studio_resource.as_deref(),
+        ctx.state.auth.config.studio_origin(),
         account_id,
     )
     .await

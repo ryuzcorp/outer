@@ -1756,7 +1756,7 @@ async fn sign_in_post(
                     let session = crate::auth::create_session(&mcp.pool, &account_id)
                         .await
                         .ok()
-                        .map(|id| crate::auth::set_session_cookie(&id));
+                        .map(|(id, _)| crate::auth::set_session_cookie(&id));
                     if !terms_ok {
                         return page(
                             StatusCode::OK,
@@ -1813,7 +1813,7 @@ async fn sign_in_post(
                     let session = crate::auth::create_session(&mcp.pool, &account_id)
                         .await
                         .ok()
-                        .map(|id| crate::auth::set_session_cookie(&id));
+                        .map(|(id, _)| crate::auth::set_session_cookie(&id));
                     if !terms_ok {
                         return page(
                             StatusCode::OK,
@@ -2324,7 +2324,7 @@ mod tests {
     /// through the HTTP sign-in: the account row already exists via
     /// `seed_app`, so the session is minted directly.
     async fn login(pool: &SqlitePool, email: &str) -> String {
-        let id = crate::auth::create_session(pool, &format!("acct-{email}"))
+        let (id, _) = crate::auth::create_session(pool, &format!("acct-{email}"))
             .await
             .unwrap();
         format!("__Host-outer_sid={id}")

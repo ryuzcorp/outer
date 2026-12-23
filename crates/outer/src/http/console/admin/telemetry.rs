@@ -104,7 +104,7 @@ mod tests {
         let account_id = crate::apps::ensure_account(&state.pool, email)
             .await
             .unwrap();
-        let session = create_session(&state.pool, &account_id).await.unwrap();
+        let (session, _) = create_session(&state.pool, &account_id).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
             "cookie",

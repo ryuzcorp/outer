@@ -21,7 +21,7 @@ use std::time::Duration;
 use axum::http::HeaderValue;
 use sqlx::SqlitePool;
 
-use crate::config::ReviewLogin;
+use crate::config::{ReviewLogin, StudioConfig};
 
 pub use email::{EmailFrom, EmailSender};
 pub use oauth::router;
@@ -54,10 +54,11 @@ pub struct AuthConfig {
     pub issuer: String,
     /// Issuer + `/mcp`.
     pub resource: String,
-    /// `OUTER_STUDIO_RESOURCE`: the second OAuth resource `studio`-scope
-    /// grants belong to. `None` means Studio does not exist for Outer and
-    /// everything behaves as before it.
-    pub studio_resource: Option<String>,
+    /// `OUTER_STUDIO_ORIGIN` + `OUTER_STUDIO_ACCOUNTS`: the second OAuth
+    /// resource `studio`-scope grants belong to, and who may hold one.
+    /// `None` means Studio does not exist for Outer and everything behaves
+    /// as before it.
+    pub studio: Option<StudioConfig>,
     /// `OUTER_ADMIN_EMAILS`, normalized.
     pub admin_emails: Vec<String>,
     /// `OUTER_REVIEW_LOGINS_FILE`: reviewer accounts that sign in with a
@@ -252,14 +253,51 @@ pub fn is_admin(cfg: &AuthConfig, email: &str) -> bool {
 }
 
 impl AuthConfig {
-    /// True when `resource` names the configured Studio resource. `None`
+    /// True when `resource` names the configured Studio origin. `None`
     /// (an authorize request without `resource`, and every pre-Studio row)
     /// means Outer's MCP, never Studio.
     pub fn is_studio_resource(&self, resource: Option<&str>) -> bool {
-        match (&self.studio_resource, resource) {
-            (Some(studio), Some(resource)) => studio == resource,
+        match (&self.studio, resource) {
+            (Some(studio), Some(resource)) => studio.origin == resource,
             _ => false,
         }
+    }
+
+    /// The configured Studio origin, if Studio exists for Outer.
+    pub fn studio_origin(&self) -> Option<&str> {
+        self.studio.as_ref().map(|studio| studio.origin.as_str())
+    }
+
+    /// True when this is Studio's first-party sign-in exactly: its client
+    /// id (`<origin>/oauth/client.json`) with its callback
+    /// (`<origin>/auth/callback`), scope exactly `studio`, and the Studio
+    /// origin as resource. The client id is known from config, never
+    /// fetched. Anything else — any other client asking for scope or
+    /// resource `studio`, or this client asking for anything else — is
+    /// refused, except the same client id with the publish callback, which
+    /// stays an ordinary third-party flow.
+    pub fn is_first_party(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+        resource: Option<&str>,
+    ) -> bool {
+        let Some(studio) = &self.studio else {
+            return false;
+        };
+        client_id == studio.client_id()
+            && redirect_uri == studio.callback()
+            && scope == "studio"
+            && resource == Some(studio.origin.as_str())
+    }
+
+    /// True when `account_id` may sign in to Studio. Unconfigured Studio or
+    /// an allowlist without this account refuses.
+    pub fn studio_allowed(&self, account_id: &str) -> bool {
+        self.studio
+            .as_ref()
+            .is_some_and(|studio| studio.accounts.allows(account_id))
     }
 }
 
@@ -301,6 +339,14 @@ pub struct AccountRow {
     pub email: String,
     pub terms_version: Option<String>,
     pub banned: bool,
+    pub ban_expires: Option<i64>,
+}
+
+/// Whether a ban row locks the account out right now: set, and permanent
+/// or not yet expired. The one rule every check uses — a temporary ban
+/// that ran out is the same as no ban.
+pub fn ban_active(banned: bool, ban_expires: Option<i64>, now: i64) -> bool {
+    banned && ban_expires.is_none_or(|until| now < until)
 }
 
 impl AccountRow {
@@ -308,20 +354,43 @@ impl AccountRow {
     pub fn terms_accepted(&self, cfg: &AuthConfig) -> bool {
         self.terms_version.as_deref() == Some(cfg.terms_version.as_str())
     }
+
+    /// Whether this account is locked out right now (see [`ban_active`]).
+    pub fn ban_active(&self, now: i64) -> bool {
+        ban_active(self.banned, self.ban_expires, now)
+    }
 }
 
+/// One account lookup row: id, email, terms, banned flag, ban expiry.
+type AccountLookupRow = (String, String, Option<String>, i64, Option<i64>);
+/// One session account row: the account lookup plus the session row's id
+/// and expiry.
+type SessionAccountRow = (
+    String,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+    String,
+    i64,
+);
+
 async fn account_by_email(pool: &SqlitePool, email: &str) -> anyhow::Result<Option<AccountRow>> {
-    let row: Option<(String, String, Option<String>, i64)> =
-        sqlx::query_as("SELECT id, email, termsVersion, banned FROM user WHERE email = ?")
-            .bind(email)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(id, email, terms_version, banned)| AccountRow {
-        id,
-        email,
-        terms_version,
-        banned: banned != 0,
-    }))
+    let row: Option<AccountLookupRow> = sqlx::query_as(
+        "SELECT id, email, termsVersion, banned, banExpires FROM user WHERE email = ?",
+    )
+    .bind(email)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(id, email, terms_version, banned, ban_expires)| AccountRow {
+            id,
+            email,
+            terms_version,
+            banned: banned != 0,
+            ban_expires,
+        },
+    ))
 }
 
 /// Better Auth email-OTP identifier for an address: the `verification`
@@ -400,7 +469,7 @@ pub async fn send_code(
         .await
         .map_err(|err| AuthError::new("db", format!("account lookup failed: {err}")))?;
     if let Some(account) = &existing {
-        if account.banned {
+        if account.ban_active(now) {
             return Err(AuthError::new(
                 "forbidden",
                 "this account is banned".to_string(),
@@ -746,10 +815,11 @@ pub async fn verify_code_attributed(
                 email: email.clone(),
                 terms_version: None,
                 banned: false,
+                ban_expires: None,
             }
         }
     };
-    if account.banned {
+    if account.ban_active(now) {
         return Err(AuthError::new(
             "forbidden",
             "this account is banned".to_string(),
@@ -865,7 +935,7 @@ pub async fn reviewer_sign_in_attributed(
         .ok_or_else(|| {
             AuthError::new("db", "the account row vanished after creation".to_string())
         })?;
-    if account.banned {
+    if account.ban_active(now) {
         return Err(AuthError::new(
             "forbidden",
             "this account is banned".to_string(),
@@ -1012,9 +1082,13 @@ type ConnectionRow = (
     Option<i64>,
 );
 
+/// Every live grant the account approved through the consent page: the
+/// console connections list and MCP `list_connections` (and whoami).
+/// Studio's first-party grants are sign-in, not connections: they never
+/// appear here, so signing in never grows this list.
 pub async fn list_connections(
     pool: &SqlitePool,
-    studio_resource: Option<&str>,
+    studio_origin: Option<&str>,
     account_id: &str,
 ) -> anyhow::Result<Vec<ConnectionInfo>> {
     let rows: Vec<ConnectionRow> =
@@ -1028,6 +1102,10 @@ pub async fn list_connections(
         .await?;
     Ok(rows
         .into_iter()
+        .filter(|row| {
+            // Studio grants stay out of the connections list.
+            !matches!((studio_origin, row.6.as_deref()), (Some(studio), Some(resource)) if resource == studio)
+        })
         .map(
             |(
                 grant_id,
@@ -1036,22 +1114,17 @@ pub async fn list_connections(
                 client_name,
                 client_host,
                 scope,
-                resource,
+                _,
                 created_at,
                 last_used_at,
             )| {
-                let product = match (studio_resource, resource.as_deref()) {
-                    (Some(studio), Some(resource)) if resource == studio => "studio",
-                    _ => "outer",
-                }
-                .to_string();
                 ConnectionInfo {
                     grant_id,
                     client_id,
                     client_name: grant_name.or(client_name),
                     client_host,
                     scope,
-                    product,
+                    product: "outer".to_string(),
                     created_at,
                     last_used_at,
                 }
@@ -1162,10 +1235,12 @@ pub async fn resolve_bearer(
              JOIN user u ON u.id = c.userId \
              WHERE t.token = ? AND t.expiresAt > ? \
                AND (t.revoked IS NULL OR t.revoked = 0) \
-               AND c.revokedAt IS NULL AND u.banned = 0 \
+               AND c.revokedAt IS NULL \
+               AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?)) \
                AND (t.resources = ? OR t.resources IS NULL)",
         )
         .bind(&hash)
+        .bind(now)
         .bind(now)
         .bind(&cfg.resource)
         .fetch_optional(pool)
@@ -1194,10 +1269,12 @@ pub async fn resolve_bearer(
     let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
         "SELECT k.id, k.referenceId, u.email, k.lastRequest \
          FROM apikey k JOIN user u ON u.id = k.referenceId \
-         WHERE k.key = ? AND k.enabled != 0 AND u.banned = 0 \
+         WHERE k.key = ? AND k.enabled != 0 \
+           AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?)) \
            AND (k.expiresAt IS NULL OR k.expiresAt > ?)",
     )
     .bind(&hash)
+    .bind(now)
     .bind(now)
     .fetch_optional(pool)
     .await?;
@@ -1270,14 +1347,20 @@ pub const SESSION_COOKIE: &str = "__Host-outer_sid";
 pub const ADMIN_STEP_UP_MS: i64 = 15 * 60 * 1000;
 pub const SESSION_TTL_MS: i64 = 30 * 86_400_000;
 
-pub async fn create_session(pool: &SqlitePool, account_id: &str) -> anyhow::Result<String> {
+/// Mint a web session: the presented id plus the `session` row's id (the
+/// OAuth code and token bindings reference the row).
+pub async fn create_session(
+    pool: &SqlitePool,
+    account_id: &str,
+) -> anyhow::Result<(String, String)> {
     let now = now_ms();
     let (id, hash) = tokens::new_session_id();
+    let row_id = tokens::new_id();
     sqlx::query(
         "INSERT INTO session (id, token, userId, expiresAt, createdAt, updatedAt) \
          VALUES (?, ?, ?, ?, ?, ?)",
     )
-    .bind(tokens::new_id())
+    .bind(&row_id)
     .bind(&hash)
     .bind(account_id)
     .bind(now + SESSION_TTL_MS)
@@ -1285,30 +1368,54 @@ pub async fn create_session(pool: &SqlitePool, account_id: &str) -> anyhow::Resu
     .bind(now)
     .execute(pool)
     .await?;
-    Ok(id)
+    Ok((id, row_id))
+}
+
+/// The live web session behind a presented session id: the account plus
+/// the session row's id and expiry. `None` for an unknown or expired
+/// session, or a banned or deleted account.
+pub async fn account_session(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> anyhow::Result<Option<(AccountRow, String, i64)>> {
+    let now = now_ms();
+    let hash = tokens::sha256_hex(session_id.trim());
+    let row: Option<SessionAccountRow> =
+        sqlx::query_as(
+            "SELECT u.id, u.email, u.termsVersion, u.banned, u.banExpires, s.id, s.expiresAt FROM session s \
+             JOIN user u ON u.id = s.userId \
+             WHERE s.token = ? AND s.expiresAt > ? \
+               AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?))",
+        )
+        .bind(&hash)
+        .bind(now)
+        .bind(now)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(
+        |(id, email, terms_version, banned, ban_expires, session_row, expires_at)| {
+            (
+                AccountRow {
+                    id,
+                    email,
+                    terms_version,
+                    banned: banned != 0,
+                    ban_expires,
+                },
+                session_row,
+                expires_at,
+            )
+        },
+    ))
 }
 
 pub async fn account_from_session(
     pool: &SqlitePool,
     session_id: &str,
 ) -> anyhow::Result<Option<AccountRow>> {
-    let now = now_ms();
-    let hash = tokens::sha256_hex(session_id.trim());
-    let row: Option<(String, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT u.id, u.email, u.termsVersion, u.banned FROM session s \
-         JOIN user u ON u.id = s.userId \
-         WHERE s.token = ? AND s.expiresAt > ? AND u.banned = 0",
-    )
-    .bind(&hash)
-    .bind(now)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(id, email, terms_version, banned)| AccountRow {
-        id,
-        email,
-        terms_version,
-        banned: banned != 0,
-    }))
+    Ok(account_session(pool, session_id)
+        .await?
+        .map(|(account, _, _)| account))
 }
 /// When the presented session was created (`session.createdAt`), if it is
 /// still live. The admin step-up check uses this as the last re-verification
@@ -1405,7 +1512,7 @@ pub mod test_support {
         let config = AuthConfig {
             issuer: "http://outer.localhost:8080".to_string(),
             resource: "http://outer.localhost:8080/mcp".to_string(),
-            studio_resource: None,
+            studio: None,
             admin_emails: vec!["owner@example.com".to_string()],
             review_logins: vec![crate::config::ReviewLogin {
                 email: REVIEW_EMAIL.to_string(),

@@ -252,7 +252,7 @@ mod tests {
             .await
             .unwrap()
             .sha;
-        let session = create_session(pool, "acct-ana@example.com").await.unwrap();
+        let (session, _) = create_session(pool, "acct-ana@example.com").await.unwrap();
         (format!("__Host-outer_sid={session}"), sha)
     }
 
@@ -357,10 +357,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let bruno = create_session(&pool, "acct-bruno@example.com")
+        let (bruno, _) = create_session(&pool, "acct-bruno@example.com")
             .await
             .unwrap();
-        let stranger = create_session(&pool, "acct-stranger@example.com")
+        let (stranger, _) = create_session(&pool, "acct-stranger@example.com")
             .await
             .unwrap();
         let path = "/api/console/apps/groceries/export";

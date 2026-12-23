@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
-use super::{authed, frame_untrusted, internal, Ctx, UNTRUSTED_NOTICE};
+use super::{authed, frame_untrusted, Ctx, UNTRUSTED_NOTICE};
 use crate::mcp::error::ToolError;
 
 /// The tool input: the agent's whole program as plain JavaScript.
@@ -182,25 +182,47 @@ enum StudioFault {
     Misconfigured(String),
 }
 
-/// True when the caller may see and call `studio_exec`: Studio fully
-/// configured and the account allowed. Everyone else gets the unknown-tool
-/// answer, exactly like a tool that does not exist.
-pub fn studio_visible(config: &crate::config::StudioExecConfig, account_id: Option<&str>) -> bool {
-    let Some(account_id) = account_id else {
-        return false;
-    };
-    config.configured() && config.studio_allowed(account_id)
+/// What one run needs: the Studio wiring, present only when the tool is
+/// visible to this caller. `Some` is the gate and the wiring at once, so
+/// the run below takes plain strings, never `Option`s.
+pub struct StudioRun<'a> {
+    pub origin: &'a str,
+    pub endpoint: &'a str,
+    pub secret: &'a str,
+    pub runner: &'a str,
+}
+
+/// The wiring for this caller, or `None` when the tool stays hidden:
+/// no Studio configured, no code-mode wiring, or an account outside the
+/// allowlist. The allowlist itself is checked once, inside
+/// [`crate::auth::AuthConfig::studio_allowed`].
+pub fn studio_visible<'a>(
+    auth: &'a crate::auth::AuthConfig,
+    account_id: Option<&str>,
+) -> Option<StudioRun<'a>> {
+    let account_id = account_id?;
+    if !auth.studio_allowed(account_id) {
+        return None;
+    }
+    let studio = auth.studio.as_ref()?;
+    let exec = studio.exec.as_ref()?;
+    Some(StudioRun {
+        origin: &studio.origin,
+        endpoint: &exec.endpoint,
+        secret: &exec.secret,
+        runner: &exec.runner,
+    })
 }
 
 pub async fn studio_exec(input: StudioExecInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let principal = authed(ctx)?;
     let account_id = principal.account_id.clone();
-    if !studio_visible(&ctx.state.studio.config, Some(&account_id)) {
+    let Some(run_cfg) = studio_visible(&ctx.state.auth.config, Some(&account_id)) else {
         // Unreachable through the handler (which answers unknown-tool
         // before dispatch), but a second gate in case dispatch is ever
         // reached another way: hidden means hidden.
         return Err(ToolError::not_found("unknown tool \"studio_exec\""));
-    }
+    };
     if input.code.len() > MAX_CODE_BYTES {
         return Err(ToolError::invalid_argument(
             "studio_exec `code` is over the 64 KiB cap; send a smaller program",
@@ -215,7 +237,8 @@ pub async fn studio_exec(input: StudioExecInput, ctx: &Ctx<'_>) -> Result<Value,
         .try_run(&account_id)
         .map_err(|message| ToolError::rate_limited(message, 60))?;
     let outcome = timeout(Duration::from_secs(RUN_WALL_SECS), run(
-        &ctx.state.studio.config,
+        run_cfg,
+        ctx.state.studio.http(),
         &account_id,
         &input.code,
         form,
@@ -233,23 +256,14 @@ pub async fn studio_exec(input: StudioExecInput, ctx: &Ctx<'_>) -> Result<Value,
 /// client disconnecting) drops every in-flight Studio request and the
 /// runner socket with it; the runner stops the program on the close.
 async fn run(
-    config: &crate::config::StudioExecConfig,
+    studio: StudioRun<'_>,
+    http: &reqwest::Client,
     account_id: &str,
     code: &str,
     form: Form,
 ) -> Result<Value, ToolError> {
     use tokio_tungstenite::tungstenite::Message;
     let started = std::time::Instant::now();
-    // Only reachable through `studio_exec`, which refuses hidden callers
-    // first: every piece below is set.
-    let endpoint = config
-        .endpoint
-        .clone()
-        .expect("studio_exec runs only when configured (see studio_visible)");
-    let runner_url = config
-        .runner
-        .clone()
-        .expect("studio_exec runs only when configured (see studio_visible)");
     // One message or frame past this is hostile, never a program: the
     // runner's own answers stay far below it.
     let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -257,7 +271,7 @@ async fn run(
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     let (socket, _) = timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async_with_config(&runner_url, Some(ws_config), false),
+        tokio_tungstenite::connect_async_with_config(studio.runner, Some(ws_config), false),
     )
     .await
     .map_err(|_| {
@@ -278,10 +292,6 @@ async fn run(
     .map_err(|_| {
         ToolError::internal("the code runner went away; nothing ran — try again in a minute")
     })?;
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(internal)?;
     let run_id: String = format!("{:032x}", rand::random::<u128>());
     let mut call_seq: u64 = 0;
     let mut calls: Vec<CallRecord> = Vec::new();
@@ -405,10 +415,10 @@ async fn run(
                 // is up: past this point the timeout owns the outcome.
                 let retry = started.elapsed() < Duration::from_secs(RUN_WALL_SECS - 5);
                 let target = StudioTarget {
-                    http: &http,
-                    endpoint: &endpoint,
-                    secret: config.secret.as_deref().unwrap_or_default(),
-                    origin: config.origin.as_deref().unwrap_or_default(),
+                    http,
+                    endpoint: studio.endpoint,
+                    secret: studio.secret,
+                    origin: studio.origin,
                     account_id,
                     retry,
                 };
@@ -483,7 +493,7 @@ async fn run(
 }
 
 /// The runner's `{id, name, args}` studio call, validated as hostile: only
-/// the contract's names, an integer id Outer has not seen, and an argument
+/// the protocol's names, an integer id Outer has not seen, and an argument
 /// array of the call's arity.
 fn validate_call(
     value: &Value,
@@ -927,20 +937,6 @@ mod tests {
         (url, seen)
     }
 
-    fn exec_config(
-        endpoint: &str,
-        runner: &str,
-        accounts: crate::config::StudioAllowlist,
-    ) -> crate::config::StudioExecConfig {
-        crate::config::StudioExecConfig {
-            origin: Some("http://studio.example".to_string()),
-            accounts,
-            endpoint: Some(endpoint.to_string()),
-            secret: Some(SECRET.to_string()),
-            runner: Some(runner.to_string()),
-        }
-    }
-
     /// A state whose Studio wiring points at the fakes, plus ana's token
     /// and id. `allow` decides whether ana may use `studio_exec`.
     async fn state_with(
@@ -949,21 +945,29 @@ mod tests {
         allow: bool,
     ) -> (crate::mcp::McpState, String, String) {
         let pool = crate::db::open_ephemeral().await.unwrap();
-        let (auth_cfg, _codes) = crate::auth::test_support::test_config();
+        let (mut auth_cfg, _codes) = crate::auth::test_support::test_config();
+        let account_id = crate::apps::ensure_account(&pool, "ana@example.com")
+            .await
+            .unwrap();
+        let accounts = if allow {
+            crate::config::StudioAllowlist::Ids([account_id.clone()].into_iter().collect())
+        } else {
+            crate::config::StudioAllowlist::Ids(["someone-else".to_string()].into_iter().collect())
+        };
+        auth_cfg.studio = Some(crate::config::StudioConfig {
+            origin: "http://studio.example".to_string(),
+            accounts,
+            exec: Some(crate::config::StudioExecConfig {
+                endpoint: endpoint.to_string(),
+                secret: SECRET.to_string(),
+                runner: runner.to_string(),
+            }),
+        });
         let auth_state = crate::auth::AuthState {
             pool: pool.clone(),
             config: auth_cfg,
         };
-        let mut state = crate::mcp::McpState::for_tests(pool, auth_state);
-        let account_id = crate::apps::ensure_account(&state.pool, "ana@example.com")
-            .await
-            .unwrap();
-        let accounts = if allow {
-            crate::config::StudioAllowlist::Ids(vec![account_id.clone()])
-        } else {
-            crate::config::StudioAllowlist::Ids(vec!["someone-else".to_string()])
-        };
-        state.studio = crate::mcp::StudioExec::new(exec_config(endpoint, runner, accounts));
+        let state = crate::mcp::McpState::for_tests(pool, auth_state);
         let token = crate::auth::create_api_key(&state.pool, &account_id, None)
             .await
             .unwrap()
@@ -1474,7 +1478,7 @@ mod tests {
     #[test]
     fn fifth_concurrent_run_refuses() {
         // Four overall slots: the fifth account waits instead of running.
-        let exec = crate::mcp::StudioExec::new(crate::config::StudioExecConfig::disabled());
+        let exec = crate::mcp::StudioExec::new();
         let held: Vec<_> = ["a", "b", "c", "d"]
             .iter()
             .map(|account| exec.try_run(account).unwrap())

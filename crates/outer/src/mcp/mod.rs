@@ -91,65 +91,103 @@ impl AppLocks {
     }
 }
 
-/// `studio_exec` concurrency plus its Studio wiring (the tool itself lives
-/// in [`tools::studio`]). One run at a time per account, four overall:
-/// anything busier is refused retryably, never queued.
+/// `studio_exec` run slots plus its HTTP client (the tool itself lives in
+/// [`tools::studio`]). One run at a time per account, four overall:
+/// anything busier is refused retryably, never queued. The wiring comes
+/// from [`crate::auth::AuthConfig::studio`], never from here.
 #[derive(Clone)]
 pub struct StudioExec {
-    /// The Studio wiring from `OUTER_STUDIO_*` (see
-    /// [`crate::config::StudioExecConfig`]).
-    pub config: crate::config::StudioExecConfig,
     caps: std::sync::Arc<StudioCaps>,
 }
 
 struct StudioCaps {
     global: std::sync::Arc<tokio::sync::Semaphore>,
-    per_account: std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+    running: std::sync::Mutex<std::collections::HashSet<String>>,
+    http: reqwest::Client,
 }
 
 /// The permits one `studio_exec` run holds to the end. Dropping them frees
-/// the account and global slots.
-#[derive(Debug)]
+/// the account and global slots (the account entry leaves the set, so it
+/// never grows past the live runs).
 pub struct StudioPermits {
+    caps: std::sync::Arc<StudioCaps>,
+    account: String,
     _global: tokio::sync::OwnedSemaphorePermit,
-    _account: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl std::fmt::Debug for StudioPermits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudioPermits")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StudioExec {
-    /// Four runs overall, one per account.
-    pub fn new(config: crate::config::StudioExecConfig) -> Self {
+    /// Four runs overall, one per account, one HTTP client.
+    pub fn new() -> Self {
         Self {
-            config,
             caps: std::sync::Arc::new(StudioCaps {
                 global: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
-                per_account: std::sync::Mutex::new(HashMap::new()),
+                running: std::sync::Mutex::new(std::collections::HashSet::new()),
+                http: reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .expect("the studio HTTP client builds without network"),
             }),
         }
+    }
+
+    /// The process-wide Studio HTTP client.
+    pub fn http(&self) -> &reqwest::Client {
+        &self.caps.http
     }
 
     /// Hold one account slot and one global slot, or refuse with the
     /// message the tool answers retryably. Never waits: a busy account
     /// means the caller retried into a running run.
     pub fn try_run(&self, account_id: &str) -> Result<StudioPermits, String> {
-        let slot = self
-            .caps
-            .per_account
+        {
+            let mut running = self.caps.running.lock().expect("studio slots poisoned");
+            if !running.insert(account_id.to_string()) {
+                return Err(
+                    "one studio run at a time per account; wait for it to finish, then try again"
+                        .to_string(),
+                );
+            }
+        }
+        let global = self.caps.global.clone().try_acquire_owned();
+        let Ok(global) = global else {
+            self.caps
+                .running
+                .lock()
+                .expect("studio slots poisoned")
+                .remove(account_id);
+            return Err(
+                "Outer runs at most 4 studio runs at once; try again in a minute".to_string(),
+            );
+        };
+        Ok(StudioPermits {
+            caps: self.caps.clone(),
+            account: account_id.to_string(),
+            _global: global,
+        })
+    }
+}
+
+impl Default for StudioExec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for StudioPermits {
+    fn drop(&mut self) {
+        self.caps
+            .running
             .lock()
             .expect("studio slots poisoned")
-            .entry(account_id.to_string())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .clone();
-        let account = slot.try_acquire_owned().map_err(|_| {
-            "one studio run at a time per account; wait for it to finish, then try again"
-                .to_string()
-        })?;
-        let global = self.caps.global.clone().try_acquire_owned().map_err(|_| {
-            "Outer runs at most 4 studio runs at once; try again in a minute".to_string()
-        })?;
-        Ok(StudioPermits {
-            _global: global,
-            _account: account,
-        })
+            .remove(&self.account);
     }
 }
 
@@ -369,7 +407,7 @@ impl McpState {
             billing: crate::billing::BillingState::Disabled {
                 platform_base: "http://outer.localhost".to_string(),
             },
-            studio: StudioExec::new(crate::config::StudioExecConfig::disabled()),
+            studio: StudioExec::new(),
             delete_cfg: crate::apps::delete::DeleteConfig {
                 data_dir: data_dir.clone(),
                 apps_domain: "outer.localhost".to_string(),
@@ -488,17 +526,18 @@ pub async fn mcp_handler(
                 Some(id) => id,
                 None => return StatusCode::ACCEPTED.into_response(),
             };
-            // `studio_exec` is absent for everyone but allowed accounts
-            // (contract C4): the listing, like the call, hides it.
+            // `studio_exec` is absent for everyone but allowed accounts:
+            // the listing, like the call, hides it.
             let caller = resolve_caller(state, &headers).await;
             let tools: Vec<Value> = registry::registry()
                 .iter()
                 .filter(|t| {
                     t.name != "studio_exec"
                         || tools::studio::studio_visible(
-                            &state.studio.config,
+                            &state.auth.config,
                             caller.as_ref().map(|c| c.account_id.as_str()),
                         )
+                        .is_some()
                 })
                 .map(|t| {
                     let mut entry = json!({
@@ -686,12 +725,13 @@ async fn handle_call(
     // a non-`Public` tool without a token answers 401.
     let caller = resolve_caller(state, headers).await;
     // `studio_exec` hides like an unknown tool for everyone but allowed
-    // accounts (contract C4): the same `-32602`, the same text.
+    // accounts: the same `-32602`, the same text.
     if name == "studio_exec"
-        && !tools::studio::studio_visible(
-            &state.studio.config,
+        && tools::studio::studio_visible(
+            &state.auth.config,
             caller.as_ref().map(|c| c.account_id.as_str()),
         )
+        .is_none()
     {
         return rpc_error(Some(id), -32602, format!("unknown tool {name:?}"));
     }
