@@ -9,4 +9,8 @@
 /apps/*/dist/
 /apps/*/.blume/
 /apps/*/.astro/
+/apps/studio/.void/
+/apps/studio/.void-wrangler.jsonc
+/apps/studio/.cloudflare/
+/apps/studio/.wrangler/
 /dist/
