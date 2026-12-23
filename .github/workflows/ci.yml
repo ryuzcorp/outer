@@ -128,9 +128,18 @@ jobs:
       - run: vp -C packages/areia run typecheck
       - run: vp -C apps/studio run typecheck
       - run: vp -C packages/areia run test
-      # Unit files together (no browser, no app build except live-prod's
-      # fetch-level gate): ~1 min measured on 4 cores.
-      - run: vp -C apps/studio test run test/artboard-host.test.ts test/grid.test.ts test/live.test.ts test/live-allowlist.test.ts test/live-order.test.ts test/outer.test.ts test/live-prod.test.ts
+      # Every file but the browser suites below, so a new one runs by itself.
+      # Some build the app, and builds in one directory must take turns.
+      - run: >-
+          vp -C apps/studio test run --no-file-parallelism
+          --exclude test/ilha-scope.test.ts
+          --exclude test/studio-proof.test.ts
+          --exclude test/studio-canvas.test.ts
+          --exclude test/studio-live.test.ts
+          --exclude test/studio-pictures.test.ts
+          --exclude test/website.test.ts
+          --exclude test/hostile.test.ts
+          --exclude test/exfil.test.ts
 
   # Browser suites, one file at a time: each builds the Studio app through
   # the serialized builder in test/serve.ts, so files must not run in
