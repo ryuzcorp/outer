@@ -6,6 +6,7 @@ import type * as JsonSchema from "effect/JsonSchema";
 
 import { MAX_FILE_SIZE } from "./limits.ts";
 import { cappedText } from "areia/live";
+import { cleanProjectName } from "../projects.ts";
 
 /**
  * The Studio MCP endpoint (streamable HTTP, JSON responses): five tools that
@@ -316,7 +317,6 @@ const ToolsCallParams = Schema.Struct({
 
 const decodeEnvelope = Schema.decodeUnknownSync(RpcEnvelope);
 const decodeToolsCall = Schema.decodeUnknownSync(ToolsCallParams);
-const decodeCreateProject = Schema.decodeUnknownSync(CreateProjectArgs);
 
 const ProjectRef = Schema.Struct({ project: cappedText(128) });
 const decodeProjectRef = Schema.decodeUnknownSync(ProjectRef);
@@ -349,11 +349,9 @@ const listProjects = async (net: McpNet): Promise<McpResult> => {
 };
 
 const createProjectTool = async (net: McpNet, args: JsonValue | undefined): Promise<McpResult> => {
-  let name: string;
+  const name = cleanProjectName(args);
 
-  try {
-    ({ name } = decodeCreateProject(args));
-  } catch {
+  if (name === null) {
     throw new Error("a name of 1 to 80 characters is required");
   }
 

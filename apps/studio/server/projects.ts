@@ -4,9 +4,10 @@
  * `rooms` seam, which the routes wire to the live room and the tests fake.
  */
 import type { JsonValue } from "areia/live";
+import { checkName } from "areia/live";
 import { Schema } from "effect";
 
-import { authorizeSession, MAX_PROJECTS, newProjectId } from "./accounts.ts";
+import { authorizeSession, newProjectId } from "./accounts.ts";
 import type { Authorized, StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
 import { readSessionId } from "./auth.ts";
@@ -59,19 +60,34 @@ const caller = (
   return authorizeSession(store, env, id);
 };
 
-const NameBody = Schema.Struct({
-  name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80)),
-});
+const NameBody = Schema.Struct({ name: Schema.String });
 
 const decodeName = Schema.decodeUnknownSync(NameBody);
 
-const projectName = (body: JsonValue): string | null => {
+/**
+ * A project name from an HTTP or MCP body: trimmed, then the shared
+ * `checkName` rules, 1 to 80 characters. Null when it is not a string,
+ * empty, too long or unprintable.
+ */
+export const cleanProjectName = (body: JsonValue | undefined): string | null => {
+  let name: string;
+
   try {
-    return decodeName(body).name;
+    ({ name } = decodeName(body));
   } catch {
     return null;
   }
+
+  const trimmed = name.trim();
+
+  if (trimmed.length === 0 || trimmed.length > 80 || checkName(trimmed) !== null) {
+    return null;
+  }
+
+  return trimmed;
 };
+
+const projectName = (body: JsonValue): string | null => cleanProjectName(body);
 
 /**
  * A project create that must answer now: past the per-account cap, or
@@ -100,13 +116,11 @@ export const createProjectRow = async (
   name: string,
   now: number = Date.now(),
 ): Promise<ProjectSummary> => {
-  if ((await store.countProjects(accountId)) >= MAX_PROJECTS) {
-    throw new ProjectCreateError(403);
-  }
-
   const project = { accountId, createdAt: now, id: newProjectId(), name, updatedAt: now };
 
-  await store.insertProject(project);
+  if (!(await store.insertProjectCapped(project))) {
+    throw new ProjectCreateError(403);
+  }
 
   try {
     await rooms.seed(project.id);

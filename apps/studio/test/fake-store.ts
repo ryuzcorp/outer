@@ -2,6 +2,7 @@
  * A `StudioStore` in Maps, for tests that never touch D1. The drizzle
  * implementation in server/db.ts is exercised through preview builds.
  */
+import { MAX_PROJECTS } from "../server/accounts.ts";
 import type { ProjectRecord, SessionRecord, StudioStore } from "../server/accounts.ts";
 
 export interface FakeStore extends StudioStore {
@@ -14,10 +15,19 @@ export const fakeStore = (): FakeStore => {
   const projects = new Map<string, ProjectRecord>();
 
   return {
-    countProjects: (accountId) =>
-      Promise.resolve(
-        [...projects.values()].filter((project) => project.accountId === accountId).length,
-      ),
+    insertProjectCapped: (project) => {
+      const owned = [...projects.values()].filter(
+        (entry) => entry.accountId === project.accountId,
+      ).length;
+
+      if (owned >= MAX_PROJECTS) {
+        return Promise.resolve(false);
+      }
+
+      projects.set(project.id, project);
+
+      return Promise.resolve(true);
+    },
     deleteProject: (id, accountId) => {
       const project = projects.get(id);
 
@@ -31,11 +41,6 @@ export const fakeStore = (): FakeStore => {
     },
     deleteSession: (idHash) => {
       sessions.delete(idHash);
-
-      return Promise.resolve();
-    },
-    insertProject: (project) => {
-      projects.set(project.id, project);
 
       return Promise.resolve();
     },

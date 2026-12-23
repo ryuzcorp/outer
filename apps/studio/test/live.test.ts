@@ -100,14 +100,14 @@ const seedRoom = async (accounts: string): Promise<{ env: StudioEnv; store: Fake
     expiresAt: now + 3_600_000,
     idHash: await hashId("s2"),
   });
-  await store.insertProject({
+  await store.insertProjectCapped({
     accountId: "a1",
     createdAt: now,
     id: "p1",
     name: "P1",
     updatedAt: now,
   });
-  await store.insertProject({
+  await store.insertProjectCapped({
     accountId: "b9",
     createdAt: now,
     id: "p2",
@@ -445,7 +445,7 @@ test("an agent edit that stops parsing is refused", async () => {
 const jsonRequest = (text: string, headers?: Record<string, string>): Request =>
   new Request("http://localhost/studio/mcp/p", {
     body: text,
-    headers,
+    headers: { "content-type": "application/json", ...headers },
     method: "POST",
   });
 
@@ -464,11 +464,28 @@ test("request bodies are capped before parsing", async () => {
     readJsonBody(jsonRequest("x".repeat(100), { "content-length": "3" }), 10),
   ).rejects.toMatchObject({ status: 413 });
 
+  // Without JSON content the body refuses as unsupported, before parsing.
+  await expect(
+    readJsonBody(jsonRequest('{"a":1}', { "content-type": "text/plain" }), 4096),
+  ).rejects.toMatchObject({ status: 415 });
+  await expect(
+    readJsonBody(new Request("http://localhost/x", { body: '{"a":1}', method: "POST" }), 4096),
+  ).rejects.toMatchObject({ status: 415 });
+
   // Not JSON, and no body at all, refuse as bad requests.
   await expect(readJsonBody(jsonRequest("nope"), 4096)).rejects.toMatchObject({
     status: 400,
   });
-  await expect(readJsonBody(new Request("http://localhost/x"), 4096)).rejects.toMatchObject({
+  await expect(
+    readJsonBody(
+      new Request("http://localhost/x", {
+        body: "",
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      }),
+      4096,
+    ),
+  ).rejects.toMatchObject({
     status: 400,
   });
 });

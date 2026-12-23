@@ -1,4 +1,4 @@
-import { DurableStore, keyStoreOf } from "./durable.ts";
+import { DurableStore, isBuried, keyStoreOf } from "./durable.ts";
 import type { DurableStorage, KeyStore } from "./durable.ts";
 import { LivePool } from "./pool.ts";
 
@@ -22,7 +22,13 @@ export const poolFor = (
   }
 
   const keys: KeyStore = keyStoreOf(storage);
-  const fresh = new LivePool((name) => new DurableStore(keys, name), budget);
+
+  const fresh = new LivePool(
+    (name) => new DurableStore(keys, name),
+    budget,
+    (name) => isBuried(keys, name),
+  );
+
   pools.set(storage, fresh);
 
   return fresh;

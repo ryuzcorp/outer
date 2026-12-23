@@ -318,3 +318,28 @@ export const destroyProjectStorage = async (keys: KeyStore, name: string): Promi
 
   return found.length > 0;
 };
+
+/**
+ * A deleted project's marker: `live:tombstone:<name>`. Project ids are
+ * lowercase letters and digits, so no wiped prefix ever matches it, and
+ * it survives the wipe that follows. Ids are never reused, so a marker
+ * never blocks a new project.
+ */
+const tombstoneOf = (name: string): string => `live:tombstone:${name}`;
+
+/**
+ * Delete a project finally: wipe its storage, then write the tombstone
+ * that stays. From then on every connection of it is neither heard nor
+ * told, `pool.apply`, agent calls, provision and new upgrades are
+ * refused, and the in-memory project is dropped on the next touch.
+ */
+export const buryProject = async (keys: KeyStore, name: string): Promise<boolean> => {
+  const destroyed = await destroyProjectStorage(keys, name);
+  await keys.put(tombstoneOf(name), "1");
+
+  return destroyed;
+};
+
+/** Whether the project's tombstone stands: deleted is deleted. */
+export const isBuried = async (keys: KeyStore, name: string): Promise<boolean> =>
+  (await keys.get(tombstoneOf(name))) !== null;

@@ -2,7 +2,7 @@ import { LiveError } from "areia/live";
 import type { CanvasOp } from "areia/live";
 
 import { ProjectGates } from "./budgets.ts";
-import { destroyProjectStorage, keyStoreOf } from "./durable.ts";
+import { buryProject, keyStoreOf } from "./durable.ts";
 import type { DurableStorage } from "./durable.ts";
 import { MAX_MCP_BAD_PER_MINUTE, SHOT_TOKENS } from "./limits.ts";
 import type { LivePool } from "./pool.ts";
@@ -143,12 +143,16 @@ export const requestShot = async (
 };
 
 /**
- * Wipe the project's storage and close its sockets after the row is
- * gone. True when any room state existed, so a repeated delete after
- * an interrupted one still finishes the cleanup.
+ * Delete the project finally: wipe its storage, write the tombstone that
+ * stays, drop it from memory and close its sockets. True when any room
+ * state existed, so a repeated delete after an interrupted one still
+ * finishes the cleanup. From then on the room neither hears nor tells
+ * this project, whatever wakes it.
  */
 export const destroy = async (ctx: RoomActionContext): Promise<{ destroyed: boolean }> => {
-  const destroyed = await destroyProjectStorage(keyStoreOf(ctx.storage), projectOf(ctx.params));
+  const name = projectOf(ctx.params);
+  const destroyed = await buryProject(keyStoreOf(ctx.storage), name);
+  budgeted(ctx.storage).forget(name);
 
   for (const peer of ctx.room.getConnections()) {
     peer.close(1008, "project deleted");

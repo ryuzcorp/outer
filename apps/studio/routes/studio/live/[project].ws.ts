@@ -1,4 +1,4 @@
-import { clientMessage, parseClient, serverMessage } from "areia/live";
+import { LiveError, clientMessage, parseClient, serverMessage } from "areia/live";
 import { defineRoom } from "void/ws";
 
 import type { StudioEnv } from "../../../server/auth.ts";
@@ -288,15 +288,27 @@ export default defineRoom({
       return;
     }
 
-    await onMessage(
-      budgeted(ctx.storage),
-      rates,
-      project,
-      connection,
-      mark.name,
-      message,
-      senderOf(ctx),
-    );
+    try {
+      await onMessage(
+        budgeted(ctx.storage),
+        rates,
+        project,
+        connection,
+        mark.name,
+        message,
+        senderOf(ctx),
+      );
+    } catch (error) {
+      if (error instanceof LiveError && error.code === "LIVE_GONE") {
+        // Deleted while the socket was quiet: stop hearing and telling
+        // at once, instead of erroring on a project that is gone.
+        cutOff(ctx.connection);
+
+        return;
+      }
+
+      throw error;
+    }
   },
 });
 

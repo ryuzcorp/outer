@@ -1,5 +1,5 @@
 /** Every failure the live project raises on purpose. `code` is stable. */
-export type LiveErrorCode = "LIVE_MANIFEST" | "LIVE_CHANGE" | "LIVE_PARSE";
+export type LiveErrorCode = "LIVE_MANIFEST" | "LIVE_CHANGE" | "LIVE_PARSE" | "LIVE_GONE";
 
 export class LiveError extends Error {
   readonly code: LiveErrorCode;

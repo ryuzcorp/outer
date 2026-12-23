@@ -16,7 +16,7 @@ import {
   projectPageAllowed,
   renameProject,
 } from "../server/projects.ts";
-import { destroyProjectStorage } from "../server/live/durable.ts";
+import { buryProject, isBuried } from "../server/live/durable.ts";
 import type { KeyStore } from "../server/live/durable.ts";
 import { fakeStore } from "./fake-store.ts";
 import type { FakeStore } from "./fake-store.ts";
@@ -103,7 +103,7 @@ test("creating refuses strangers, bad names, and the 101st project", async () =>
     updatedAt: n,
   }));
 
-  await Promise.all(rows.map((row) => store.insertProject(row)));
+  await Promise.all(rows.map((row) => store.insertProjectCapped(row)));
 
   const capped = await post(store, cookie, "one too many");
   expect(capped.status).toBe(403);
@@ -262,7 +262,7 @@ test("a project page opens only for its owner", async () => {
   expect(await page(mine, created.id)).toBe(true);
 });
 
-test("destroying storage removes one project's keys and says what it did", async () => {
+test("burying a project wipes its keys but keeps the tombstone", async () => {
   const kept = new Map<string, string>([
     ["live:other:snap", "{}"],
     ["unrelated", "{}"],
@@ -274,7 +274,11 @@ test("destroying storage removes one project's keys and says what it did", async
 
       return Promise.resolve();
     },
-    get: () => Promise.resolve(null),
+    get: (key) => {
+      const found = kept.get(key);
+
+      return Promise.resolve(found === undefined ? null : JSON.parse(found));
+    },
     list: (prefix) => Promise.resolve([...kept.keys()].filter((key) => key.startsWith(prefix))),
     put: (key, value) => {
       kept.set(key, JSON.stringify(value));
@@ -286,7 +290,16 @@ test("destroying storage removes one project's keys and says what it did", async
   await keys.put("live:gone:a", "1");
   await keys.put("live:gone:b", "2");
 
-  expect(await destroyProjectStorage(keys, "gone")).toBe(true);
-  expect(await destroyProjectStorage(keys, "gone")).toBe(false);
-  expect([...kept.keys()].toSorted()).toEqual(["live:other:snap", "unrelated"]);
+  expect(await buryProject(keys, "gone")).toBe(true);
+  expect([...kept.keys()].toSorted()).toEqual([
+    "live:other:snap",
+    "live:tombstone:gone",
+    "unrelated",
+  ]);
+  expect(await isBuried(keys, "gone")).toBe(true);
+  expect(await isBuried(keys, "other")).toBe(false);
+
+  // A repeated delete finds no keys but keeps the marker standing.
+  expect(await buryProject(keys, "gone")).toBe(false);
+  expect(await isBuried(keys, "gone")).toBe(true);
 });

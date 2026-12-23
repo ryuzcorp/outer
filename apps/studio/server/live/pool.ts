@@ -41,13 +41,23 @@ export class LivePool {
   private readonly turns = new Map<string, Promise<unknown>>();
   private readonly stores: (name: string) => ProjectStore;
   private readonly budget: (name: string, tokens: number) => boolean;
+  private readonly buried: (name: string) => Promise<boolean>;
 
   constructor(
     stores: (name: string) => ProjectStore,
     budget: (name: string, tokens: number) => boolean = () => true,
+    buried: (name: string) => Promise<boolean> = () => Promise.resolve(false),
   ) {
     this.stores = stores;
     this.budget = budget;
+    this.buried = buried;
+  }
+
+  /** Drop one project from memory: the next touch reloads or refuses. */
+  forget(name: string): void {
+    this.projects.delete(name);
+    this.opening.delete(name);
+    this.turns.delete(name);
   }
 
   /** Load the project or create it empty; concurrent opens share one load. */
@@ -252,6 +262,10 @@ export class LivePool {
     }
 
     const load = (async () => {
+      if (await this.buried(name)) {
+        throw new LiveError("LIVE_GONE", "project deleted");
+      }
+
       const store = this.stores(name);
       const stored = await store.load();
       const project = new LiveProject();

@@ -34,10 +34,14 @@ export interface Authorized {
 
 /** What the routes and the room need from D1. */
 export interface StudioStore {
-  readonly countProjects: (accountId: string) => Promise<number>;
   readonly deleteProject: (id: string, accountId: string) => Promise<boolean>;
   readonly deleteSession: (idHash: string) => Promise<void>;
-  readonly insertProject: (project: ProjectRecord) => Promise<void>;
+  /**
+   * Insert the project only when the account holds fewer than
+   * MAX_PROJECTS, in one statement so concurrent creates cannot pass the
+   * cap together. True when the row landed.
+   */
+  readonly insertProjectCapped: (project: ProjectRecord) => Promise<boolean>;
   readonly insertSession: (session: SessionRecord) => Promise<void>;
   readonly projectById: (id: string) => Promise<ProjectRecord | null>;
   readonly projectsByAccount: (accountId: string) => Promise<ProjectRecord[]>;

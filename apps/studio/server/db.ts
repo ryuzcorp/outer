@@ -3,23 +3,16 @@
  * routes and the room import this; everything else programs to the
  * interface in accounts.ts, which the unit tests fake.
  */
-import { and, count, db, eq } from "void/db";
+import { and, db, eq, sql } from "void/db";
 import type { DrizzleD1Database } from "void/db";
 import { createDb } from "void/db";
 
 import { projects, sessions } from "../db/schema.ts";
 import type * as schema from "../db/schema.ts";
+import { MAX_PROJECTS } from "./accounts.ts";
 import type { ProjectRecord, SessionRecord, StudioStore } from "./accounts.ts";
 
 const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
-  countProjects: async (accountId) => {
-    const rows = await database
-      .select({ value: count() })
-      .from(projects)
-      .where(eq(projects.accountId, accountId));
-
-    return rows[0]?.value ?? 0;
-  },
   deleteProject: async (id, accountId) => {
     const deleted = await database
       .delete(projects)
@@ -31,8 +24,14 @@ const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
   deleteSession: async (idHash) => {
     await database.delete(sessions).where(eq(sessions.idHash, idHash));
   },
-  insertProject: async (project: ProjectRecord) => {
-    await database.insert(projects).values(project);
+  insertProjectCapped: async (project: ProjectRecord) => {
+    // One statement, so concurrent creates cannot pass the cap together:
+    // the row lands only when this account holds fewer than the max.
+    const result = await database.run(
+      sql`INSERT INTO projects (id, account_id, name, created_at, updated_at) SELECT ${project.id}, ${project.accountId}, ${project.name}, ${project.createdAt}, ${project.updatedAt} WHERE (SELECT COUNT(*) FROM projects WHERE account_id = ${project.accountId}) < ${MAX_PROJECTS}`,
+    );
+
+    return (result.meta?.changes ?? 0) > 0;
   },
   insertSession: async (session: SessionRecord) => {
     await database.insert(sessions).values(session);
