@@ -26,7 +26,7 @@ TypeScript stays on 7.1.2 (the site catalog holds 6.0.3) because this tree was b
 
 ## Architecture
 
-Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (no `toBlob`; Chrome runs blob encoding as a 1 s-deferred idle task and it cliffs at ~1 s). A three-frame pool with one fixed 15 s deadline snapshots at most one job per frame; the studio `shots` map owns bitmaps and draws them through `bitmaprenderer`. Live: person and agent share one Y.Doc per project in one Durable Object cell, synced over the existing WebSocket with state vectors; updates are idempotent, so the network may lose, duplicate or reorder them. Persistence lands before broadcast, so a restart can only lose what nobody was told about.
+Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (no `toBlob`; Chrome runs blob encoding as a 1 s-deferred idle task and it cliffs at ~1 s). Three hidden frames take one picture at a time each; a picture that misses its 3 s deadline costs the frame, and an artboard that silences two fresh frames gets an error card. The editor keeps each picture as a finished `<canvas>`, so a card that scrolls back into view shows it again without a new picture. A hidden frame must really be painted (not covered, not transparent, not off-screen), or Chrome paints it once a second. Live: person and agent share one Y.Doc per project in one Durable Object cell, synced over the existing WebSocket with state vectors; updates are idempotent, so the network may lose, duplicate or reorder them. Persistence lands before broadcast, so a restart can only lose what nobody was told about.
 
 ## Security model
 
@@ -45,12 +45,22 @@ Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (n
 - Replace the setup-token gate with account auth (only an authenticated account creates/opens a project; tokens go to its own tabs and agents), and re-run the whole proof matrix against the signed-in build.
 - M1 (waiting sockets): authenticate at the upgrade so pending strangers can never fill the 64-slot cap and lock out token holders; keep no unauthenticated waiting room once the session decides.
 - M3 (screenshot provider): screenshots come from the caller's own tab — the room must ask the MCP caller's connection, never the first claimant.
-- Cello reruns of the matrix (audience, adversarial, keystroke, 60 s run, agent-job) on the current head before merging.
+- Limits per address on the MCP and project routes.
+- The edge sends the pool hosts (`s01` to `s32--artboard`) to Studio only, with the Host header intact.
 
 ## Proofs and how to run them
 
-`server/live/proof/`: `audience.ts` (10 checks), `adversarial.ts` (31), `keystroke.ts` (2,000 chars + kills, expects exact bytes), `run.ts` (60 s converged load), `agent-job.ts` (7 MCP calls, 2 applied). Each header names its invocation: build with `VITE_STUDIO_SETUP_TOKEN=... vp build`, serve with `vp preview`, run the proof against it. The last full matrix (workerd): audience 10/10, adversarial 31/31, keystroke exact, load converged, agent-job OK. Browser suites need Playwright's Chromium (1.65.1 bundles Chrome 159, past the 157 the HTML-in-canvas suites need); runners have no GPU and suites fall back to SwiftShader — the pictures frame budgets (p95 < 1.5 s, max < 2.5 s) were verified green there on 4 cores, so no suite carries a second software limit.
+`server/live/proof/`: `audience.ts` (10 checks), `adversarial.ts` (31), `keystroke.ts` (2,000 chars + kills, expects exact bytes), `run.ts` (60 s converged load), `agent-job.ts` (7 MCP calls, 2 applied). Each header names its invocation: build with `VITE_STUDIO_SETUP_TOKEN=... vp build`, serve with `vp preview`, run the proof against it. The last full matrix (Areia `023d3c1`, Cello 0.8.0, each twice): audience 10/10, adversarial 31/31, keystroke exact through 2 kills and 2 redeploys, load converged, agent-job OK. Browser suites need Playwright's Chromium (1.65.1 bundles Chrome 159, past the 157 the HTML-in-canvas suites need); runners have no GPU and suites fall back to SwiftShader — the pictures frame budgets (p95 < 1.5 s, max < 2.5 s) were verified green there on 4 cores, so no suite carries a second software limit.
 
 ## Benchmark
 
-`bench/canvas.ts` drives real artboards through `canvas[data-picture]` at 0/70/270/970 copies; see its header. Do not re-add the dropped workarounds (two-phase pictures, stale-scale drops, boot/warm-up graces, backoff ladders, adaptive deadlines, shot trace fields, `?frames=` tuning) without a failing test.
+`bench/canvas.ts` drives real artboards through `canvas[data-picture]` at 0/70/270/970 copies; see its header. Measured on one machine with a GPU at 1920x1080 (p95 per frame while moving, 16.7 ms is 60 fps):
+
+| Artboards | Moving | All pictures | Edit to pixels (p95) | Memory |
+|---|---|---|---|---|
+| 30 | 16.8 ms | 0.7 s | 33 ms | 745 MB |
+| 100 | 16.8 ms | 1.1 s | 44 ms | 720 MB |
+| 300 | 16.8 ms | 6.5 s | 34 ms | 698 MB |
+| 1,000 | 83 ms | 33 s | 46 ms | 821 MB |
+
+Do not re-add the dropped workarounds (two-phase pictures, stale-scale drops, boot/warm-up graces, backoff ladders, adaptive deadlines, shot trace fields, `?frames=` tuning) without a failing test.
