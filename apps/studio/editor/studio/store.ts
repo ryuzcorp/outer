@@ -287,6 +287,28 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/studio/live`,
       name,
       {
+        onAuthLost: () => {
+          // The session died under a working connection: stash anything
+          // the server never confirmed, then reload once so the loader
+          // re-proves the session and lands back on this project. The
+          // stash is per tab and per project, read once at boot below.
+          const unsent = live.unsentUpdate();
+
+          if (unsent !== null) {
+            try {
+              window.sessionStorage.setItem(`studio.unsent.${name}`, unsent);
+            } catch {
+              state.set({
+                ...state(),
+                note: "The session ended with unsent changes. Copy your text, then sign in again and reopen the project.",
+              });
+
+              return;
+            }
+          }
+
+          window.location.reload();
+        },
         onError: (reason) => {
           state.set({ ...state(), note: reason });
         },
@@ -300,7 +322,12 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
           if (status === "open") {
             opened.set(true);
             refresh();
-          } else if (status !== "closed") {
+          } else if (status === "closed") {
+            state.set({
+              ...state(),
+              note: "The session was refused. Sign in again and reopen the project.",
+            });
+          } else {
             if (!opened()) {
               misses += 1;
             }
@@ -317,6 +344,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
           }
         },
         onVersion: () => {
+          applyStash();
           refresh();
         },
       },
@@ -324,6 +352,87 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
     client = live;
     live.setChecker(checkFile);
+
+    // A 4001 under a working connection stashes the unconfirmed update;
+    // the reload lands back here. Apply it after the first sync, when
+    // its structs exist, as a local edit, so the normal send path
+    // carries it. The key stays until the server confirms everything,
+    // so dying earlier retries instead of losing text. Ids are never
+    // reused, so a leftover key cannot meet a new project.
+    let pendingStash: string | null = null;
+
+    try {
+      pendingStash = window.sessionStorage.getItem(`studio.unsent.${name}`);
+    } catch {
+      pendingStash = null;
+    }
+
+    let stashApplied = false;
+    let stashTimer: ReturnType<typeof setInterval> | undefined;
+
+    const confirmStash = (): void => {
+      if (pendingStash === null) {
+        return;
+      }
+
+      if (live.unsentUpdate() === null) {
+        pendingStash = null;
+
+        if (stashTimer !== undefined) {
+          clearInterval(stashTimer);
+          stashTimer = undefined;
+        }
+
+        try {
+          window.sessionStorage.removeItem(`studio.unsent.${name}`);
+        } catch {
+          // Already gone; finding nothing retries nothing.
+        }
+      }
+    };
+
+    // onVersion fires before the landing update applies, so applying
+    // here would pend again; the microtask runs after it lands, when the
+    // structs the stash needs are in the document.
+    let stashScheduled = false;
+
+    const applyStash = (): void => {
+      if (pendingStash === null || stashApplied || stashScheduled) {
+        return;
+      }
+
+      stashScheduled = true;
+      queueMicrotask(() => {
+        if (pendingStash === null) {
+          return;
+        }
+
+        stashApplied = true;
+        const stashed = pendingStash;
+
+        if (!live.applyUnsent(stashed)) {
+          pendingStash = null;
+
+          try {
+            window.sessionStorage.removeItem(`studio.unsent.${name}`);
+          } catch {
+            // Already gone.
+          }
+
+          state.set({
+            ...state(),
+            note: "The saved unsent changes did not apply. Your last confirmed version is shown.",
+          });
+
+          return;
+        }
+
+        if (stashTimer === undefined) {
+          stashTimer = setInterval(confirmStash, 2000);
+        }
+      });
+    };
+
     refresh();
     live.connect();
   };
