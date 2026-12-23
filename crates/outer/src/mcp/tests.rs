@@ -11329,22 +11329,45 @@ async fn noite_mcp_stage_ship_round_trip() {
             .is_some(),
         "the named draft ref must exist after each stage"
     );
-    // Live hosted check through the approved non-serving build API: the
-    // draft is built in place, nothing is published.
-    let (_, check_body) = call(&state, Some(&token), "check", json!({"app": slug})).await;
-    assert!(
-        !result(&check_body)["isError"].as_bool().unwrap_or(false),
-        "hosted check failed: {check_body}"
-    );
-    let check = result(&check_body)["structuredContent"]["check"].clone();
-    assert_eq!(
-        check["status"], "pass",
-        "hosted check did not pass: {check}"
-    );
-    assert!(
-        check["build_id"].as_str().is_some(),
-        "check must name its build"
-    );
+    // Live hosted check through the non-serving build API: the draft is
+    // built in place, nothing is published. `verify` runs for real, so each
+    // answer comes from Noite's receipt.
+    for (manifest, want) in [
+        (None, "build_only"),
+        (
+            Some(r#"{"private":true,"scripts":{"verify":"test -f dist/missing.html"}}"#),
+            "fail",
+        ),
+        (
+            Some(r#"{"private":true,"scripts":{"verify":"test -f dist/index.html"}}"#),
+            "pass",
+        ),
+    ] {
+        if let Some(manifest) = manifest {
+            let (_, body) = call(
+                &state,
+                Some(&token),
+                "stage",
+                json!({"app": slug, "writes": [{"path": "package.json", "content": manifest}]}),
+            )
+            .await;
+            assert!(
+                !result(&body)["isError"].as_bool().unwrap_or(false),
+                "staging package.json failed: {body}"
+            );
+        }
+        let (_, check_body) = call(&state, Some(&token), "check", json!({"app": slug})).await;
+        assert!(
+            !result(&check_body)["isError"].as_bool().unwrap_or(false),
+            "hosted check failed: {check_body}"
+        );
+        let check = result(&check_body)["structuredContent"]["check"].clone();
+        assert_eq!(check["status"], want, "unexpected hosted check: {check}");
+        assert!(
+            check["build_id"].as_str().is_some(),
+            "check must name its build"
+        );
+    }
 
     let (_, body) = call(
         &state,
