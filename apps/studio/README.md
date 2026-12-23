@@ -40,11 +40,11 @@ Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (n
 - The live socket is authorized at the upgrade (same origin, live session, allowed account, owned project) and rechecked at most once a minute while it is used; a dead session, a removed account or a deleted project makes the room stop hearing and telling it. Presence carries the server's display name, never a client claim. Closing the socket is best-effort on some runtimes — the mark, not the close frame, is the real cut.
 - `POST /mcp` takes an `Authorization: Bearer` token Outer issued for `<studio origin>/mcp`, verifies it with `GET {outer}/oauth/account`, and remembers a good answer at most 60 s (bad answers never, Outer down or 5xx is 503, never a sign-out). One endpoint serves all of the caller's projects; someone else's project answers like an unknown one.
 - The room never trusts a client update: it applies to the live document, checks an allowlist (root keys, canvas keys, manifest-shaped entries, plain `Y.Text` files), and undoes + refuses anything else.
-- Budgets: per connection 30 updates/s sustained (burst 100), per project 64 tokens/s shared; over budget closes only the offender. MCP calls draw from the same budget and are capped per account at 120/min.
+- Budgets: per connection 30 updates/s sustained (burst 100), per project 64 tokens/s shared; over budget closes only the offender. MCP calls draw from the same budget and are capped per account at 600/min.
 
 ## Accepted limits
 
-2,000 files / 16 MB total / 256 KB per file; one message or update 512 KB (wire frames 1 MB); 200 canvas ops per agent call; 30 updates/s sustained per connection (burst 100); 500 unsent events per slow connection; 300 connections per project and 30 per account; 100 projects per account (one atomic insert, so concurrent creates cannot pass it together); 120 MCP calls/min per account; 30 refused tokens/min per client address. Past 16 MB the room refuses instead of growing. Character merges are the known CRDT limit (concurrent replacements of one value keep both inserts).
+2,000 files / 16 MB total / 256 KB per file; one message or update 512 KB (wire frames 1 MB); 200 canvas ops per agent call; 30 updates/s sustained per connection (burst 100); 500 unsent events per slow connection; 300 connections per project and 30 per account; 100 projects per account (one atomic insert, so concurrent creates cannot pass it together); 600 MCP calls/min per account; 30 refused tokens/min per client address. Past 16 MB the room refuses instead of growing. Character merges are the known CRDT limit (concurrent replacements of one value keep both inserts).
 
 ## REQUIRED before real users
 

@@ -66,7 +66,7 @@ export const POST = defineHandler(async (context) => {
     return unauthorized(origin);
   }
 
-  // Per account, 120 calls a minute, counted in the limits room's own
+  // Per account, 600 calls a minute, counted in the limits room's own
   // storage — never in worker memory that an eviction wipes.
   const limits = getRoom("/studio/live/[project]", { params: { project: MCP_LIMITS_ROOM } });
   const address = await hashAddress(clientAddress(req));

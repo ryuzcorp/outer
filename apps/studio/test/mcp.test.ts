@@ -12,9 +12,58 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "vite-plus/test";
 import { createTestApp } from "void/testing";
 
 import { clearTokenCache, clientAddress } from "../server/mcp-auth.ts";
+import type { DurableStorage, StoredValue } from "../server/live/durable.ts";
+import type { RoomActionContext } from "../server/live/room-actions.ts";
+import { mcpTake } from "../server/live/room-actions.ts";
 import { buildApp } from "./serve.ts";
 import { startFakeOuter } from "./fake-outer.ts";
 import type { FakeOuter } from "./fake-outer.ts";
+
+test("an account holds 600 MCP calls a minute, then waits", async () => {
+  const data = new Map<string, StoredValue>();
+
+  const storage: DurableStorage = {
+    delete: (key) => {
+      data.delete(key);
+
+      return Promise.resolve(true);
+    },
+    get: (key) => Promise.resolve(data.get(key)),
+    list: ({ prefix }) =>
+      Promise.resolve(new Map([...data].filter(([key]) => key.startsWith(prefix)))),
+    put: (key, value) => {
+      data.set(key, value);
+
+      return Promise.resolve();
+    },
+  };
+
+  const ctx: RoomActionContext = {
+    params: { project: "limits" },
+    room: {
+      getConnection: (_id: string) => {
+        // The call budget below never looks a connection up.
+      },
+      getConnections: () => [],
+    },
+    storage,
+  };
+
+  for (let index = 0; index < 600; index += 1) {
+    // eslint-disable-next-line no-await-in-loop -- the minute fills one call at a time, in order.
+    const taken = await mcpTake(ctx, "acct-1");
+
+    expect(taken.ok).toBe(true);
+  }
+
+  const capped = await mcpTake(ctx, "acct-1");
+
+  expect(capped.ok).toBe(false);
+
+  const other = await mcpTake(ctx, "acct-2");
+
+  expect(other.ok).toBe(true);
+});
 
 const root = path.join(import.meta.dirname, "..");
 

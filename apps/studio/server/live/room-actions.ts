@@ -162,8 +162,10 @@ export const destroy = async (ctx: RoomActionContext): Promise<{ destroyed: bool
 };
 
 /**
- * Take one MCP call from an account's minute: at most 120, in this
+ * Take one MCP call from an account's minute: at most 600, in this
  * room's own storage, never in worker memory that an eviction wipes.
+ * A fast agent makes several calls a second; the per-project update
+ * budget still protects the room.
  */
 export const mcpTake = async (
   ctx: RoomActionContext,
@@ -182,7 +184,7 @@ export const mcpTake = async (
   const stale = windows.filter((key) => key !== current);
   await Promise.all(stale.map((key) => keys.delete(key)));
 
-  if (count >= 120) {
+  if (count >= 600) {
     return { ok: false };
   }
 
