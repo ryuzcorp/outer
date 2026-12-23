@@ -1,6 +1,7 @@
 import {
   AGENT_ORIGIN,
   LOCAL_ORIGIN,
+  applyCanvasOps,
   applyTextEdits,
   decodeCaret,
   decodeUpdate,
@@ -12,8 +13,8 @@ import {
   filesOf,
   readFiles,
 } from "./doc.ts";
+import type { CanvasOp, TransactionOrigin } from "./doc.ts";
 import type { Selection, TextEdit } from "./types.ts";
-import type { TransactionOrigin } from "./doc.ts";
 /**
  * The browser side of a live project, with no framework: one `Y.Doc` per
  * project, standard Yjs sync (state vectors and updates) over the existing
@@ -64,6 +65,8 @@ export interface ClientEvents {
    * without ever disconnecting us.
    */
   readonly onError?: (reason: string) => void;
+  /** The socket moved: the editor shows a line only while it is down. */
+  readonly onStatus?: (status: ClientStatus) => void;
 }
 
 /** Test seam: override the reconnect delay (production uses backoff). */
@@ -101,6 +104,10 @@ const hashText = (text: string): number => {
 
 /** The coded form of an empty update: nothing to send. */
 const EMPTY_UPDATE = "AAA=";
+
+/** True when two state vectors name the same structs. */
+const vectorsEqual = (left: Uint8Array, right: Uint8Array): boolean =>
+  left.length === right.length && left.every((byte, index) => byte === right[index]);
 
 export class StudioClient {
   /** The shared document. Local edits land here first, at once. */
@@ -218,6 +225,16 @@ export class StudioClient {
     this.heartbeatTimer = undefined;
     this.socket?.close();
     this.socket = null;
+    this.setStatus("closed");
+  }
+
+  /** Tell the editor the socket moved; a throwing listener must not break sync. */
+  private setStatus(status: ClientStatus): void {
+    try {
+      this.events.onStatus?.(status);
+    } catch (error) {
+      reportLiveError(error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   /** Offer screenshots to MCP: `provide` renders the canvas as a PNG data URL. */
@@ -246,6 +263,58 @@ export class StudioClient {
     }
 
     return Promise.resolve({ version: this.version });
+  }
+
+  /** Whether the person has anything to undo or redo right now. */
+  canUndo(): boolean {
+    return this.localUndo.canUndo();
+  }
+
+  canRedo(): boolean {
+    return this.localUndo.canRedo();
+  }
+
+  /** Whether the agent has done anything undoable since this tab opened. */
+  canUndoAgent(): boolean {
+    return this.agentUndo.canUndo();
+  }
+
+  /**
+   * Start a drag: the moves that follow stay one undo step, apart from
+   * whatever the person typed just before grabbing the artboard.
+   */
+  beginDrag(): void {
+    this.localUndo.stopCapturing();
+  }
+
+  /**
+   * Send canvas ops against the current document: moves, resizes, adds.
+   * Validates first and applies in one transaction; a refusal changes
+   * nothing and names why. The caller throttles drags to ~20/s; every
+   * call inside one drag merges into a single undo step.
+   */
+  submitCanvasOps(ops: readonly CanvasOp[]): string | null {
+    if (ops.length === 0) {
+      return null;
+    }
+
+    let problem: string | null = null;
+    const before = Y.encodeStateVector(this.doc);
+
+    this.doc.transact(() => {
+      problem = applyCanvasOps(this.doc, ops, this.origin);
+    }, this.origin);
+
+    if (problem === null) {
+      this.flush();
+    } else if (!vectorsEqual(before, Y.encodeStateVector(this.doc))) {
+      // Backstop: validation runs before anything is applied, so a
+      // refusal that still mutated the document is a validation bug.
+      // Roll that step back instead of leaving a broken doc behind.
+      this.localUndo.undo();
+    }
+
+    return problem;
   }
 
   /** Undo the person's last change; false when there is nothing to undo. */
@@ -306,6 +375,7 @@ export class StudioClient {
     const socket = new WebSocket(`${this.url}/${this.project}`);
 
     this.socket = socket;
+    this.setStatus(this.attempt === 0 ? "connecting" : "retrying");
 
     socket.addEventListener("open", () => {
       this.attempt = 0;
@@ -314,6 +384,7 @@ export class StudioClient {
       this.sendPresence();
       this.flush();
       this.beat();
+      this.setStatus("open");
     });
 
     socket.addEventListener("message", (event) => {
@@ -346,6 +417,7 @@ export class StudioClient {
       if (this.wanted) {
         const delay = this.retryDelay(this.attempt);
         this.attempt += 1;
+        this.setStatus("retrying");
         setTimeout(() => this.open(), delay);
       }
     });
