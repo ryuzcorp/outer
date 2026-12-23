@@ -382,6 +382,7 @@ const shell = stylex.create({
     insetInlineEnd: 0,
     zIndex: 30,
     display: "none",
+    // eslint-disable-next-line coatx/no-hardcoded-color -- photographic dim veil, identical in both themes; no coatx token names this constant
     backgroundColor: "rgba(0, 0, 0, 0.5)",
     borderWidth: 0,
     padding: 0,

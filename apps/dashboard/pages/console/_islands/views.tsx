@@ -111,6 +111,7 @@ const v = stylex.create({
   // --- modal overlay ------------------------------------------------------
   overlay: {
     alignItems: "center",
+    // eslint-disable-next-line coatx/no-hardcoded-color -- photographic dim veil, identical in both themes; no coatx token names this constant
     backgroundColor: "rgba(0, 0, 0, 0.5)",
     display: "flex",
     inset: 0,
@@ -3975,6 +3976,7 @@ function ModerationStatsCard({
                 ] as const
               ).map(([label, r]) => (
                 <StatCell
+                  key={label}
                   label={label}
                   value={r.of === 0 ? "—" : `${r.pct.toFixed(1)}% (${r.met}/${r.of})`}
                   title={

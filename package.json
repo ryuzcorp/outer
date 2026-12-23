@@ -16,6 +16,7 @@
     "dev:dashboard": "vp -C apps/dashboard run dev"
   },
   "devDependencies": {
+    "coatx": "^0.1.0-beta.5",
     "ilha": "catalog:",
     "ultracite": "8.3.2",
     "vite-plus": "catalog:"

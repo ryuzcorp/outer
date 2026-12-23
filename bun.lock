@@ -5,6 +5,7 @@
     "": {
       "name": "outer-web",
       "devDependencies": {
+        "coatx": "^0.1.0-beta.5",
         "ilha": "catalog:",
         "ultracite": "8.3.2",
         "vite-plus": "catalog:",
@@ -19,7 +20,7 @@
         "@ilha/ui-sdk": "catalog:",
         "@stylexjs/stylex": "catalog:",
         "@ui-sdk/core": "catalog:",
-        "coatx": "catalog:",
+        "coatx": "^0.1.0-beta.5",
         "ilha": "catalog:",
         "lucide": "catalog:",
       },
@@ -1237,7 +1238,7 @@
 
     "clsx": ["clsx@2.1.1", "", {}, "sha512-eYm0QWBtUrBWZWG0d386OGAw16Z995PiOVo2B7bjWSbHedGl5e0ZWaq65kOGgUSNesEIDkB9ISbTg/JK9dhCZA=="],
 
-    "coatx": ["coatx@0.1.0-beta.4", "", { "dependencies": { "@stylexjs/stylex": "^0.19.2" } }, "sha512-nlesXj+I5AX2zfx/ggC/gw/P3IhCXqXjikhKixpjCVLAdqESxH6G961ueT1LYxSpxmd6u09eG+0BcJj1URPTkQ=="],
+    "coatx": ["coatx@0.1.0-beta.5", "", { "dependencies": { "@stylexjs/stylex": "^0.19.2" } }, "sha512-5GYJytqa7HJzaWD3tLb7e4pvBCA3y9cn7AZ5a6TmYMvvfhIH9qfWmlkz402pQ7ixSHWlWnLtchB3o2QORtszag=="],
 
     "collapse-white-space": ["collapse-white-space@2.1.0", "", {}, "sha512-loKTxY1zCOuG4j9f6EPnuyyYkf58RnhhWTvRoZEokgB+WbdXehfjFviyOVYkqzEWz1Q5kRiZdBYS5SwxbQYwzw=="],
 

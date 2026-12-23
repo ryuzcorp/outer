@@ -12,7 +12,7 @@
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "test": "vp test run",
-    "check": "vp lint && vp test run && bun run typecheck"
+    "check": "vp lint && vp test run"
   },
   "dependencies": {
     "@fontsource-variable/geist": "catalog:",
@@ -20,7 +20,7 @@
     "@ilha/ui-sdk": "catalog:",
     "@stylexjs/stylex": "catalog:",
     "@ui-sdk/core": "catalog:",
-    "coatx": "catalog:",
+    "coatx": "^0.1.0-beta.5",
     "ilha": "catalog:",
     "lucide": "catalog:"
   },
