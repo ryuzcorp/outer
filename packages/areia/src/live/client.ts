@@ -54,8 +54,8 @@ export interface PresenceView {
 export interface ClientEvents {
   /** Fresh changes from someone else, with the files they touched. */
   readonly onRemote?: (files: readonly string[]) => void;
-  /** A full state arrived (a join): replace local caches. */
-  readonly onResync?: (files: ReadonlyMap<string, string>) => void;
+  /** A versioned update landed (join checkpoint or broadcast). */
+  readonly onVersion?: (version: number) => void;
   /** Who is present and what they select, carets resolved locally. */
   readonly onPresence?: (entries: readonly PresenceView[]) => void;
   /**
@@ -129,6 +129,8 @@ export class StudioClient {
    * verbatim, even when the vectors match.
    */
   private lastSent: string | null = null;
+  /** True while applying the echo of our own send: not a remote change. */
+  private echoing = false;
   /** Local edits made while the socket is down. Flushed on reconnect. */
   private dirtyWhileDown = false;
   private version = 0;
@@ -187,6 +189,22 @@ export class StudioClient {
   /** The current files, for rendering. */
   get view(): ReadonlyMap<string, string> {
     return new Map(Object.entries(readFiles(this.doc)));
+  }
+
+  /**
+   * What the canvas shows: current text, or the last text that compiled
+   * when the merged source stopped parsing. The person always edits the
+   * current text; the canvas never flashes a broken build.
+   */
+  renderFiles(): Map<string, string> {
+    const out = new Map<string, string>();
+
+    for (const [path, text] of filesOf(this.doc)) {
+      const current = text.toString();
+      out.set(path, this.bad.has(path) ? (this.good.get(path) ?? current) : current);
+    }
+
+    return out;
   }
 
   /** The canvas as `studio.json`, for rendering. */
@@ -436,23 +454,7 @@ export class StudioClient {
       }
 
       case "sync.update": {
-        // The room echoes every adopted update back to its author: the echo
-        // is the acknowledgement, so a matching echo confirms the send.
-        if (message.update === this.lastSent) {
-          this.lastSent = null;
-        }
-
-        // The version lands before the update applies: the document's
-        // update event fires synchronously inside applyUpdate, and its
-        // listeners (arrivals, presence) read the version of this update.
-        if (message.version !== undefined && message.version > this.version) {
-          this.version = message.version;
-        }
-
-        // Origins the sender tagged survive the room: agent updates apply
-        // under the agent origin so the agent UndoManager tracks them.
-        Y.applyUpdate(this.doc, decodeUpdate(message.update), message.origin ?? null);
-
+        this.onUpdate(message.update, message.version, message.origin ?? null);
         break;
       }
 
@@ -500,6 +502,46 @@ export class StudioClient {
     }
   }
 
+  /**
+   * One adopted update: version first, then the document. The room echoes
+   * every adopted update back to its author, and the echo arrives silently
+   * instead of reloading and reshooting the editor's own edit.
+   */
+  private onUpdate(update: string, version: number | undefined, origin: string | null): void {
+    // The echo is the acknowledgement, so a matching echo confirms the
+    // send and arrives silently: the editor already applied these changes.
+    const echo = update === this.lastSent;
+
+    if (echo) {
+      this.lastSent = null;
+    }
+
+    // The version lands before the update applies: the document's update
+    // event fires synchronously inside applyUpdate, and its listeners
+    // (arrivals, presence) read the version of this update.
+    if (version !== undefined && version > this.version) {
+      this.version = version;
+
+      if (!echo) {
+        try {
+          this.events.onVersion?.(version);
+        } catch (error) {
+          reportLiveError(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+    }
+
+    // Origins the sender tagged survive the room: agent updates apply
+    // under the agent origin so the agent UndoManager tracks them.
+    this.echoing = echo;
+
+    try {
+      Y.applyUpdate(this.doc, decodeUpdate(update), origin);
+    } finally {
+      this.echoing = false;
+    }
+  }
+
   private afterUpdate(_update: Uint8Array, origin: TransactionOrigin): void {
     const changed: string[] = [];
     const files = filesOf(this.doc);
@@ -522,9 +564,13 @@ export class StudioClient {
 
     this.refreshGuard(changed);
 
-    // Our own keystrokes and our own undos are not remote; everything
-    // else (agent edits, other people) is.
-    const local = origin === this.origin || origin === this.localUndo || origin === this.agentUndo;
+    // Our own keystrokes, our own undos and the echo of our own sends are
+    // not remote; everything else (agent edits, other people) is.
+    const local =
+      this.echoing ||
+      origin === this.origin ||
+      origin === this.localUndo ||
+      origin === this.agentUndo;
 
     if (!local && changed.length > 0) {
       try {

@@ -1,22 +1,22 @@
 /**
- * Outer Studio proof: thirty isolated artboards on an infinite canvas.
+ * Outer Studio: an infinite canvas over one live `Y.Doc` per project.
  *
- * One browser tab shows them all; only the artboards in use run live, the
- * rest are bitmaps. Project code runs in sandboxed frames and reaches the
- * editor only through the typed protocol. The fixture loads through the
- * contract interface: files plus a manifest in, `Change` out.
- *
- * State flows per artboard (see cards.ts): the studio keeps a plain record
- * per board plus the mounted card's handles, the canvas subscribes only to
- * the visible id list, and each card reads its own atoms. Nothing in render
- * reads a shared map, so one picture re-renders one card.
+ * One browser tab shows every artboard; only the artboards in use run
+ * live, the rest are bitmaps. Project code runs in sandboxed frames and
+ * reaches the editor only through the typed protocol. The document is the
+ * only state: local edits go through the client, remote updates arrive
+ * through its events, and only the artboards that depend on a changed
+ * file reload or reshoot. Pan, zoom, selection and open editors never
+ * move for a remote update.
  */
 
 import * as stylex from "@stylexjs/stylex";
 import type { CompiledProject } from "areia/compiler";
+import type { CanvasOp, Selection as LiveSelection, TextEdit } from "areia/live";
+import type { ProjectFiles } from "areia/project";
 import { findText, writeStyle, writeText } from "areia/source";
 import { liveIds } from "areia/stage";
-import type { Artboard, Change, TextEdit } from "areia/stage";
+import type { Artboard } from "areia/stage";
 import { colors } from "coatx/tokens.stylex";
 import { atom, untrack, watch } from "ilha";
 
@@ -33,7 +33,6 @@ import { RightPanel } from "./panel.tsx";
 import { ArtboardShotError } from "./shot-error.ts";
 import { SnapshotQueue } from "./snapshot-queue.ts";
 import { useStudio } from "./store.ts";
-import type { StudioState } from "./store.ts";
 
 /** A component that renders nothing: Transport only reads the composition's size and timing. */
 const NullView = (): null => null;
@@ -113,6 +112,25 @@ const splitMark = (
       ?.elements.findIndex((entry) => entry.start === start) ?? -1;
 
   return Number.isNaN(start) || index === -1 ? null : { file, index };
+};
+
+/** Which files differ between two snapshots: what an undo step touched. */
+const filesChanged = (before: ProjectFiles, after: ProjectFiles): string[] => {
+  const out: string[] = [];
+
+  for (const [path, content] of after) {
+    if (!before.has(path) || String(before.get(path)) !== String(content)) {
+      out.push(path);
+    }
+  }
+
+  for (const path of before.keys()) {
+    if (!after.has(path)) {
+      out.push(path);
+    }
+  }
+
+  return out;
 };
 
 /** World-unit gap between a board and the viewport (0 when overlapping). */
@@ -201,10 +219,15 @@ const pictureOf = (bitmap: ImageBitmap): HTMLCanvasElement => {
   return canvas;
 };
 
-interface UndoEntry {
-  readonly label: string;
-  readonly edits: readonly TextEdit[];
-}
+type LiveElement = NonNullable<LiveSelection>["element"];
+
+const elementsEqual = (left: LiveElement, right: LiveElement): boolean => {
+  if (left === undefined || right === undefined) {
+    return left === undefined && right === undefined;
+  }
+
+  return left.file === right.file && left.offset === right.offset;
+};
 
 /** Plain studio box: everything the render cycle must not subscribe to. */
 interface StudioBox {
@@ -222,20 +245,27 @@ interface StudioBox {
   zoomTimer: number;
   readonly cards: CardStore;
   actions: StudioActions | null;
+  epoch: number;
+  sentSelection: LiveSelection;
+  shotWorker: Worker | null;
+  shotQueue: Promise<void>;
+  readonly dragSend: { last: number; timer: number; pending: (() => void) | null };
   readonly project: {
     current: {
       assets: ReadonlyMap<string, string>;
       compiled: CompiledProject | null;
     };
   };
-  undo: UndoEntry[];
-  redo: UndoEntry[];
 }
 
 export const Studio = () => {
-  const status = atom("");
-  const report = (message: string): void => status.set(message);
-  const studio = useStudio(report);
+  const studio = useStudio((files) => {
+    const ids = studio.touchedBy(files);
+
+    if (ids.length > 0) {
+      void changed(ids, liveSet());
+    }
+  });
 
   const selectedId = atom<string | null>(null);
   const hoveredRaw = atom<string | null>(null);
@@ -266,14 +296,15 @@ export const Studio = () => {
   const box = atom.lazy<StudioBox>(
     () => ({
       blankAttempts: new Map<string, number>(),
+      dragSend: { last: 0, pending: null, timer: 0 },
       dropped: new Set<string>(),
       /**
-       * The revision each artboard must show. An edit sets it for every
-       * board it touches; the pump reshoots anything older until the stored
-       * picture carries exactly this revision, then the entry is dropped.
-       * The map (not each call path) owns the duty, so no store, drop or
-       * eviction can lose a pending update: the loop invariant re-takes any
-       * picture older than its need.
+       * The content generation each artboard must show. An edit sets it for
+       * every board it touches; the pump reshoots anything older until the
+       * stored picture carries exactly this generation, then the entry is
+       * dropped. The map (not each call path) owns the duty, so no store,
+       * drop or eviction can lose a pending update: the loop invariant
+       * re-takes any picture older than its need.
        */
       needRev: new Map<string, number>(),
       stale: new Set<string>(),
@@ -289,14 +320,16 @@ export const Studio = () => {
       /** One record of atoms per artboard: the cards' own state. */
       cards: createCardStore(),
       actions: null,
+      epoch: 0,
+      sentSelection: null,
+      shotWorker: null,
+      shotQueue: Promise.resolve(),
       project: {
         current: {
           assets: new Map<string, string>(),
           compiled: null,
         },
       },
-      undo: [],
-      redo: [],
     }),
     { snapshot: false },
   );
@@ -345,18 +378,18 @@ export const Studio = () => {
 
   const syncLive = (): void => {
     const wanted = wantedLive();
-    let changed = false;
+    let changedLive = false;
 
     for (const [id, value] of cards().values) {
       const want = wanted.has(id);
 
       if (value.live !== want) {
-        changed = true;
+        changedLive = true;
         writeCard(cards(), id, { live: want });
       }
     }
 
-    if (changed) {
+    if (changedLive) {
       pump();
     }
   };
@@ -372,7 +405,7 @@ export const Studio = () => {
 
     const job = {
       artboard: board,
-      assets: studio.assets(state.files),
+      assets: studio.assets(state.shown),
       compiled: state.compiled,
       time: timeOf(id),
     };
@@ -396,154 +429,26 @@ export const Studio = () => {
         const message = error instanceof Error ? error.message : String(error);
 
         writeCard(cards(), id, { dead: message });
-        report(message);
       }
     })();
   };
 
-  const artboardsOf = (change: Change): string[] => {
-    const files = new Set([
-      ...change.edits.map((edit) => edit.file),
-      ...Object.keys(change.create ?? {}),
-      ...(change.remove ?? []),
-    ]);
-
-    const boards = studio.state().manifest.artboards;
-
-    const shared = [...files].some((file) => !boards.some((board) => board.file === file));
-
-    return boards.filter((board) => shared || files.has(board.file)).map((board) => board.id);
-  };
-
-  /** Affected artboards currently in view: only these stay live or pinned. */
-  const nearIds = (ids: readonly string[]): string[] => {
-    const seen = new Set(box().visibleIds);
-
-    return ids.filter((id) => seen.has(id));
-  };
-
-  /** The inverse edits restoring the pre-change file contents, if simple. */
-  const snapshotInverse = (change: Change): UndoEntry | null => {
-    try {
-      if (change.create || change.remove) {
-        return null;
-      }
-
-      const { files } = studio.state();
-
-      const edits = change.edits.map((edit) => {
-        const content = files.get(edit.file);
-
-        if (content === undefined || content instanceof Uint8Array) {
-          throw new TypeError(`cannot undo a binary file ${edit.file}`);
-        }
-
-        return {
-          end: edit.start + edit.insert.length,
-          file: edit.file,
-          insert: content.slice(edit.start, edit.end),
-          start: edit.start,
-        };
-      });
-
-      return { edits, label: change.author };
-    } catch {
-      return null;
-    }
-  };
-
   /**
-   * Send a change, reload what it touched. Records the inverse for undo (or
-   * redo, when this change is itself an undo). Never rejects.
+   * Content changed for `ids` (a local edit, an undo step, or a remote
+   * arrival the store already holds): live frames that were already up
+   * reload in place, and idle boards in view drop their bitmap so the next
+   * pump reshoots them first. Boards far off-screen only lose their picture
+   * and stay dropped until they come near. View, selection and open
+   * editors are untouched throughout.
    */
-  const commitChange = async (
-    change: Change,
-    apply: (change: Change) => Promise<boolean>,
-    pushTo: "undo" | "redo",
-  ): Promise<boolean> => {
-    const ids = nearIds(artboardsOf(change));
-    const wasLive = liveSet();
-    const inverse = snapshotInverse(change);
-    editing.set(new Set([...editing(), ...ids]));
-    const ok = await apply(change);
-
-    if (ok) {
-      recent.set([...ids, ...recent().filter((entry) => !ids.includes(entry))].slice(0, 10));
-
-      if (pushTo === "undo") {
-        if (inverse) {
-          box().undo.push(inverse);
-        }
-
-        box().redo = [];
-      } else if (inverse) {
-        box().redo.push(inverse);
-      }
-    }
-
-    editing.set(new Set());
-    syncLive();
-
-    if (ok) {
-      await afterEdit(change, wasLive);
-    }
-
-    return ok;
-  };
-
-  /** Send an edit, reload what it touched. Never rejects. */
-  const applyEdit = (change: Change): Promise<boolean> =>
-    commitChange(change, (next) => studio.edit(next), "undo");
-
-  const undo = (): Promise<boolean> => {
-    const entry = box().undo.pop();
-
-    if (!entry) {
-      return Promise.resolve(false);
-    }
-
-    const change: Change = {
-      author: "undo",
-      base: studio.state().revision,
-      edits: [...entry.edits],
-      id: crypto.randomUUID(),
-    };
-
-    return commitChange(change, (next) => studio.edit(next), "redo");
-  };
-
-  const redo = (): Promise<boolean> => {
-    const entry = box().redo.pop();
-
-    if (!entry) {
-      return Promise.resolve(false);
-    }
-
-    const change: Change = {
-      author: "redo",
-      base: studio.state().revision,
-      edits: [...entry.edits],
-      id: crypto.randomUUID(),
-    };
-
-    return commitChange(change, (next) => studio.edit(next), "undo");
-  };
-
-  /**
-   * After a change lands: live frames that were already up reload in place
-   * (fresh mounts boot straight into the new build, so only those reload),
-   * and idle boards in view drop their bitmap so the next pump reshoots
-   * them first. Boards far off-screen only lose their picture and stay
-   * dropped until they come near again. Waits for the live reloads, so the
-   * edit is on pixels before the board is released.
-   */
-  const afterEdit = async (change: Change, wasLive: ReadonlySet<string>): Promise<void> => {
+  const changed = async (ids: readonly string[], wasLive: ReadonlySet<string>): Promise<void> => {
+    box().epoch += 1;
+    const { epoch } = box();
     const jobs: Promise<void>[] = [];
     const seen = new Set(box().visibleIds);
-    const { revision } = studio.state();
     const live = liveSet();
 
-    for (const id of artboardsOf(change)) {
+    for (const id of ids) {
       const value = cards().values.get(id);
 
       // A faulted board gets a second chance with the new build: the edit
@@ -554,9 +459,9 @@ export const Studio = () => {
         box().snapshots.forget(id);
       }
 
-      // The board must show this revision from here on: the pump reshoots
+      // The board must show this generation from here on: the pump reshoots
       // anything older until equal, and the entry clears when it lands.
-      box().needRev.set(id, revision);
+      box().needRev.set(id, epoch);
 
       if (live.has(id)) {
         if (wasLive.has(id)) {
@@ -609,13 +514,13 @@ export const Studio = () => {
    * The board's viewport gap when it needs a picture now, else null. A
    * softer picture stays on screen until the sharper one is ready: the
    * board only reshoots when its bitmap is below the current step, or
-   * older than the revision it must show (see needRev): anything older is
+   * older than the generation it must show (see needRev): anything older is
    * retaken until equal, so no path can leave stale pixels.
    */
   const gapIfDue = (
     board: Artboard,
     shot: { rev: number; scale: number } | null,
-    needRev: number | undefined,
+    need: number | undefined,
     inView: boolean,
   ): number | null => {
     const value = cards().values.get(board.id);
@@ -628,10 +533,7 @@ export const Studio = () => {
 
     // Compared with the scale this board would really be taken at: asking
     // for more than that would photograph it again forever.
-    if (
-      (shot?.scale ?? -1) >= targetScale(gap) &&
-      (needRev === undefined || shot?.rev === needRev)
-    ) {
+    if ((shot?.scale ?? -1) >= targetScale(gap) && (need === undefined || shot?.rev === need)) {
       return null;
     }
 
@@ -647,13 +549,13 @@ export const Studio = () => {
   };
 
   /** Pick the unshot board nearest the viewport: visible first, then near,
-   * then far when idle. Boards dropped as far-off-screen stay dropped until
-   * the viewport comes near. Coverage always beats sharpening: an
-   * unpictured board wins over a softer picture at any gap, so a slow
-   * multi-megapixel upgrade can never starve a board with no picture while
-   * the gate only needs any picture.
+   * then far when idle. Coverage always beats sharpening: an unpictured
+   * board wins over a softer picture at any gap, so a slow multi-megapixel
+   * upgrade can never starve a board with no picture while the gate only
+   * needs any picture.
    */
-  const pickNext = (state: StudioState): { board: Artboard; scale: number } | null => {
+  const pickNext = (): { board: Artboard; scale: number } | null => {
+    const state = studio.state();
     let next: Artboard | null = null;
     let nextGap = Infinity;
     let nextSoft: Artboard | null = null;
@@ -711,14 +613,14 @@ export const Studio = () => {
         return;
       }
 
-      const next = pickNext(state);
+      const next = pickNext();
 
       if (!next) {
         return;
       }
 
       box().snapping.add(next.board.id);
-      void shootOne(next.board, next.scale, state);
+      void shootOne(next.board, next.scale, box().epoch);
     }
   };
 
@@ -728,7 +630,9 @@ export const Studio = () => {
   box().snapshots.onFree = pump;
 
   /** One picture through the pool, then the next free frame's pick. */
-  const shootOne = async (board: Artboard, scale: number, state: StudioState): Promise<void> => {
+  const shootOne = async (board: Artboard, scale: number, epoch: number): Promise<void> => {
+    const state = studio.state();
+
     if (!state.compiled) {
       box().snapping.delete(board.id);
 
@@ -738,9 +642,7 @@ export const Studio = () => {
     // No idle wait, even far off-screen: a shot costs milliseconds on the
     // editor thread (the frame photographs in its own process), and the
     // pump sends visible boards first, so far ones only fill free frames.
-    // Waiting for idle moments here serialized far boards behind two-second
-    // timeouts while the pool sat free. The canvas bench watches pan fps.
-    if (studio.state().revision !== state.revision) {
+    if (box().epoch !== epoch) {
       // An edit landed while this shoot waited its turn: shooting the old
       // build now only burns queue time (its bitmap is discarded below), so
       // skip it. The finally below repumps this board with the newer build.
@@ -751,7 +653,7 @@ export const Studio = () => {
       const bitmap = await box().snapshots.shoot(
         {
           artboard: board,
-          assets: studio.assets(state.files),
+          assets: studio.assets(state.shown),
           compiled: state.compiled,
           time: timeOf(board.id),
         },
@@ -780,7 +682,7 @@ export const Studio = () => {
 
       box().blankAttempts.delete(board.id);
 
-      if (studio.state().revision !== state.revision) {
+      if (box().epoch !== epoch) {
         // An edit landed while the pool worked through its queue: the
         // edit queued a fresh reshoot, so this stale picture must not
         // overwrite it. The finally below repumps with the newer build.
@@ -791,12 +693,12 @@ export const Studio = () => {
 
       if (scale >= (cards().values.get(board.id)?.shot?.scale ?? -1)) {
         writeCard(cards(), board.id, {
-          shot: { canvas: pictureOf(bitmap), rev: state.revision, scale },
+          shot: { canvas: pictureOf(bitmap), rev: epoch, scale },
         });
         box().stale.delete(board.id);
 
-        if (box().needRev.get(board.id) === state.revision) {
-          // The duty is fulfilled: the picture carries the needed revision.
+        if (box().needRev.get(board.id) === epoch) {
+          // The duty is fulfilled: the picture carries the needed generation.
           box().needRev.delete(board.id);
         }
       } else {
@@ -817,7 +719,7 @@ export const Studio = () => {
         error.message !== "superseded" &&
         !box().snapshots.closed
       ) {
-        report(error.message);
+        writeCard(cards(), board.id, { dead: error.message });
       }
     } finally {
       box().snapping.delete(board.id);
@@ -896,6 +798,25 @@ export const Studio = () => {
     cancelAnimationFrame(box().playHandle);
   };
 
+  const sendPresence = (id: string | null): void => {
+    if (id === null) {
+      box().sentSelection = null;
+      studio.select(null);
+
+      return;
+    }
+
+    const element = resolveSelection(studio.state().outline, selection());
+
+    const next: LiveSelection =
+      element === null
+        ? { artboard: id }
+        : { artboard: id, element: { file: element.file, offset: element.source.start } };
+
+    box().sentSelection = next;
+    studio.select(next);
+  };
+
   const select = (id: string | null): void => {
     const prev = selectedId();
 
@@ -918,6 +839,7 @@ export const Studio = () => {
       playTime.set(timeOf(id));
     }
 
+    sendPresence(id);
     syncLive();
   };
 
@@ -935,19 +857,22 @@ export const Studio = () => {
 
       if (!found || !hit.mark) {
         selection.set(null);
+        sendPresence(id);
 
         return;
       }
 
       selection.set({ copy: hit.copy, file: found.file, index: found.index });
+      sendPresence(id);
 
       const measured = await host.measure(hit.mark, hit.copy);
 
-      if (measured) {
-        writeCard(cards(), id, { box: measured });
+      if (measured.box) {
+        writeCard(cards(), id, { box: measured.box });
       }
-    } catch (error) {
-      report(error instanceof Error ? error.message : String(error));
+    } catch {
+      // A failed pick leaves the selection alone: the frame will answer
+      // the next one, and nothing about a missed click reaches the header.
     }
   };
 
@@ -982,12 +907,6 @@ export const Studio = () => {
       const text = element && findText(files, element.file, element.source.start);
 
       if (!text || text.locked !== undefined) {
-        report(
-          text
-            ? `This text cannot be edited here: it ${text.locked}`
-            : "This text cannot be edited here.",
-        );
-
         return;
       }
 
@@ -998,29 +917,29 @@ export const Studio = () => {
       // committed string lands as a normal edit and reloads the frame. The
       // draft carries its own locator, so the commit never depends on the
       // panel selection surviving the typing.
-      const frameBox = await host.measure(hit.mark, hit.copy);
+      const measured = await host.measure(hit.mark, hit.copy);
 
-      if (!frameBox) {
-        report("This text cannot be edited here.");
-
+      if (!measured.box) {
         return;
       }
 
       selection.set({ copy: hit.copy, file: found.file, index: found.index });
-      status.set("");
+      sendPresence(id);
       editing.set(new Set([...editing(), id]));
       writeCard(cards(), id, {
         text: {
-          box: frameBox,
+          box: measured.box,
           copy: hit.copy,
           file: found.file,
           index: found.index,
+          style: measured.style,
           value: text.value,
         },
       });
       syncLive();
-    } catch (error) {
-      report(error instanceof Error ? error.message : String(error));
+    } catch {
+      // A failed open leaves no draft: the next double-click retries, and
+      // nothing about it reaches the header.
     }
   };
 
@@ -1044,6 +963,9 @@ export const Studio = () => {
     editing.set(new Set([...editing()].filter((entry) => entry !== id)));
   };
 
+  /** One replacement of the element's current range: the person's typed
+   * text wins over whatever an agent wrote underneath, as a single edit
+   * one undo step reverses. */
   const editText = (value: string, at: Selection | null): void => {
     const state = studio.state();
     const element = resolveSelection(state.outline, at);
@@ -1063,17 +985,12 @@ export const Studio = () => {
       const edit = diffEdit(file, String(state.files.get(file)), source);
 
       if (edit) {
-        const change: Change = {
-          author: "editor",
-          base: state.revision,
-          edits: [edit],
-          id: crypto.randomUUID(),
-        };
-
-        void applyEdit(change);
+        studio.text([edit]);
+        void changed(studio.touchedBy([edit.file]), liveSet());
       }
-    } catch (error) {
-      report(error instanceof Error ? error.message : String(error));
+    } catch {
+      // Unparseable sources cannot take an edit: the note already names
+      // the breakage, and undoing the agent restores the element.
     }
   };
 
@@ -1093,18 +1010,108 @@ export const Studio = () => {
       const edit = diffEdit(file, String(state.files.get(file)), after);
 
       if (edit) {
-        const change: Change = {
-          author: "editor",
-          base: state.revision,
-          edits: [edit],
-          id: crypto.randomUUID(),
-        };
-
-        void applyEdit(change);
+        studio.text([edit]);
+        void changed(studio.touchedBy([edit.file]), liveSet());
       }
-    } catch (error) {
-      report(error instanceof Error ? error.message : String(error));
+    } catch {
+      // Unparseable sources cannot take an edit: the note already names
+      // the breakage, and undoing the agent restores the element.
     }
+  };
+
+  /** Send text edits through the document and reshoot what they touched. */
+  const applyText = (edits: readonly TextEdit[]): void => {
+    if (edits.length === 0) {
+      return;
+    }
+
+    studio.text(edits);
+    void changed(studio.touchedBy(edits.map((edit) => edit.file)), liveSet());
+  };
+
+  const undo = (): boolean => {
+    const before = studio.state().files;
+
+    if (!studio.undo()) {
+      return false;
+    }
+
+    void changed(studio.touchedBy(filesChanged(before, studio.state().files)), liveSet());
+
+    return true;
+  };
+
+  const redo = (): boolean => {
+    const before = studio.state().files;
+
+    if (!studio.redo()) {
+      return false;
+    }
+
+    void changed(studio.touchedBy(filesChanged(before, studio.state().files)), liveSet());
+
+    return true;
+  };
+
+  const undoAgent = (): boolean => {
+    const before = studio.state().files;
+
+    if (!studio.undoAgent()) {
+      return false;
+    }
+
+    void changed(studio.touchedBy(filesChanged(before, studio.state().files)), liveSet());
+
+    return true;
+  };
+
+  /** Drags send at most ~20 canvas ops a second; one drag stays one undo
+   * step through the client's capture window. */
+  const flushDrag = (): void => {
+    const send = box().dragSend;
+    window.clearTimeout(send.timer);
+
+    if (send.pending) {
+      send.last = performance.now();
+      const run = send.pending;
+      send.pending = null;
+      run();
+    }
+  };
+
+  const throttledCanvas = (op: CanvasOp): void => {
+    const send = box().dragSend;
+    const now = performance.now();
+
+    if (now - send.last >= 50) {
+      window.clearTimeout(send.timer);
+      send.pending = null;
+      send.last = now;
+      studio.canvas([op]);
+
+      return;
+    }
+
+    send.pending = () => {
+      studio.canvas([op]);
+    };
+
+    window.clearTimeout(send.timer);
+    send.timer = window.setTimeout(
+      () => {
+        send.last = performance.now();
+        const run = send.pending;
+        send.pending = null;
+        run?.();
+      },
+      50 - (now - send.last),
+    );
+  };
+
+  const beginDrag = (): void => {
+    window.clearTimeout(box().dragSend.timer);
+    box().dragSend.pending = null;
+    studio.beginDrag();
   };
 
   const seekSelected = (ms: number): void => {
@@ -1253,11 +1260,6 @@ export const Studio = () => {
     }
   };
 
-  const onDead = (id: string, message: string): void => {
-    writeCard(cards(), id, { dead: message });
-    report(message);
-  };
-
   const onRetired = (id: string): void => {
     writeCard(cards(), id, { retired: true });
   };
@@ -1276,15 +1278,19 @@ export const Studio = () => {
 
   if (!actions) {
     const stable: StudioActions = {
+      beginDrag,
       cancelText,
       commitText,
+      endDrag: flushDrag,
       host: onHost,
       hover: onHover,
-      fail: onDead,
+      fail: (id, message) => {
+        writeCard(cards(), id, { dead: message });
+      },
       mount: (id, handles) => {
         cards().mounted.set(id, handles);
       },
-      move: (id, x, y) => studio.move(id, x, y),
+      move: (id, x, y) => throttledCanvas({ id, op: "move", x, y }),
       noteRender: (id) => {
         const seen = cards().renders.get(id) ?? 0;
         cards().renders.set(id, seen + 1);
@@ -1292,7 +1298,7 @@ export const Studio = () => {
       openText,
       pick,
       redo,
-      resize: (id, width, height) => studio.resize(id, width, height),
+      resize: (id, width, height) => throttledCanvas({ height, id, op: "resize", width }),
       retire: onRetired,
       retry: onRetry,
       seedOf,
@@ -1300,6 +1306,7 @@ export const Studio = () => {
       setPan: (x, y) => pan.set({ x, y }),
       setZoom,
       undo,
+      undoAgent,
       unmount: (id) => {
         cards().mounted.delete(id);
       },
@@ -1313,15 +1320,171 @@ export const Studio = () => {
     actions = stable;
   }
 
+  /**
+   * The canvas as MCP sees it: every pool bitmap at its board's place,
+   * composed and encoded off the main thread. One picture per request,
+   * through one worker, so concurrent calls share the encode.
+   */
+  const shotCanvas = (): Promise<string> => {
+    const run = box().shotQueue.then(() => {
+      const state = studio.state();
+      const boards = new Map(state.manifest.artboards.map((board) => [board.id, board]));
+      const placed: { canvas: HTMLCanvasElement; board: Artboard }[] = [];
+
+      for (const [id, value] of cards().values) {
+        const board = boards.get(id);
+
+        if (board && value.shot) {
+          placed.push({ board, canvas: value.shot.canvas });
+        }
+      }
+
+      if (placed.length === 0) {
+        throw new Error("no pictures yet");
+      }
+
+      let left = Infinity;
+      let top = Infinity;
+      let right = -Infinity;
+      let bottom = -Infinity;
+
+      for (const { board } of placed) {
+        left = Math.min(left, board.x);
+        top = Math.min(top, board.y);
+        right = Math.max(right, board.x + board.width);
+        bottom = Math.max(bottom, board.y + board.height);
+      }
+
+      // One PNG must stay within the room's bounds: cap the long side.
+      const scale = Math.min(1, 2048 / Math.max(1, right - left, bottom - top));
+      const width = Math.max(1, Math.round((right - left) * scale));
+      const height = Math.max(1, Math.round((bottom - top) * scale));
+
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext("2d");
+
+      if (!context) {
+        throw new Error("no 2d context");
+      }
+
+      context.fillStyle = chrome().background;
+      context.fillRect(0, 0, width, height);
+
+      for (const { board, canvas: picture } of placed) {
+        context.drawImage(
+          picture,
+          (board.x - left) * scale,
+          (board.y - top) * scale,
+          board.width * scale,
+          board.height * scale,
+        );
+      }
+
+      let worker = box().shotWorker;
+
+      if (!worker) {
+        worker = new Worker(new URL("shot-worker.ts", import.meta.url), {
+          type: "module",
+        });
+        box().shotWorker = worker;
+      }
+
+      const answer = Promise.withResolvers<string>();
+
+      const onMessage = (event: MessageEvent<{ bytes?: ArrayBuffer }>): void => {
+        if (!(event.data.bytes instanceof ArrayBuffer)) {
+          answer.reject(new Error("the shot worker answered without pixels"));
+
+          return;
+        }
+
+        const bytes = new Uint8Array(event.data.bytes);
+        let binary = "";
+
+        for (let i = 0; i < bytes.length; i += 0x80_00) {
+          binary += String.fromCodePoint(...bytes.subarray(i, i + 0x80_00));
+        }
+
+        answer.resolve(`data:image/png;base64,${btoa(binary)}`);
+      };
+
+      const onError = (): void => {
+        answer.reject(new Error("the shot worker failed"));
+      };
+
+      worker.addEventListener("message", onMessage, { once: true });
+      worker.addEventListener("error", onError, { once: true });
+      worker.postMessage({ canvas }, [canvas]);
+
+      return answer.promise;
+    });
+
+    // Requests share one encode at a time; a failure clears the way for
+    // the next one instead of wedging the queue behind a rejection.
+    box().shotQueue = run.then(
+      () => {},
+      () => {},
+    );
+
+    return run;
+  };
+
   watch.once(({ signal }) => {
-    studio.start();
+    const path = window.location.pathname;
+
+    const project =
+      path === "/" || !path.startsWith("/p/")
+        ? null
+        : (/^\/p\/(?<name>[a-z0-9][a-z0-9-]{0,63})\/?$/u.exec(path)?.groups?.["name"] ?? null);
+
+    studio.start(project);
+    studio.provideShots(shotCanvas);
     select("landing");
+
+    window.addEventListener(
+      "keydown",
+      (event: KeyboardEvent) => {
+        // SAFETY: keydown targets are DOM nodes; a non-element target has no
+        // tag name, fails the field checks below, and is ignored.
+        const target = event.target as HTMLElement | null;
+
+        if (
+          target &&
+          (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+        ) {
+          return;
+        }
+
+        if ((!event.ctrlKey && !event.metaKey) || event.altKey) {
+          return;
+        }
+
+        const key = event.key.toLowerCase();
+
+        if (key === "z") {
+          event.preventDefault();
+
+          if (event.shiftKey) {
+            redo();
+          } else {
+            undo();
+          }
+        } else if (key === "y") {
+          event.preventDefault();
+          redo();
+        }
+      },
+      { signal },
+    );
 
     const media = window.matchMedia(
       "(max-width: 700px), (pointer: coarse) and (max-width: 1100px)",
     );
 
-    const onMedia = (): void => viewOnly.set(media.matches);
+    const onMedia = (): void => {
+      viewOnly.set(media.matches);
+    };
+
     media.addEventListener("change", onMedia);
 
     // Pictures are shot for one pixel ratio: moving the window across
@@ -1344,15 +1507,18 @@ export const Studio = () => {
 
     // SAFETY: __studio is this proof's own test and bench handle, installed here and read from outside the bundle.
     (window as { __studio?: unknown }).__studio = {
-      applyRemote: (change: Change): Promise<boolean> =>
-        commitChange(change, (next) => studio.receive(next), "undo"),
       panTo,
       center,
       dead: (id: string) => cards().values.get(id)?.dead ?? null,
       hosts: box().hosts,
-      move: (id: string, x: number, y: number) => studio.move(id, x, y),
+      move: (id: string, x: number, y: number): boolean =>
+        studio.canvas([{ id, op: "move", x, y }]) === null,
+      canvas: (ops: readonly CanvasOp[]): string | null => studio.canvas(ops),
+      text: (edits: readonly TextEdit[]): void => applyText(edits),
+      note: () => studio.state().note,
+      presence: () => studio.presence(),
       pick,
-      revision: () => studio.state().revision,
+      revision: () => box().epoch,
       select,
       selected: () => ({ element: selection(), id: selectedId() }),
       visible: () => box().visibleIds,
@@ -1377,11 +1543,12 @@ export const Studio = () => {
       state: () => studio.state(),
       undo,
       redo,
+      undoAgent,
       reshot,
       unpicture: (id: string) => {
         writeCard(cards(), id, { shot: null });
       },
-      quiescent: () => pickNext(studio.state()) === null,
+      quiescent: () => pickNext() === null,
       renderCounts,
       resetRenderCounts,
     };
@@ -1390,9 +1557,12 @@ export const Studio = () => {
       media.removeEventListener("change", onMedia);
       dpr.removeEventListener("change", onDpr);
       stopPlay();
+      box().shotWorker?.terminate();
+      box().shotWorker = null;
       box().snapshots.dispose();
       window.clearTimeout(box().hoverTimer);
       window.clearTimeout(box().zoomTimer);
+      window.clearTimeout(box().dragSend.timer);
     });
   });
 
@@ -1422,7 +1592,6 @@ export const Studio = () => {
     if (created) {
       // Writers ran before these records existed (boot selects before the
       // first records), so re-mirror the current sources onto newcomers.
-      // Hovered is cosmetic and unpainted; live membership follows below.
       const selected = selectedId();
 
       for (const [id, value] of cards().values) {
@@ -1435,10 +1604,43 @@ export const Studio = () => {
 
       syncLive();
     }
+
+    // Other people's outlines: every presence entry paints its board,
+    // except our own selection looking back at us.
+    const mine = box().sentSelection;
+    const guests = new Map<string, string>();
+
+    for (const entry of studio.presence()) {
+      const at = entry.selection?.artboard;
+
+      if (at === undefined) {
+        continue;
+      }
+
+      if (
+        mine !== null &&
+        mine.artboard === at &&
+        elementsEqual(mine.element, entry.selection?.element)
+      ) {
+        continue;
+      }
+
+      if (!guests.has(at)) {
+        guests.set(at, entry.author);
+      }
+    }
+
+    for (const [id, value] of cards().values) {
+      const want = guests.get(id) ?? null;
+
+      if (value.presence !== want) {
+        writeCard(cards(), id, { presence: want });
+      }
+    }
   });
 
   box().project.current = {
-    assets: studio.assets(state.files),
+    assets: studio.assets(state.shown),
     compiled: state.compiled,
   };
 
@@ -1475,8 +1677,9 @@ export const Studio = () => {
         </button>
         <button
           data-undo=""
+          disabled={!state.undoable}
           onclick={() => {
-            void undo();
+            undo();
           }}
           style={{
             backgroundColor: "transparent",
@@ -1485,6 +1688,7 @@ export const Studio = () => {
             color: chrome().text,
             cursor: "pointer",
             fontSize: 13,
+            opacity: state.undoable ? 1 : 0.4,
             padding: "6px 12px",
           }}
           type="button"
@@ -1493,8 +1697,9 @@ export const Studio = () => {
         </button>
         <button
           data-redo=""
+          disabled={!state.redoable}
           onclick={() => {
-            void redo();
+            redo();
           }}
           style={{
             backgroundColor: "transparent",
@@ -1503,14 +1708,35 @@ export const Studio = () => {
             color: chrome().text,
             cursor: "pointer",
             fontSize: 13,
+            opacity: state.redoable ? 1 : 0.4,
             padding: "6px 12px",
           }}
           type="button"
         >
           Redo
         </button>
+        {state.agentUndoable ? (
+          <button
+            data-undo-agent=""
+            onclick={() => {
+              undoAgent();
+            }}
+            style={{
+              backgroundColor: "transparent",
+              border: "1px solid #94a3b8",
+              borderRadius: 8,
+              color: chrome().text,
+              cursor: "pointer",
+              fontSize: 13,
+              padding: "6px 12px",
+            }}
+            type="button"
+          >
+            Undo what the agent did
+          </button>
+        ) : null}
         <span {...stylex.attrs(styles.status)} role="status">
-          {status()}
+          {state.note}
         </span>
       </header>
       {backed ? (
@@ -1555,7 +1781,7 @@ export const Studio = () => {
           <RightPanel
             dark={dark()}
             element={picked}
-            files={state.files}
+            files={state.shown}
             onStyle={editStyle}
             onText={(value) => editText(value, selection())}
           />

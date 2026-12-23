@@ -1,18 +1,29 @@
 /**
- * The studio project: files plus a manifest, in through a small interface
- * that matches the canvas/live contract. Local edits mint a `Change` against
- * the current revision; outside edits arrive as a `Change` and are refused
- * when their base has moved on (the server rebases those; this loopback
- * applies them in order, like the bench harness does).
+ * The studio project: one `Y.Doc` behind everything on the canvas.
+ *
+ * The store holds a `StudioClient` and derives files, manifest, outline
+ * and the compiled project from it. Local edits, canvas moves, undo and
+ * redo go through the client; remote updates arrive through its events
+ * and take the same path to the screen. Nothing here keeps its own undo
+ * stack, revision or rebase queue: the document is the state.
+ *
+ * The canvas shows the last text that compiled (`renderFiles`, guarded by
+ * `setChecker`): a merged or agent-written file that stops parsing keeps
+ * its current text for editing, while frames and pictures keep the older
+ * build until the repair lands. `note` names the file and the reason.
  */
 
 import { compileEntries } from "areia/compiler";
 import type { CompiledProject } from "areia/compiler";
+import { StudioClient } from "areia/live";
+import type { CanvasOp, PresenceView, Selection as LiveSelection, TextEdit } from "areia/live";
+import { artboardsForFiles, importManifest, readManifest, textOf } from "areia/live";
 import type { FileContent, ProjectFiles } from "areia/project";
 import { readElements, readTracks } from "areia/source";
 import type { SourceElement, Track } from "areia/source";
-import { applyChange, parseManifest } from "areia/stage";
-import type { Artboard, Change, Manifest } from "areia/stage";
+import { parseManifest } from "areia/stage";
+import type { Manifest } from "areia/stage";
+import { Either, Schema } from "effect";
 import { atom } from "ilha";
 
 export interface StudioFile {
@@ -39,6 +50,41 @@ const fixtureFiles = (): Map<string, string> => {
   return files;
 };
 
+/** Seed an empty document with the sample project, once. */
+const seedSample = (client: StudioClient, copies: number): void => {
+  const files = fixtureFiles();
+
+  // SAFETY: JSON.parse returns any; unknown is the honest boundary the manifest parser validates.
+  const parsed = parseManifest(JSON.parse(String(files.get("studio.json") ?? "{}")) as unknown);
+
+  files.delete("studio.json");
+
+  const artboards = [...parsed.artboards];
+
+  for (let i = 0; i < copies; i += 1) {
+    const source = parsed.artboards[i % parsed.artboards.length];
+
+    if (source) {
+      artboards.push({
+        ...source,
+        id: `${source.id}-copy-${String(i)}`,
+        name: `${source.name} (${String(i + 2)})`,
+        x: source.x + 13_000 + Math.floor(i / parsed.artboards.length) * 13_000,
+      });
+    }
+  }
+
+  const manifest = { ...parsed, artboards };
+
+  client.doc.transact(() => {
+    for (const [path, content] of files) {
+      textOf(client.doc, path).insert(0, content);
+    }
+
+    importManifest(client.doc, manifest);
+  });
+};
+
 const outlineOf = (files: ProjectFiles): StudioFile[] =>
   [...files].flatMap(([path, content]) => {
     if (!path.endsWith(".tsx")) {
@@ -58,6 +104,69 @@ const outlineOf = (files: ProjectFiles): StudioFile[] =>
     }
   });
 
+/** The provisioning answer, carrying the project's bearer token. */
+const TokenBody = Schema.Struct({ token: Schema.String });
+
+/** Provision (or open) a live project: the dev entry mints its token. */
+const provision = async (name: string): Promise<string | null> => {
+  // SAFETY: import.meta.env is untyped in the worker; the value is either a
+  // baked-in string or undefined, and both are handled below.
+  const setup = import.meta.env.VITE_STUDIO_SETUP_TOKEN as string | undefined;
+
+  const headers = new Headers({ "content-type": "application/json" });
+
+  if (setup !== undefined && setup !== "") {
+    headers.set("x-setup-token", setup);
+  }
+
+  try {
+    const response = await fetch("/studio/projects", {
+      body: JSON.stringify({ name }),
+      headers,
+      method: "POST",
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    const decoded = Schema.decodeUnknownEither(TokenBody)(await response.json());
+
+    return Either.isRight(decoded) ? decoded.right.token : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The token rides the fragment, never a server log: move it aside at once. */
+const takeFragmentKey = (name: string): string | null => {
+  const { hash } = window.location;
+
+  if (!hash.startsWith("#key=")) {
+    return null;
+  }
+
+  const key = hash.slice("#key=".length);
+
+  try {
+    window.sessionStorage.setItem(`studio.key.${name}`, key);
+  } catch {
+    return null;
+  }
+
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+
+  return key;
+};
+
+const storedKey = (name: string): string | null => {
+  try {
+    return window.sessionStorage.getItem(`studio.key.${name}`);
+  } catch {
+    return null;
+  }
+};
+
 const dataUrl = (path: string, content: FileContent): string => {
   if (!(content instanceof Uint8Array)) {
     const mime = path.endsWith(".svg") ? "image/svg+xml" : "text/plain";
@@ -75,59 +184,270 @@ const dataUrl = (path: string, content: FileContent): string => {
 };
 
 export interface StudioState {
+  /** Current text, as the person edits it. */
   readonly files: ProjectFiles;
+  /** What the canvas shows: current text, or the last that compiled. */
+  readonly shown: ProjectFiles;
   readonly manifest: Manifest;
   readonly compiled: CompiledProject | null;
   readonly outline: readonly StudioFile[];
-  readonly revision: number;
-  readonly error: string;
+  /** The calm line: a refused edit, a broken file, or nothing. */
+  readonly note: string;
+  readonly undoable: boolean;
+  readonly redoable: boolean;
+  readonly agentUndoable: boolean;
+}
+
+export interface Studio {
+  /** Artboard ids that read any of `files`: only these reload or reshoot. */
+  readonly touchedBy: (files: readonly string[]) => string[];
+  /** Send text edits through the document. Never rejects. */
+  readonly text: (edits: readonly TextEdit[]) => void;
+  /** Send canvas ops through the document. A refusal names why. */
+  readonly canvas: (ops: readonly CanvasOp[]) => string | null;
+  readonly beginDrag: () => void;
+  readonly undo: () => boolean;
+  readonly redo: () => boolean;
+  readonly undoAgent: () => boolean;
+  /** Offer the picture pool to MCP screenshots. */
+  readonly provideShots: (provide: () => Promise<string>) => void;
+  /** Tell the room (and other tabs) where the person looks. */
+  readonly select: (selection: LiveSelection) => void;
+  readonly presence: () => readonly PresenceView[];
+  /** Artboard entries: compile roots only; shared files ride along. */
+  readonly assets: (files: ProjectFiles) => ReadonlyMap<string, string>;
+  readonly start: (project: string | null) => void;
+  readonly state: () => StudioState;
 }
 
 /**
- * Load the fixture and compile every artboard entry once. The Change
- * interface is the only way files move afterwards.
+ * The studio document. `project` names a live project (`/p/<name>`), or
+ * null for the sample in a local document that never connects, so tests,
+ * the benchmark and the demo use the same path as real projects.
+ * `arrived` hears genuinely remote files after the state already holds
+ * them, so the canvas can reload and reshoot only what they touched.
  */
-const compile = (files: ProjectFiles, manifest: Manifest): CompiledProject =>
-  compileEntries(
-    files,
-    manifest.artboards.map((artboard) => artboard.file),
-  );
-
-export const useStudio = (report: (message: string) => void) => {
+export const useStudio = (arrived?: (files: readonly string[]) => void): Studio => {
   const state = atom.lazy<StudioState>(
     () => ({
+      agentUndoable: false,
       compiled: null,
-      error: "",
       files: new Map(),
       manifest: { artboards: [], connections: [] },
+      note: "",
       outline: [],
-      revision: 0,
+      redoable: false,
+      shown: new Map(),
+      undoable: false,
     }),
     { snapshot: false },
   );
 
-  const commit = (files: ProjectFiles, manifest: Manifest, revision: number): boolean => {
+  const present = atom.lazy<readonly PresenceView[]>(() => [], { snapshot: false });
+  const opened = atom.lazy(() => false, { snapshot: false });
+
+  let client: StudioClient | null = null;
+  let starting = false;
+  let seeded = false;
+
+  const current = (): StudioClient => {
+    if (client === null) {
+      throw new Error("the studio started before its document existed");
+    }
+
+    return client;
+  };
+
+  const refresh = (): void => {
+    const doc = current();
+    const previous = state();
+
+    let { manifest } = previous;
+    let note = "";
+
     try {
-      const compiled = compile(files, manifest);
-      state.set({
-        compiled,
-        error: "",
-        files,
-        manifest,
-        outline: outlineOf(files),
-        revision,
-      });
-
-      return true;
+      manifest = readManifest(doc.doc);
     } catch (error) {
-      report(error instanceof Error ? error.message : String(error));
+      note = error instanceof Error ? error.message : String(error);
+    }
 
-      return false;
+    const files = new Map<string, FileContent>(doc.view);
+    const shown = new Map<string, FileContent>(doc.renderFiles());
+
+    let { compiled } = previous;
+    const entries = manifest.artboards.map((artboard) => artboard.file);
+
+    try {
+      if (entries.length > 0) {
+        compiled = compileEntries(shown, entries);
+      }
+    } catch (error) {
+      note = error instanceof Error ? error.message : String(error);
+    }
+
+    if (note === "") {
+      note = doc.compileNote ?? "";
+    }
+
+    state.set({
+      agentUndoable: doc.canUndoAgent(),
+      compiled,
+      files,
+      manifest,
+      note,
+      outline: outlineOf(shown),
+      redoable: doc.canRedo(),
+      shown,
+      undoable: doc.canUndo(),
+    });
+  };
+
+  /** A full-project check for one file's new text: null when it compiles. */
+  const checkFile = (file: string, text: string): string | null => {
+    const doc = current();
+
+    const files = new Map<string, FileContent>([...doc.view, [file, text]]);
+
+    try {
+      const manifest = readManifest(doc.doc);
+
+      compileEntries(
+        files,
+        manifest.artboards.map((artboard) => artboard.file),
+      );
+
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
     }
   };
 
+  /** Seed a fresh live project with the sample, exactly once. */
+  const seedIfEmpty = (): void => {
+    const doc = current();
+
+    if (seeded || doc.view.size > 0) {
+      return;
+    }
+
+    try {
+      if (readManifest(doc.doc).artboards.length > 0) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    seeded = true;
+    seedSample(doc, 0);
+  };
+
+  const start = (project: string | null): void => {
+    if (client !== null || starting) {
+      return;
+    }
+
+    if (project === null) {
+      const local = new StudioClient("", "", "", "editor-1", {
+        onRemote: (files) => {
+          refresh();
+          arrived?.(files);
+        },
+      });
+
+      client = local;
+      local.setChecker(checkFile);
+      seedSample(local, Number(new URLSearchParams(window.location.search).get("copies") ?? 0));
+      refresh();
+
+      return;
+    }
+
+    const name = project;
+    starting = true;
+
+    void (async () => {
+      const seen = takeFragmentKey(name) ?? storedKey(name);
+      let token = seen;
+
+      if (token === null) {
+        token = await provision(name);
+
+        if (token === null) {
+          starting = false;
+
+          state.set({
+            ...state(),
+            note: "This live project needs its key: open it with #key=… in a development build.",
+          });
+
+          return;
+        }
+
+        try {
+          window.sessionStorage.setItem(`studio.key.${name}`, token);
+        } catch {
+          // A private window forgets the key on reload; the socket below
+          // still connects, and a reload asks again.
+        }
+      }
+
+      // Closes before the first open: the key is missing, stale or the
+      // project never provisioned. After a few, say so instead of
+      // reconnecting forever.
+      let misses = 0;
+
+      const live = new StudioClient(
+        `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/studio/live`,
+        name,
+        token,
+        "editor-1",
+        {
+          onError: (reason) => {
+            state.set({ ...state(), note: reason });
+          },
+          onPresence: (entries) => {
+            present.set(entries);
+          },
+          onRemote: (files) => {
+            refresh();
+            arrived?.(files);
+          },
+          onStatus: (status) => {
+            if (status === "open") {
+              opened.set(true);
+              refresh();
+            } else if (status !== "closed") {
+              if (!opened()) {
+                misses += 1;
+              }
+
+              let note = "Connecting to the live project";
+
+              if (opened()) {
+                note = "Reconnecting, your changes are kept";
+              } else if (misses > 2) {
+                note = "The live key was refused. Reopen with a fresh #key=… in the address.";
+              }
+
+              state.set({ ...state(), note });
+            }
+          },
+          onVersion: () => {
+            seedIfEmpty();
+            refresh();
+          },
+        },
+      );
+
+      client = live;
+      live.setChecker(checkFile);
+      refresh();
+      live.connect();
+    })();
+  };
+
   return {
-    /** Artboard entries: compile roots only; shared files ride along. */
     assets: (files: ProjectFiles): ReadonlyMap<string, string> => {
       const assets = new Map<string, string>();
 
@@ -139,113 +459,60 @@ export const useStudio = (report: (message: string) => void) => {
 
       return assets;
     },
-
-    /** The change this edit produced, for the server to broadcast. */
-    edit: (change: Change): Promise<boolean> => {
-      try {
-        const current = state();
-        const next = applyChange(current.files, change);
-
-        return Promise.resolve(commit(next, current.manifest, current.revision + 1));
-      } catch (error) {
-        report(error instanceof Error ? error.message : String(error));
-
-        return Promise.resolve(false);
-      }
+    beginDrag: () => {
+      current().beginDrag();
     },
+    canvas: (ops: readonly CanvasOp[]): string | null => {
+      const problem = current().submitCanvasOps(ops);
 
-    /** An outside change. Refused when its base moved on. */
-    receive: (change: Change): Promise<boolean> => {
-      try {
-        const current = state();
-
-        if (change.base !== current.revision) {
-          report(
-            `Change ${change.id} is based on ${String(change.base)}, now at ${String(current.revision)}: refused`,
-          );
-
-          return Promise.resolve(false);
-        }
-
-        const next = applyChange(current.files, change);
-
-        return Promise.resolve(commit(next, current.manifest, current.revision + 1));
-      } catch (error) {
-        report(error instanceof Error ? error.message : String(error));
-
-        return Promise.resolve(false);
-      }
-    },
-
-    /**
-     * The studio itself. Consumers use this interface, not the hook.
-     */
-
-    move: (id: string, x: number, y: number): void => {
-      const current = state();
-
-      const artboards = current.manifest.artboards.map((artboard) =>
-        artboard.id === id ? { ...artboard, x, y } : artboard,
-      );
-
-      state.set({ ...current, manifest: { ...current.manifest, artboards } });
-    },
-
-    resize: (id: string, width: number, height: number): void => {
-      const current = state();
-
-      const artboards: Artboard[] = current.manifest.artboards.map((artboard) =>
-        artboard.id === id ? { ...artboard, height, width } : artboard,
-      );
-
-      state.set({ ...current, manifest: { ...current.manifest, artboards } });
-    },
-
-    /**
-     * Fixture in, matching the contract: files plus a manifest in, Change out.
-     * `?copies=N` clones artboards under new ids for load tests; they share
-     * the same files, so the compile stays one build.
-     */
-    start: (): void => {
-      const files = fixtureFiles();
-
-      // SAFETY: JSON.parse returns any; unknown is the honest boundary the manifest parser validates.
-      const parsed = parseManifest(JSON.parse(String(files.get("studio.json") ?? "{}")) as unknown);
-
-      files.delete("studio.json");
-
-      const copies = Number(new URLSearchParams(window.location.search).get("copies") ?? 0);
-
-      const artboards = [...parsed.artboards];
-
-      for (let i = 0; i < copies; i += 1) {
-        const source = parsed.artboards[i % parsed.artboards.length];
-
-        if (source) {
-          artboards.push({
-            ...source,
-            id: `${source.id}-copy-${String(i)}`,
-            name: `${source.name} (${String(i + 2)})`,
-            x: source.x + 13_000 + Math.floor(i / parsed.artboards.length) * 13_000,
-          });
-        }
+      if (problem === null) {
+        refresh();
+      } else {
+        state.set({ ...state(), note: problem });
       }
 
-      if (!commit(files, { ...parsed, artboards }, 0)) {
-        state.set({ ...state(), error: "The fixture did not compile." });
-      }
+      return problem;
     },
+    presence: () => present(),
+    provideShots: (provide: () => Promise<string>) => {
+      current().provideShots(provide);
+    },
+    redo: (): boolean => {
+      const ok = current().redo();
 
+      if (ok) {
+        refresh();
+      }
+
+      return ok;
+    },
+    select: (selection: LiveSelection) => {
+      current().setSelection(selection);
+    },
+    start,
     state,
+    text: (edits: readonly TextEdit[]): void => {
+      void current().submitEdits(edits);
+      refresh();
+    },
+    touchedBy: (files: readonly string[]): string[] => artboardsForFiles(state().manifest, files),
+    undo: (): boolean => {
+      const ok = current().undo();
+
+      if (ok) {
+        refresh();
+      }
+
+      return ok;
+    },
+    undoAgent: (): boolean => {
+      const ok = current().undoAgent();
+
+      if (ok) {
+        refresh();
+      }
+
+      return ok;
+    },
   };
 };
-
-export interface Studio {
-  readonly assets: (files: ProjectFiles) => ReadonlyMap<string, string>;
-  readonly edit: (change: Change) => Promise<boolean>;
-  readonly move: (id: string, x: number, y: number) => void;
-  readonly receive: (change: Change) => Promise<boolean>;
-  readonly resize: (id: string, width: number, height: number) => void;
-  readonly start: () => void;
-  readonly state: () => StudioState;
-}

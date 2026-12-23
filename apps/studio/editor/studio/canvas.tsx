@@ -215,6 +215,7 @@ export const InfiniteCanvas = (props: CanvasProps) => {
 
         event.stopPropagation();
         actions.select(id);
+        actions.beginDrag();
         session().drag = {
           id,
           kind: "artboard",
@@ -251,6 +252,7 @@ export const InfiniteCanvas = (props: CanvasProps) => {
         }
 
         event.stopPropagation();
+        actions.beginDrag();
         session().drag = {
           corner,
           id,
@@ -664,6 +666,7 @@ export const InfiniteCanvas = (props: CanvasProps) => {
       }
     }
 
+    actions.endDrag();
     session().drag = null;
     syncVisible();
   };

@@ -85,6 +85,28 @@ const styles = stylex.create({
     top: 0,
     width: "100%",
   },
+  presence: {
+    borderColor: "#f59e0b",
+    borderStyle: "solid",
+    borderWidth: 2,
+    boxSizing: "border-box",
+    pointerEvents: "none",
+    position: "absolute",
+  },
+  presenceName: {
+    backgroundColor: "#f59e0b",
+    color: "#451a03",
+    fontSize: 12,
+    fontWeight: 700,
+    overflow: "hidden",
+    padding: "2px 6px",
+    position: "absolute",
+    textOverflow: "ellipsis",
+    top: 0,
+    transformOrigin: "top left",
+    userSelect: "none",
+    whiteSpace: "nowrap",
+  },
   shot: { display: "block", height: "100%", width: "100%" },
   /** The idle bitmap kept underneath a mounting live frame: the unpainted
    * iframe is transparent, so the picture shows until the frame paints. */
@@ -324,11 +346,35 @@ const Body = (props: BodyProps) => {
 };
 
 /**
- * Text edited in editor DOM, over the live frame: project code never sees
- * a keystroke. Commits land as a normal edit; Escape or an unchanged blur
- * drops the draft. The draft atom changes only on open and close, so typing
- * never re-renders this input.
+ * First available family in the stack, else its generic: a project font
+ * missing from the editor document falls back instead of vanishing.
+ * Every name is set through the style property, never as raw CSS.
  */
+const familyOf = (stack: string): string => {
+  const names = stack
+    .split(",")
+    .map((name) => name.trim().replaceAll(/^["']|["']$/gu, ""))
+    .filter((name) => name !== "");
+
+  for (const name of names) {
+    try {
+      if (document.fonts?.check(`16px "${name.replaceAll('"', "")}"`) === true) {
+        return name;
+      }
+    } catch {
+      break;
+    }
+  }
+
+  const generic = names.find((name) =>
+    /^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace)$/u.test(
+      name.toLowerCase(),
+    ),
+  );
+
+  return generic ?? "sans-serif";
+};
+
 const TextOverlay = (props: {
   id: string;
   text: AtomHandle<TextDraft | null>;
@@ -340,7 +386,11 @@ const TextOverlay = (props: {
     return null;
   }
 
-  const { box, value } = draft;
+  const { box, style, value } = draft;
+
+  const align = style?.textAlign;
+
+  const textAlign = align === "center" || align === "right" || align === "justify" ? align : "left";
 
   return (
     <input
@@ -382,10 +432,20 @@ const TextOverlay = (props: {
         element?.select();
       }}
       style={{
-        fontSize: `${String(Math.max(12, box.height))}px`,
-        height: `${String(box.height + 8)}px`,
+        backgroundColor: "transparent",
+        color: style?.color ?? "inherit",
+        fontFamily: style ? familyOf(style.fontFamily) : "inherit",
+        fontSize: `${String(style?.fontSize ?? Math.max(12, box.height))}px`,
+        fontStyle: style?.fontStyle ?? "normal",
+        fontWeight: style?.fontWeight ?? "normal",
+        height: `${String(Math.max(style?.lineHeight ?? 0, box.height) + 8)}px`,
         left: `${String(box.x - 4)}px`,
+        letterSpacing: `${String(style?.letterSpacing ?? 0)}px`,
+        lineHeight: style ? `${String(style.lineHeight)}px` : "normal",
+        outline: "2px solid #4f46e5",
+        outlineOffset: "-1px",
         position: "absolute",
+        textAlign,
         top: `${String(box.y - 4)}px`,
         width: `${String(box.width + 8)}px`,
         zIndex: 2,
@@ -428,6 +488,7 @@ export const ArtboardCard = (props: CardProps) => {
   const liveA = atom(seed.live, { snapshot: false });
   const selectedA = atom(seed.selected, { snapshot: false });
   const hoveredA = atom(seed.hovered, { snapshot: false });
+  const presenceA = atom(seed.presence, { snapshot: false });
   const timeA = atom(seed.time, { snapshot: false });
   const textA = atom<TextDraft | null>(seed.text, { snapshot: false });
 
@@ -437,6 +498,7 @@ export const ArtboardCard = (props: CardProps) => {
     dead: deadA,
     hovered: hoveredA,
     live: liveA,
+    presence: presenceA,
     retired: retiredA,
     selected: selectedA,
     shot: shotA,
@@ -460,6 +522,7 @@ export const ArtboardCard = (props: CardProps) => {
   const retired = retiredA();
   const live = liveA();
   const selected = selectedA();
+  const guest = presenceA();
   const time = timeA();
   const draft = textA();
   const zoom = props.zoom();
@@ -630,6 +693,26 @@ export const ArtboardCard = (props: CardProps) => {
             width: `${String(box.width + 6 * counter)}px`,
           }}
         />
+      ) : null}
+      {guest ? (
+        <div
+          {...stylex.attrs(styles.presence)}
+          data-presence={guest}
+          style={{
+            borderWidth: `${String(2 * counter)}px`,
+            height: `${String(labelWorld + artboard.height + 12 * counter)}px`,
+            left: `${String(-6 * counter)}px`,
+            top: `${String(-6 * counter)}px`,
+            width: `${String(artboard.width + 12 * counter)}px`,
+          }}
+        >
+          <span
+            {...stylex.attrs(styles.presenceName)}
+            style={{ transform: `scale(${String(counter)})` }}
+          >
+            {guest}
+          </span>
+        </div>
       ) : null}
     </div>
   );

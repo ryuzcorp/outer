@@ -15,7 +15,7 @@
  */
 
 import type { CompiledProject } from "areia/compiler";
-import type { Artboard, FrameBox } from "areia/stage";
+import type { Artboard, FrameBox, FrameStyle } from "areia/stage";
 import type { AtomHandle } from "ilha";
 
 import type { FrameHost } from "./frames.ts";
@@ -34,6 +34,8 @@ export interface TextDraft {
   readonly file: string;
   readonly index: number;
   readonly copy: number;
+  /** The element's computed style, for the overlay to wear. */
+  readonly style: FrameStyle | null;
 }
 
 /** Plain per-board values: the source of truth seeds and unmounts read. */
@@ -46,6 +48,8 @@ export interface CardValue {
   live: boolean;
   selected: boolean;
   hovered: boolean;
+  /** Who else looks at this board: an author name, or null. */
+  presence: string | null;
   time: number;
   text: TextDraft | null;
 }
@@ -60,6 +64,7 @@ export interface CardAtoms {
   readonly live: AtomHandle<boolean>;
   readonly selected: AtomHandle<boolean>;
   readonly hovered: AtomHandle<boolean>;
+  readonly presence: AtomHandle<string | null>;
   readonly time: AtomHandle<number>;
   readonly text: AtomHandle<TextDraft | null>;
 }
@@ -88,13 +93,16 @@ export interface StudioActions {
   readonly cancelText: (id: string) => void;
   readonly move: (id: string, x: number, y: number) => void;
   readonly resize: (id: string, width: number, height: number) => void;
+  readonly beginDrag: () => void;
+  readonly endDrag: () => void;
   readonly retry: (id: string) => void;
   readonly host: (id: string, host: FrameHost | null) => void;
   readonly hover: (id: string | null) => void;
   readonly fail: (id: string, message: string) => void;
   readonly retire: (id: string) => void;
-  readonly undo: () => Promise<boolean>;
-  readonly redo: () => Promise<boolean>;
+  readonly undo: () => boolean;
+  readonly redo: () => boolean;
+  readonly undoAgent: () => boolean;
   readonly seedOf: (id: string) => CardValue;
   readonly mount: (id: string, handles: CardAtoms) => void;
   readonly unmount: (id: string) => void;
@@ -124,6 +132,7 @@ const emptyValue = (artboard: Artboard): CardValue => ({
   dead: null,
   hovered: false,
   live: false,
+  presence: null,
   retired: false,
   selected: false,
   shot: null,
