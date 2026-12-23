@@ -160,6 +160,9 @@ export class SnapshotQueue {
           this.pump();
         }
       },
+      // Pool shots await their own want promise, which carries the
+      // failure; nothing extra surfaces here.
+      onFailed: silent,
       watch: false,
     });
 
@@ -217,7 +220,7 @@ export class SnapshotQueue {
     try {
       const shot = (async (): Promise<ImageBitmap> => {
         try {
-          await host.load({ ...entry.job, time: entry.job.time });
+          await host.want({ ...entry.job, time: entry.job.time });
 
           // Freeze the clocks so the shot is deterministic, and idle frames
           // burn no CPU while they wait for the next board.

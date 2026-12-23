@@ -84,8 +84,12 @@ export interface FrameLoad {
 /** Default hang hook: the card surfaces hangs through its status line. */
 const noopHang = (): undefined => undefined;
 
-/** Swallow a tracked promise: callers await `lastLoad`, never this branch. */
-const swallowRejection = (): undefined => undefined;
+/**
+ * Swallow a tracked promise: callers await `lastLoad`, never this branch.
+ * Live cards also land their `want` promises here: failures surface
+ * through `onFailed`, so the promise itself stays quiet.
+ */
+export const swallowRejection = (): undefined => undefined;
 
 /**
  * Inbound messages a healthy frame never comes near: one snapshot answer,
@@ -107,12 +111,15 @@ const MISSED_PONGS = 2;
 const MAX_HANGS = 2;
 
 /**
- * One deadline for a whole load attempt: boot plus the loaded answer. Slow
- * fixtures answer in about a second; anything past this is a wedged frame,
- * not a slow one, and counts as a hang. Two attempts fit inside the five
+ * Silence bound for one load: a frame that answers nothing for this long
+ * is hanging. Pongs extend the attempt, so a slow boot reads as slow and
+ * only silence trips the hang path. Two attempts fit inside the five
  * seconds a hung artboard may take to retire.
  */
 const LOAD_DEADLINE_MS = 2000;
+
+/** Outer bound for one load attempt, ponging or not: livelocks still end. */
+const ABSOLUTE_LOAD_MS = 15_000;
 
 /** A snapshot that never answers fails, not hangs. */
 const SNAPSHOT_TIMEOUT_MS = 8000;
@@ -135,7 +142,20 @@ export class FrameHost {
   private token = randomToken();
   private requests = 0;
   private boots = 0;
-  private last: FrameLoad | null = null;
+  /** Wall clock of the latest pong: the load watchdog extends on answers. */
+  private lastPongAt = 0;
+  /**
+   * The build the frame must show: the newest compiled state plus time.
+   * A newer want replaces an older one mid-flight; the loop below loads
+   * until the pixels match it.
+   */
+  private wanted: FrameLoad | null = null;
+  /** The build on the pixels (or stopped on with an error card). */
+  private loadedJob: FrameLoad | null = null;
+  private looping = false;
+  private readonly waiters = new Map<FrameLoad, PromiseWithResolvers<string>>();
+  /** Load requests sent: tests bound reload storms with this. */
+  loads = 0;
   private pings = 0;
   private pingTimer = 0;
   private stopped = false;
@@ -151,7 +171,9 @@ export class FrameHost {
 
   readonly onHung: () => void;
   readonly onDead: (message: string) => void;
-  private readonly pingsOn: boolean;
+  /** A load failed terminally (broken build, retiring hang): surface it on the card. */
+  readonly onFailed: (message: string) => void;
+  private pingsOn: boolean;
   private readonly floodsOver: "kill" | "recover";
   /** The latest boot, for tests and benches to wait on. Never rejects unseen. */
   lastLoad: Promise<unknown> = Promise.resolve();
@@ -169,6 +191,7 @@ export class FrameHost {
     iframe: HTMLIFrameElement,
     hooks: {
       onDead: (message: string) => void;
+      onFailed: (message: string) => void;
       onHung?: () => undefined;
       /**
        * False for the picture pool's frames: a healthy frame goes quiet
@@ -190,17 +213,17 @@ export class FrameHost {
     this.iframe = iframe;
     this.onHung = hooks.onHung ?? noopHang;
     this.onDead = hooks.onDead;
+    this.onFailed = hooks.onFailed;
     this.pingsOn = hooks.watch ?? true;
     this.floodsOver = hooks.flood ?? "kill";
     this.watch(this.pingsOn);
   }
 
   private watch(pings: boolean): void {
+    this.unwatch();
     window.addEventListener("message", this.onMessage);
-
-    if (pings) {
-      this.pingTimer = window.setInterval(this.ping, PING_MS);
-    }
+    this.pingsOn = pings;
+    this.pingTimer = window.setInterval(this.ping, PING_MS);
   }
 
   private unwatch(): void {
@@ -294,9 +317,11 @@ export class FrameHost {
   /**
    * A valid pong is the heartbeat: it resets the silence count even when
    * the frame is over its message budget, so a flooder that also answers
-   * pings is stopped for flooding, not misdiagnosed as hung.
+   * pings is stopped for flooding, not misdiagnosed as hung. It also
+   * extends the load watchdog below: a ponging frame is slow, not wedged.
    */
   private notePong(): void {
+    this.lastPongAt = Date.now();
     this.pings = 0;
 
     // Forgive an old hang only after long health: a bomb that re-arms on
@@ -421,9 +446,16 @@ export class FrameHost {
   };
 
   private ping = (): void => {
-    // A load in flight has its own deadline; pinging it would false-positive
-    // on every slow boot, so only a booted, idle frame is watched here.
-    if (this.stopped || this.dead || !this.last || !this.booted || this.loading) {
+    if (this.stopped || this.dead) {
+      return;
+    }
+
+    // Elicit a pong even mid-load: the watchdog extends a slow boot on
+    // every answer, and only silence trips it. Missed counting stays for
+    // booted idle frames, where two quiet gaps mean a hang.
+    this.send({ kind: "ping", requestId: this.nextId(), token: this.token });
+
+    if (!this.pingsOn || !this.booted || this.loading) {
       return;
     }
 
@@ -436,11 +468,8 @@ export class FrameHost {
         return;
       }
 
-      const { last } = this;
-
-      if (last) {
-        void this.load(last).catch(swallowRejection);
-      }
+      this.loadedJob = null;
+      void this.loop();
 
       return;
     }
@@ -590,8 +619,8 @@ export class FrameHost {
 
   /** Outside code calls this to retry a dead frame. */
   retry(): void {
-    // A newer generation stales every attempt in flight: they exit quietly
-    // and this retry owns the outcome from here on.
+    // A newer generation stales every attempt in flight: the loop below
+    // converges on the wanted build from the fresh document.
     this.generation += 1;
     this.hangs.count = 0;
     this.flood.count = 0;
@@ -606,79 +635,133 @@ export class FrameHost {
     }
 
     this.reboot();
+    this.loadedJob = null;
+    void this.loop();
+  }
 
-    if (this.last) {
-      const run = this.runAttempts(this.last);
-      this.lastLoad = run.catch(swallowRejection);
+  /**
+   * Show `job`: the newest compiled state plus time. The only way to start
+   * a load: the loop below runs until the pixels match the newest want, so
+   * a newer edit arriving mid-load only replaces `wanted` and a later loop
+   * turn carries it. Resolves with the entry name once the build (or one
+   * that superseded it) is on the pixels; rejects when the build itself
+   * fails. Live cards ignore the promise and hear failures through
+   * `onFailed`; the picture pool awaits its own shot's build.
+   */
+  want(job: FrameLoad): Promise<string> {
+    const previous = this.wanted;
+
+    if (previous !== null && previous !== job) {
+      this.settle(previous, { name: previous.artboard.file });
+    }
+
+    this.wanted = job;
+
+    let waiter = this.waiters.get(job);
+
+    if (!waiter) {
+      const deferred = Promise.withResolvers<string>();
+
+      waiter = deferred;
+      this.waiters.set(job, waiter);
+    }
+
+    void this.loop();
+
+    return waiter.promise;
+  }
+
+  private settle(job: FrameLoad, outcome: { name: string } | { error: unknown }): void {
+    const waiter = this.waiters.get(job);
+
+    if (!waiter) {
+      return;
+    }
+
+    this.waiters.delete(job);
+
+    if ("error" in outcome) {
+      waiter.reject(outcome.error);
+    } else {
+      waiter.resolve(outcome.name);
     }
   }
 
   /**
-   * Boot the project in this frame. Resolves with the entry's name.
-   * A hung attempt retries in place (same task, next generation) until the
-   * frame answers or retires; only the terminal outcome settles the promise,
-   * so the card never flashes an error for a reload that recovers.
+   * One loop per frame: load `wanted` until it is the loaded build. Newer
+   * wants only replace the target; the current load runs to its end, then
+   * the loop carries the newest want. Hangs reboot and retry the current
+   * want; terminal failures surface once through `onFailed` and stop on
+   * that build until a newer want arrives.
    */
-  load(job: FrameLoad): Promise<string> {
-    this.generation += 1;
-    const run = this.runAttempts(job);
-    this.lastLoad = run.catch(swallowRejection);
-
-    return run;
-  }
-
-  /** Run load attempts until one answers, the frame retires or dies. */
-  private async runAttempts(job: FrameLoad): Promise<string> {
-    /* oxlint-disable eslint/no-await-in-loop -- attempts run serially on purpose: each answer decides whether the next one runs. */
-    for (;;) {
-      const { generation } = this;
-      const paint = this.paintGate;
-
-      try {
-        return await this.runLoad(job, generation);
-      } catch (error) {
-        // A terminal exit settles its own paint gate (nothing will paint
-        // for it), but only when no newer load has taken the gate over.
-        const settlePaint = (): void => {
-          if (this.paintGate === paint) {
-            paint.resolve(undefined);
-          }
-        };
-        // Superseded by a retry or a newer load: exit quietly with the file
-        // name so the card's await settles without flashing an error. The
-        // newer attempt owns the outcome (and lastLoad) from here on.
-
-        if (
-          (error instanceof AttemptError && error.kind === "stale") ||
-          generation !== this.generation ||
-          this.dead ||
-          this.stopped
-        ) {
-          settlePaint();
-
-          return job.artboard.file;
-        }
-
-        if (error instanceof AttemptError && error.kind === "hang") {
-          if (this.countHang()) {
-            settlePaint();
-            throw new Error(HANG_RETIRED, { cause: error });
-          }
-
-          this.generation += 1;
-          continue;
-        }
-
-        this.reboot();
-        settlePaint();
-        throw error;
-      }
+  private async loop(): Promise<void> {
+    if (this.looping) {
+      return;
     }
-    /* oxlint-enable eslint/no-await-in-loop */
+
+    this.looping = true;
+
+    try {
+      /* oxlint-disable eslint/no-await-in-loop -- turns run serially on purpose: each answer decides the next one. */
+      for (;;) {
+        if (this.dead || this.stopped) {
+          return;
+        }
+
+        const job = this.wanted;
+
+        if (job === null || job === this.loadedJob) {
+          return;
+        }
+
+        const run = this.runLoad(job, this.generation);
+        this.lastLoad = run.catch(swallowRejection);
+
+        try {
+          const name = await run;
+
+          this.settle(job, { name });
+
+          if (this.wanted === job) {
+            this.loadedJob = job;
+          }
+        } catch (error) {
+          if (this.dead || this.stopped) {
+            return;
+          }
+
+          if (error instanceof AttemptError && error.kind === "stale") {
+            continue;
+          }
+
+          if (error instanceof AttemptError && error.kind === "hang") {
+            if (this.countHang()) {
+              this.settle(job, { error: new Error(HANG_RETIRED, { cause: error }) });
+
+              return;
+            }
+
+            continue;
+          }
+
+          const message = error instanceof Error ? error.message : String(error);
+
+          this.reboot();
+          this.onFailed(message);
+          this.settle(job, { error });
+
+          if (this.wanted === job) {
+            this.loadedJob = job;
+          }
+        }
+      }
+      /* oxlint-enable eslint/no-await-in-loop */
+    } finally {
+      this.looping = false;
+    }
   }
 
   private async runLoad(job: FrameLoad, generation: number): Promise<string> {
-    this.last = job;
     this.pings = 0;
     this.booted = false;
     this.loading = true;
@@ -687,6 +770,7 @@ export class FrameHost {
     this.paintGate.resolve(undefined);
     this.paintGate = Promise.withResolvers<unknown>();
     this.lastPainted = this.paintGate.promise;
+    const gate = this.paintGate;
 
     const stale = (): void => {
       if (generation !== this.generation || this.dead || this.stopped) {
@@ -694,14 +778,23 @@ export class FrameHost {
       }
     };
 
-    // One deadline for boot plus the loaded answer: a silent frame trips it
-    // and chains into a retry, so a hanging load can neither stall the card
-    // nor wedge the hang counter (pings stay off while loading).
+    // Boot plus the loaded answer, bounded two ways: silence trips the
+    // hang path (a wedged frame answers nothing), while pongs extend the
+    // attempt so a slow boot reads as slow. The outer bound ends livelocks
+    // that answer but never load.
     const deadline = Promise.withResolvers<never>();
 
-    const timer = window.setTimeout(
+    this.lastPongAt = Date.now();
+
+    const watchdog = window.setInterval(() => {
+      if (Date.now() - this.lastPongAt > LOAD_DEADLINE_MS) {
+        deadline.reject(new AttemptError("hang", "frame did not answer in time"));
+      }
+    }, 250);
+
+    const absolute = window.setTimeout(
       () => deadline.reject(new AttemptError("hang", "frame did not answer in time")),
-      LOAD_DEADLINE_MS,
+      ABSOLUTE_LOAD_MS,
     );
 
     try {
@@ -709,6 +802,8 @@ export class FrameHost {
       stale();
 
       const { token } = this;
+
+      this.loads += 1;
 
       const message = await Promise.race([
         this.request(
@@ -726,7 +821,7 @@ export class FrameHost {
             width: job.artboard.width,
           },
           "loaded",
-          LOAD_DEADLINE_MS,
+          ABSOLUTE_LOAD_MS,
         ),
         deadline.promise,
       ]);
@@ -744,8 +839,17 @@ export class FrameHost {
       this.booted = true;
 
       return message.name;
+    } catch (error) {
+      // Terminal exits settle their own paint gate (nothing will paint
+      // for them), but only when no newer load has taken the gate over.
+      if (this.paintGate === gate) {
+        gate.resolve(undefined);
+      }
+
+      throw error;
     } finally {
-      window.clearTimeout(timer);
+      window.clearInterval(watchdog);
+      window.clearTimeout(absolute);
       this.loading = false;
     }
   }

@@ -28,6 +28,7 @@ import { InfiniteCanvas } from "./canvas.tsx";
 import type { CardStore, StudioActions, TextDraft } from "./cards.ts";
 import { createCardStore, dropCard, syncCard, writeCard } from "./cards.ts";
 import type { FrameHost } from "./frames.ts";
+import { swallowRejection } from "./frames.ts";
 import { CELL } from "./grid.ts";
 import { RightPanel } from "./panel.tsx";
 import { ArtboardShotError } from "./shot-error.ts";
@@ -405,44 +406,29 @@ export const Studio = () => {
     syncLive();
   };
 
-  const reloadHost = (id: string): Promise<void> => {
+  /**
+   * Queue the newest build on a live frame: the host loop converges on it,
+   * so callers never await another caller's load to start one. Failures
+   * surface through the host's `onFailed` (dead card plus header note).
+   */
+  const reloadHost = (id: string): void => {
     const host = box().hosts.get(id);
     const state = studio.state();
     const board = state.manifest.artboards.find((entry) => entry.id === id);
 
     if (!host || !board || !state.compiled) {
-      return Promise.resolve();
+      return;
     }
 
-    const job = {
-      artboard: board,
-      assets: studio.assets(state.shown),
-      compiled: state.compiled,
-      time: timeOf(id),
-    };
-
-    return (async () => {
-      try {
-        // A mount or an earlier reload may still be in flight; loads into
-        // one frame must not overlap, so let it land first.
-        await host.lastLoad;
-
-        if (box().hosts.get(id) !== host) {
-          return;
-        }
-
-        await host.load(job);
-      } catch (error) {
-        if (box().hosts.get(id) !== host) {
-          return;
-        }
-
-        const message = error instanceof Error ? error.message : String(error);
-
-        writeCard(cards(), id, { dead: message });
-        studio.note(message);
-      }
-    })();
+    // Live cards hear failures through onFailed; the promise only lands here.
+    host
+      .want({
+        artboard: board,
+        assets: studio.assets(state.shown),
+        compiled: state.compiled,
+        time: timeOf(id),
+      })
+      .catch(swallowRejection);
   };
 
   /**
@@ -453,10 +439,9 @@ export const Studio = () => {
    * and stay dropped until they come near. View, selection and open
    * editors are untouched throughout.
    */
-  const changed = async (ids: readonly string[], wasLive: ReadonlySet<string>): Promise<void> => {
+  const changed = (ids: readonly string[], wasLive: ReadonlySet<string>): void => {
     box().epoch += 1;
     const { epoch } = box();
-    const jobs: Promise<void>[] = [];
     const seen = new Set(box().visibleIds);
     const live = liveSet();
 
@@ -477,7 +462,7 @@ export const Studio = () => {
 
       if (live.has(id)) {
         if (wasLive.has(id)) {
-          jobs.push(reloadHost(id));
+          reloadHost(id);
 
           // The live frame shows the new build, but its idle bitmap is now
           // older: drop it so an eviction reshoots instead of showing stale
@@ -501,7 +486,6 @@ export const Studio = () => {
     }
 
     pump();
-    await Promise.all(jobs);
   };
 
   /** Boards past this gap shoot only when the main thread idles. */

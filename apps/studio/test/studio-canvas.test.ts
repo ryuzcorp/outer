@@ -322,6 +322,112 @@ test("a burst of outside edits lands on the live frame and the later picture", a
   });
 }, 180_000);
 
+test("fifty fast edits while mounting converge on the last text with few loads", async () => {
+  // One loop per frame: the first edits land while the frame is still
+  // mounting (its first load has not answered), each newer edit only
+  // replaces the wanted build, and the loop carries the newest one when
+  // the in-flight load ends. The pixels end on the last text without a
+  // load per edit.
+  await load(0);
+  await page.evaluate(() => window.__studio.setZoom(1));
+  await page.evaluate((id) => window.__studio.center(id), "pricing");
+  await page.evaluate((id) => window.__studio.select(id), "pricing");
+
+  // One round trip: fifty edits back to back inside the page, so the whole
+  // burst fits inside the mounting frame's first load. Newer edits only
+  // replace the wanted build while a load is in flight; the loop carries
+  // the newest one when it ends.
+  const applied = await page.evaluate(() => {
+    const studio = window.__studio;
+    const file = "pages/pricing.tsx";
+    let anchor = "Fjord";
+
+    for (let round = 0; round < 50; round += 1) {
+      const insert = `Fjord loop ${String(round)}.`;
+      const start = String(studio.state().files.get(file)).indexOf(anchor);
+
+      if (start === -1) {
+        return round;
+      }
+
+      if (!studio.agent([{ end: start + anchor.length, file, insert, start }])) {
+        return round;
+      }
+
+      anchor = insert;
+    }
+
+    return 50;
+  });
+
+  expect(applied).toBe(50);
+
+  const card = await page.$('[data-artboard="pricing"] iframe[title]');
+  const frame = await card?.contentFrame();
+
+  expect(frame).not.toBeNull();
+
+  await frame?.waitForFunction(
+    (want) => document.body.textContent.includes(want),
+    "Fjord loop 49.",
+    {
+      timeout: 60_000,
+    },
+  );
+
+  const loads = await page.evaluate(() => window.__studio.hosts.get("pricing")?.loads ?? -1);
+
+  expect(loads).toBeGreaterThan(0);
+  expect(loads).toBeLessThanOrEqual(10);
+}, 240_000);
+
+test("an edit during a hanging load recovers on the repaired text", async () => {
+  // A spinning module hangs its load (no answer before the deadline); an
+  // edit that lands inside the hang replaces the wanted build, and the
+  // loop carries the repair when the hung attempt ends instead of
+  // retrying the spinning build into retirement.
+  await load(0);
+  await page.evaluate(() => window.__studio.setZoom(1));
+  await page.evaluate((id) => window.__studio.center(id), "pricing");
+  await page.evaluate((id) => window.__studio.select(id), "pricing");
+
+  const spun = await page.evaluate(() => {
+    const studio = window.__studio;
+    const file = "pages/pricing.tsx";
+
+    return studio.agent([{ end: 0, file, insert: "while (true) {}\n", start: 0 }]);
+  });
+
+  expect(spun).toBe(true);
+
+  // The hanging load started (its request went out); repair inside its
+  // deadline so the loop picks the repair up next.
+  await page.waitForFunction(() => (window.__studio.hosts.get("pricing")?.loads ?? 0) > 0, null, {
+    timeout: 60_000,
+  });
+
+  const fixed = await page.evaluate(() => {
+    const studio = window.__studio;
+    const file = "pages/pricing.tsx";
+    const start = String(studio.state().files.get(file)).indexOf("while (true) {}\n");
+
+    return studio.agent([{ end: start + "while (true) {}\n".length, file, insert: "", start }]);
+  });
+
+  expect(fixed).toBe(true);
+
+  const card = await page.$('[data-artboard="pricing"] iframe[title]');
+  const frame = await card?.contentFrame();
+
+  expect(frame).not.toBeNull();
+
+  await frame?.waitForFunction((want) => document.body.textContent.includes(want), "Fjord", {
+    timeout: 60_000,
+  });
+
+  expect(await page.evaluate(() => window.__studio.dead("pricing"))).toBeNull();
+}, 240_000);
+
 test("edits around an eviction converge on the latest revision", async () => {
   // Evict the board, then edit while its reshoot is queued or in flight:
   // the in-flight picture carries an older revision, and each edit sets the

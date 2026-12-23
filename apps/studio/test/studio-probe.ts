@@ -37,23 +37,9 @@ export interface StudioProbe {
       readonly dropped: Record<string, number>;
       readonly lastLoad: Promise<unknown>;
       readonly lastPainted: Promise<unknown>;
+      /** Load requests sent: tests bound reload storms with this. */
+      readonly loads: number;
       readonly token: string;
-      load: (job: {
-        artboard: {
-          duration: number | null;
-          file: string;
-          height: number;
-          width: number;
-        };
-        assets: Map<string, string>;
-        compiled: {
-          assets: readonly string[];
-          css: string;
-          entry: string;
-          modules: Map<string, string>;
-        };
-        time: number;
-      }) => Promise<string>;
       retry: () => void;
       hitTest: (
         x: number,

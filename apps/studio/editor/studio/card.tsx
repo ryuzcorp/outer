@@ -16,7 +16,7 @@ import type { AtomHandle } from "ilha";
 
 import { FRAME_CSP, acquireFrameId, frameUrl, releaseFrameId } from "./artboard.ts";
 import type { CanvasShot, CardAtoms, ProjectRef, StudioActions, TextDraft } from "./cards.ts";
-import { FrameHost } from "./frames.ts";
+import { FrameHost, swallowRejection } from "./frames.ts";
 
 const LABEL_H = 22;
 
@@ -273,9 +273,12 @@ const Live = (props: LiveProps) => {
             // The host calls this only when it retires the frame: the
             // document is destroyed, so the card unmounts it. Errors
             // (frame-error, failed loads) keep the frame mounted and only
-            // report through onDead, so the next edit reloads silently.
+            // report through onFailed, so the next edit reloads silently.
             onDead: (message) => {
               props.actions.retire(artboard.id);
+              props.actions.fail(artboard.id, message);
+            },
+            onFailed: (message) => {
               props.actions.fail(artboard.id, message);
             },
           });
@@ -295,23 +298,17 @@ const Live = (props: LiveProps) => {
           if (compiled) {
             const { host } = state;
 
-            const job = {
-              artboard,
-              assets: props.project.current.assets,
-              compiled,
-              time: props.time,
-            };
-
-            void (async () => {
-              try {
-                await host.load(job);
-              } catch (error) {
-                props.actions.fail(
-                  artboard.id,
-                  error instanceof Error ? error.message : String(error),
-                );
-              }
-            })();
+            // The only load starter: the host loop converges on the newest
+            // want, so a racing edit can never lose its reload. Failures
+            // surface through onFailed; the promise only lands here.
+            host
+              .want({
+                artboard,
+                assets: props.project.current.assets,
+                compiled,
+                time: props.time,
+              })
+              .catch(swallowRejection);
           }
         }}
         title={artboard.name}
