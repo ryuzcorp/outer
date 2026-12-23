@@ -26,13 +26,13 @@ networks:
 services:
   # Code runner for the `studio_exec` MCP tool (apps/runner on a Cello
   # node): one WebSocket per run, one Durable Object each. Code mounts
-  # read-only from /srv/outer/runner (deploy/release.sh uploads it before
-  # the switch and restarts this service only when its files changed). The
-  # container is jailed like the spike it came from: read-only rootfs, no
+  # read-only from /srv/outer/runner (deploy/release.sh uploads it, and
+  # recreates this service last, only when its files changed). The
+  # container is jailed: read-only rootfs, no
   # capabilities, no privileges, bounded memory/CPU/pids, and `internal`
   # networking, so it reaches nothing — Outer dials in from the host.
-  # A missing or failed runner never blocks Outer's start: without it the
-  # tool just stays hidden.
+  # A missing or failed runner never blocks Outer's start: a run then
+  # answers that the runner is unreachable.
   runner:
     image: ghcr.io/ryuzcorp/cello:0.8.0@sha256:9ae206b4dae43fb2290d88ccb8b50bf333afefe321b47470ffa9d113a75ff061
     mem_limit: 512m

@@ -355,21 +355,6 @@ install -d -m 0700 /run/edge-auth
 chown 0:0 /run/edge-auth
 chmod 0700 /run/edge-auth
 
-# studio_exec code runner (the compose `runner` service): restart only when
-# its code or service definition changed, and never block the rollout on
-# it: Outer starts either way, and a run answers that the runner is
-# unreachable. Recreated by force: Compose sees no change when only the
-# mounted code differs, and the runner does not watch its files.
-runner_key="$(sha256sum /srv/outer/compose.yaml /srv/outer/runner/index.js /srv/outer/runner/wrangler.json 2>/dev/null | sha256sum | cut -d' ' -f1 || true)"
-if [[ "$runner_key" != "$(cat /srv/outer/runner.sha 2>/dev/null)" ]]; then
-    if docker compose --env-file /srv/outer/release.env \
-        -f /srv/outer/compose.yaml up -d --force-recreate runner; then
-        printf '%s\n' "$runner_key" > /srv/outer/runner.sha
-    else
-        echo "remote: warning: the runner failed to start; continuing without studio_exec (Outer starts either way)" >&2
-    fi
-fi
-
 source /srv/outer/handoff.sh
 # Lineage across the handoff needs no release-time step: the upload gate
 # adopts a pre-lineage bucket meta naming this host on every attempt
@@ -404,11 +389,6 @@ if [[ "$FRESH_INSTALL" == 1 ]]; then
     # wipe keeps, so starting before recording would boot the pre-wipe image
     # on the empty data dir.
     record_image "outer:$SHA"
-    # The runner first (a failed pull only warns), then the rest: a missing
-    # runner never blocks Outer's start.
-    docker compose --env-file /srv/outer/release.env \
-        -f /srv/outer/compose.yaml up -d runner || \
-        echo "remote: warning: the runner failed to start; continuing without studio_exec (Outer starts either way)" >&2
     docker compose --env-file /srv/outer/release.env \
         -f /srv/outer/compose.yaml up -d outer edge-connector
     wait_for_listening outer-outer-1 "outer:$SHA"
@@ -418,6 +398,21 @@ else
     trap 'handoff_abort' EXIT
     handoff_to "outer:$SHA"
     trap - EXIT
+fi
+
+# studio_exec code runner (the compose `runner` service), last: Outer
+# already serves, so a failed pull only warns, and until the runner is up a
+# run answers that it is unreachable. Recreated by force when its code or
+# definition changed: Compose sees no change when only the mounted code
+# differs, and the runner does not watch its files.
+runner_key="$(sha256sum /srv/outer/compose.yaml /srv/outer/runner/index.js /srv/outer/runner/wrangler.json | sha256sum | cut -d' ' -f1)"
+if [[ "$runner_key" != "$(cat /srv/outer/runner.sha 2>/dev/null)" ]]; then
+    if docker compose --env-file /srv/outer/release.env \
+        -f /srv/outer/compose.yaml up -d --force-recreate runner; then
+        printf '%s\n' "$runner_key" > /srv/outer/runner.sha
+    else
+        echo "remote: warning: the runner failed to start; studio_exec stays unavailable until the next release" >&2
+    fi
 fi
 EOF
 

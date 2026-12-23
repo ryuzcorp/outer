@@ -189,9 +189,11 @@ handoff_to() {
     # newcomer via SO_REUSEPORT (same-version, no schema skew), then the
     # newcomer drains and goes away. The flag stays up throughout, so the
     # recreated service skips boot bookkeeping and waits out its writers
-    # until outer-next is gone. Steady state stays compose-managed.
+    # until outer-next is gone. Steady state stays compose-managed. Named
+    # services: the runner starts last, on its own (release.sh), so its
+    # image pull can never abort a handoff.
     docker compose --env-file /srv/outer/release.env \
-        -f /srv/outer/compose.yaml up -d || {
+        -f /srv/outer/compose.yaml up -d outer edge-connector || {
         handoff_abort
         return 1
     }
