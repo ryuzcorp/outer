@@ -724,8 +724,10 @@ test("both tabs, the server and the exported files are identical", async () => {
 
   // The agent reads only what an artboard uses; a tab that starts from
   // nothing holds everything the server has.
-  await openTab(pageB, `${PROJECT}-final`, token);
-  expect(await filesOf(pageB)).toEqual(filesA);
+  const fresh = await ctxB.newPage();
+  await openTab(fresh, `${PROJECT}-final`, token);
+  expect(await filesOf(fresh)).toEqual(filesA);
+  await fresh.close();
   expect(problems).toEqual([]);
 }, 240_000);
 
