@@ -88,10 +88,12 @@ Rules: TypeScript 7.1.2 stays (site is 6.0.3 — see the README); ports are
 the 5250s; the committed `public/areia-frame.min.js` must equal a fresh
 `bun ./build-frame.ts` (`check:frame` in CI). Security model in five
 lines: frames run on pool hostnames the editor never answers on;
-Outer refuses `--artboard` tenant names; the live socket authenticates in
-its first message with 5 s to prove; the room allowlists every update and
-undoes the rest; per-connection and per-project budgets close offenders
-only. Full architecture, limits, proofs and the REQUIRED list before real
+Outer refuses `--artboard` tenant names; the cookie holds Outer's own
+access token (the worker keeps no sessions) and the live socket reproves
+it at most once a minute; agents come only through `POST /agent` with the
+shared secret; the room allowlists every update and undoes the rest, and
+per-connection and per-project budgets close offenders only.
+Full architecture, limits, proofs and the REQUIRED list before real
 users: `apps/studio/README.md`.
 
 ## Layout
