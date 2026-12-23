@@ -50,7 +50,7 @@ Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (n
 
 ## Proofs and how to run them
 
-`server/live/proof/`: `audience.ts` (10 checks), `adversarial.ts` (31), `keystroke.ts` (2,000 chars + kills, expects exact bytes), `run.ts` (60 s converged load), `agent-job.ts` (7 MCP calls, 2 applied). Each header names its invocation: build with `VITE_STUDIO_SETUP_TOKEN=... vp build`, serve with `vp preview`, run the proof against it. The last full matrix (Areia `023d3c1`, Cello 0.8.0, each twice): audience 10/10, adversarial 31/31, keystroke exact through 2 kills and 2 redeploys, load converged, agent-job OK. Browser suites need Playwright's Chromium (1.65.1 bundles Chrome 159, past the 157 the HTML-in-canvas suites need); runners have no GPU and suites fall back to SwiftShader — the pictures frame budgets (p95 < 1.5 s, max < 2.5 s) were verified green there on 4 cores, so no suite carries a second software limit.
+`server/live/proof/`: `audience.ts` (10 checks), `adversarial.ts` (31), `keystroke.ts` (2,000 chars + kills, expects exact bytes), `run.ts` (60 s converged load), `agent-job.ts` (7 MCP calls, 2 applied). Each header names its invocation: build with `VITE_STUDIO_SETUP_TOKEN=... vp build`, serve with `vp preview`, run the proof against it. The last full matrix (Areia `023d3c1`, Cello 0.8.0, each twice): audience 10/10, adversarial 31/31, keystroke exact through 2 kills and 2 redeploys, load converged, agent-job OK. Browser suites need Playwright's Chromium (1.65.1 bundles Chrome 159, past the 157 the HTML-in-canvas suites need); CI has no GPU, so `studio-pictures` doubles its time limits there.
 
 ## Benchmark
 

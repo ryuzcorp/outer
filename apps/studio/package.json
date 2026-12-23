@@ -7,7 +7,7 @@
     "dev": "vp dev",
     "build": "vp build",
     "preview": "vp preview",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json",
+    "typecheck": "void prepare && tsc --noEmit && tsc --noEmit -p tsconfig.server.json",
     "test": "vp test run"
   },
   "dependencies": {

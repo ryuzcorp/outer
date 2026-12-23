@@ -105,16 +105,10 @@ jobs:
   # deploy/release.sh's required list; a red studio job never blocks a
   # release, it just says the Studio tree is broken.
   #
-  # GPU: the runners have none. The browser suites launch with GPU flags
-  # (as committed) and fall back to SwiftShader there, exactly what was
-  # measured locally by hiding the GPU at the OS level
-  # (VK_ICD_FILENAMES=/nonexistent.json, taskset -c 0-3) and confirming
-  # the SwiftShader renderer string: every suite passed, including the
-  # studio-pictures frame budgets (p95 < 1.5 s, max < 2.5 s), so no suite
-  # needs a second software limit. Playwright 1.65.1 (pinned by the
-  # lockfile) bundles Chrome 159, past the 157 the HTML-in-canvas suites
-  # need; `channel: "chromium"` and the default launches both resolve to
-  # it, so no browser-version action is needed either.
+  # The runners have no GPU: Chromium draws in software there. Functional
+  # tests do not care; studio-pictures doubles its time limits when the
+  # page reports no GPU. Playwright comes from the lockfile and brings a
+  # Chrome new enough for HTML-in-canvas (157 or later).
   studio:
     runs-on: ubuntu-latest
     timeout-minutes: 20
