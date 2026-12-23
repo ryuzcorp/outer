@@ -1115,8 +1115,10 @@ pub async fn record_client_info(
 }
 
 /// `Authorization: Bearer <token>` → who it is. Accepts `outer_at_…`
-/// (OAuth access token: unexpired, grant not revoked) and `outer_…` API
-/// keys (not revoked). Unknown/expired/revoked → `Ok(None)`. Updates
+/// (OAuth access token for Outer's own MCP resource: unexpired, grant not
+/// revoked) and `outer_…` API keys (not revoked). Unknown/expired/revoked
+/// → `Ok(None)`. A Studio token is refused here exactly like an invalid
+/// one: it only authenticates at Studio's own endpoint. Updates
 /// last_used_at at most once a minute. Never logs the token.
 pub async fn resolve_bearer(
     pool: &SqlitePool,
@@ -1137,16 +1139,21 @@ pub async fn resolve_bearer(
             return Ok(None);
         }
         let hash = tokens::sha256_hex(token);
+        // `t.resources IS NULL` is a pre-Studio row, and pre-Studio rows
+        // mean Outer's MCP. Anything naming another resource (Studio) is
+        // refused: it authenticates at its own endpoint, never here.
         let row: Option<(String, String, String, i64, Option<i64>)> = sqlx::query_as(
             "SELECT c.id, c.userId, u.email, c.createdAt, c.lastUsedAt \
              FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
              JOIN user u ON u.id = c.userId \
              WHERE t.token = ? AND t.expiresAt > ? \
                AND (t.revoked IS NULL OR t.revoked = 0) \
-               AND c.revokedAt IS NULL AND u.banned = 0",
+               AND c.revokedAt IS NULL AND u.banned = 0 \
+               AND (t.resources = ? OR t.resources IS NULL)",
         )
         .bind(&hash)
         .bind(now)
+        .bind(&cfg.resource)
         .fetch_optional(pool)
         .await?;
         let Some((grant_id, account_id, email, _, last_used_at)) = row else {

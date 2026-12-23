@@ -128,13 +128,17 @@ fn validated_redirect(uri: &str) -> Result<String, String> {
 }
 
 fn rate_limited_json(retry_after_s: u64) -> Response {
+    rate_limited_json_with(retry_after_s, "too many registrations")
+}
+
+fn rate_limited_json_with(retry_after_s: u64, description: &str) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert("content-type", "application/json".parse().unwrap());
     headers.insert("retry-after", retry_after_s.to_string().parse().unwrap());
     (
         StatusCode::TOO_MANY_REQUESTS,
         headers,
-        Json(json!({ "error": "rate_limited", "error_description": "too many registrations" }))
+        Json(json!({ "error": "rate_limited", "error_description": description }))
             .0
             .to_string(),
     )
@@ -1550,6 +1554,13 @@ async fn exchange_refresh(
     // Outer always writes `resources` and `expiresAt`; `None` comes only
     // from a foreign row and expires immediately.
     let grant_resource = grant_resource.unwrap_or_else(|| state.config.resource.clone());
+    // A grant belongs to exactly one resource: a refresh that names another
+    // one fails, same as the token request bound to the authorize request.
+    if let Some(resource) = form.get("resource") {
+        if resource != &grant_resource {
+            return bad("invalid_target", "resource does not match the grant");
+        }
+    }
     let expires_at = expires_at.unwrap_or(0);
     // A rotated token is either the loser of a retry race inside the replay
     // grace (public clients: hand back the winner's identical pair) or
