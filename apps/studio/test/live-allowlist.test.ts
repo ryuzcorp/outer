@@ -438,6 +438,7 @@ test("unknown names throw and missing arguments name the signature, running noth
     },
     listProjects: () => Promise.resolve([]),
     createProject: () => Promise.resolve({ id: "p", name: "P", updatedAt: 0 }),
+    owns: () => Promise.resolve(false),
   };
 
   // Unknown names throw before any room is touched, which the route

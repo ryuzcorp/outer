@@ -17,6 +17,8 @@ import type { KeyStore, StoredValue } from "../server/live/durable.ts";
 import { RateLimiter } from "../server/live/limits.ts";
 import { handleAgent } from "../server/agent.ts";
 import type { AgentAnswer, AgentNet } from "../server/agent.ts";
+import type { AgentRefusal } from "../server/live/room-actions.ts";
+import { refusalOf } from "../server/live/room-actions.ts";
 import { clearTokenCache } from "../server/studio-token.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
@@ -1098,15 +1100,45 @@ test("the protocol rejects garbage with a reason", () => {
   expect(() => decodeUpdate("!!!")).toThrow();
 });
 
+/**
+ * The pool throws domain refusals; the room actions return them. Shape
+ * pool results like the actions do, so the operations run the same path
+ * as over the route.
+ */
+const asAction = <T>(result: Promise<T>): Promise<T | AgentRefusal> =>
+  result.then(
+    (value) => value,
+    (error) => {
+      if (error instanceof LiveError) {
+        const refused = refusalOf(error);
+
+        if (refused !== null) {
+          return refused;
+        }
+      }
+
+      throw error;
+    },
+  );
+
 const agentNet = (pool: LivePool): AgentNet => ({
-  createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
+  createFile: (name, call) =>
+    asAction(pool.agentCreate(name, call)).then((out) =>
+      "refused" in out ? out : stripUpdate(out),
+    ),
   editCanvas: (name, call) =>
-    pool.agentCanvas(name, call).then(({ project, text, version }) => ({
-      artboards: project.manifest().artboards.length,
-      text,
-      version,
-    })),
-  editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
+    asAction(pool.agentCanvas(name, call)).then((out) =>
+      "refused" in out
+        ? out
+        : {
+            artboards: out.project.manifest().artboards.length,
+            text: out.text,
+            version: out.version,
+          },
+    ),
+  editText: (name, call) =>
+    asAction(pool.agentText(name, call)).then((out) => ("refused" in out ? out : stripUpdate(out))),
+  owns: () => Promise.resolve(true),
   shot: () => Promise.resolve({ missing: [], png: null, provider: "" }),
   state: async (name) => {
     const project = await pool.project(name);
@@ -1316,14 +1348,25 @@ test("the screenshot answers PNG and missing artboards, the canvas its open tabs
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
 
   const named: AgentNet = {
-    createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
+    createFile: (name, call) =>
+      asAction(pool.agentCreate(name, call)).then((out) =>
+        "refused" in out ? out : stripUpdate(out),
+      ),
     editCanvas: (name, call) =>
-      pool.agentCanvas(name, call).then(({ project, text, version }) => ({
-        artboards: project.manifest().artboards.length,
-        text,
-        version,
-      })),
-    editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
+      asAction(pool.agentCanvas(name, call)).then((out) =>
+        "refused" in out
+          ? out
+          : {
+              artboards: out.project.manifest().artboards.length,
+              text: out.text,
+              version: out.version,
+            },
+      ),
+    editText: (name, call) =>
+      asAction(pool.agentText(name, call)).then((out) =>
+        "refused" in out ? out : stripUpdate(out),
+      ),
+    owns: () => Promise.resolve(true),
     shot: () => Promise.resolve({ missing: ["ghost"], png: png1x1, provider: "c1" }),
     state: () => {
       const { canvas, files, version } = seen.snapshot();

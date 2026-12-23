@@ -406,3 +406,122 @@ test("GET names the method", async () => {
 
   expect(answer.status).toBe(405);
 });
+
+test("an edit that stops parsing refuses with the reason and leaves the file", async () => {
+  const created = await call({
+    account_id: "a1",
+    args: ["Parse"],
+    key: "parse-1",
+    name: "createProject",
+  });
+
+  const createdAnswer = await answerOf(created);
+  // SAFETY: createProject answers the new project's id and name.
+  const { id } = createdAnswer.value as { id: string };
+
+  const at = (name: string, args: JsonValue, key: string): Promise<Response> =>
+    call({ account_id: "a1", args, key, name });
+
+  const before = "export default function P() { return <main><h1>Hi</h1></main>; }\n";
+
+  expect(await answerOf(await at("write", [id, "p.tsx", before], "parse-write"))).toEqual({
+    value: { file: "p.tsx" },
+  });
+
+  const broken = await at("edit", [id, "p.tsx", "return <main>", "return (("], "parse-edit");
+
+  expect(broken.status).toBe(200);
+
+  const answer = await answerOf(broken);
+
+  expect(answer.error ?? "").toContain("p.tsx");
+  expect(await answerOf(await at("read", [id, "p.tsx"], "parse-read"))).toEqual({ value: before });
+});
+
+test("a ghost artboard refuses the batch instead of failing it", async () => {
+  const created = await call({
+    account_id: "a1",
+    args: ["Ghost"],
+    key: "ghost-1",
+    name: "createProject",
+  });
+
+  const createdAnswer = await answerOf(created);
+  // SAFETY: createProject answers the new project's id and name.
+  const { id } = createdAnswer.value as { id: string };
+
+  const badBatch = await call({
+    account_id: "a1",
+    args: [id, [{ id: "ghost", op: "move", x: 1, y: 1 }]],
+    key: "ghost-batch",
+    name: "update",
+  });
+
+  expect(badBatch.status).toBe(200);
+  expect("error" in (await answerOf(badBatch))).toBe(true);
+});
+
+test("writing an existing file refuses with the closest current text", async () => {
+  const created = await call({
+    account_id: "a1",
+    args: ["Exists"],
+    key: "exists-1",
+    name: "createProject",
+  });
+
+  const createdAnswer = await answerOf(created);
+  // SAFETY: createProject answers the new project's id and name.
+  const { id } = createdAnswer.value as { id: string };
+
+  const at = (name: string, args: JsonValue, key: string): Promise<Response> =>
+    call({ account_id: "a1", args, key, name });
+
+  const current = "export default function E() { return <main><h1>Kept</h1></main>; }\n";
+
+  expect(await answerOf(await at("write", [id, "e.tsx", current], "exists-write"))).toEqual({
+    value: { file: "e.tsx" },
+  });
+
+  const again = await at(
+    "write",
+    [id, "e.tsx", "export default function E() { return null; }\n"],
+    "exists-again",
+  );
+
+  expect(again.status).toBe(200);
+
+  const answer = await answerOf(again);
+
+  expect(answer.error ?? "").toContain("already exists");
+  expect(answer.error ?? "").toContain("Kept");
+});
+
+test("a D1 failure inside a call is a 503 with a log line, safe to retry", async () => {
+  // Sabotage the projects table: reads still route, but the create's
+  // insert fails inside the operation.
+  interface TestD1 {
+    readonly exec: (sql: string) => Promise<{ readonly count: number; readonly duration: number }>;
+  }
+
+  // SAFETY: the test app exposes its worker env, D1 binding included.
+  const { DB: db } = app.env as { readonly DB: TestD1 };
+
+  await db.exec(
+    "CREATE TRIGGER block_agent_insert BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'injected d1 failure'); END",
+  );
+
+  const failed = await call({
+    account_id: "a1",
+    args: ["Down"],
+    key: "down-1",
+    name: "createProject",
+  });
+
+  expect(failed.status).toBe(503);
+  expect(await answerOf(failed)).toEqual({
+    error: "the agent call failed, retry it with the same key",
+  });
+  expect(app.logs.some((entry) => entry.message.includes("agent call createProject failed"))).toBe(
+    true,
+  );
+});

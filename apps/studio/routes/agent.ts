@@ -5,10 +5,9 @@ import { decodeJsonValue } from "areia/live";
 import type { JsonValue } from "areia/live";
 
 import type { StudioEnv } from "../server/auth.ts";
-import { isProjectId } from "../server/accounts.ts";
 import { store } from "../server/db.ts";
 import { isArtboardClass, isArtboardHost } from "../server/artboard.ts";
-import { handleAgent } from "../server/agent.ts";
+import { handleAgent, isOperationName } from "../server/agent.ts";
 import type { AgentNet } from "../server/agent.ts";
 import { BodyError, readJsonBody } from "../server/live/body.ts";
 import { MAX_AGENT_BODY_BYTES, SHOT_TIMEOUT_MS } from "../server/live/limits.ts";
@@ -133,66 +132,42 @@ export const POST = defineHandler(async (context) => {
     return Response.json({ error: "account_id, name, args and key are required" }, { status: 400 });
   }
 
+  // Only a known name runs: the program named a call the endpoint never
+  // had, which is Outer's bug, not the program's.
+  if (!isOperationName(call.name)) {
+    return Response.json({ error: "the call is malformed" }, { status: 400 });
+  }
+
   try {
     // Per account, 600 calls a minute, counted by the one limits room,
     // so every worker isolate shares the count.
     const limits = getRoom("/studio/live/[project]", { params: { project: "-agent-limits-" } });
+    const { ok } = await limits.actions.agentTake(call.account_id);
 
-    try {
-      const { ok } = await limits.actions.agentTake(call.account_id);
-
-      if (!ok) {
-        return Response.json(
-          { error: "too many calls, retry shortly" },
-          { headers: { "Retry-After": "60" }, status: 429 },
-        );
-      }
-    } catch {
-      return Response.json({ error: "the live room is not reachable" }, { status: 503 });
+    if (!ok) {
+      return Response.json(
+        { error: "too many calls, retry shortly" },
+        { headers: { "Retry-After": "60" }, status: 429 },
+      );
     }
 
     // Only the named account's own projects answer; anything else answers
     // unknown, exactly like another account's project.
-    const projects = await store.projectsByAccount(call.account_id);
-    const owned = new Set(projects.map((project) => project.id));
-
-    const guard = (project: string): void => {
-      // Only generated ids name a room: anything else answers exactly like
-      // another account's project, before any room is touched.
-      if (!isProjectId(project) || !owned.has(project)) {
-        throw new Error(`unknown project ${project}`);
-      }
-    };
+    const listed = await store.projectsByAccount(call.account_id);
+    const owned = new Set(listed.map((project) => project.id));
 
     const { account_id: accountId } = call;
 
     const net: AgentNet = {
-      createFile: (name, edit) => {
-        guard(name);
-
-        return roomOf(name).actions.agentCreate(name, edit);
-      },
+      createFile: (name, edit) => roomOf(name).actions.agentCreate(name, edit),
       createProject: (name, key) =>
         createProjectRow(store, { seed: seedRoom }, accountId, name, key),
-      editCanvas: (name, change) => {
-        guard(name);
-
-        return roomOf(name).actions.agentCanvas(name, change);
-      },
-      editText: (name, change) => {
-        guard(name);
-
-        return roomOf(name).actions.agentText(name, change);
-      },
+      editCanvas: (name, change) => roomOf(name).actions.agentCanvas(name, change),
+      editText: (name, edit) => roomOf(name).actions.agentText(name, edit),
       listProjects: () => store.projectsByAccount(accountId),
-      shot: (name) => {
-        guard(name);
-
-        return roomOf(name).actions.requestShot(name, SHOT_TIMEOUT_MS);
-      },
+      owns: (id) => Promise.resolve(owned.has(id)),
+      shot: (name) => roomOf(name).actions.requestShot(name, SHOT_TIMEOUT_MS),
       state: async (name) => {
-        guard(name);
-
         const { canvas, files, presence, version } = await roomOf(name).actions.state(name);
 
         return {
@@ -211,17 +186,11 @@ export const POST = defineHandler(async (context) => {
       },
     };
 
-    try {
-      // SAFETY: the envelope arrived as parsed JSON, so its args array holds
-      // only JSON values; the cast names that for the operations below.
-      const answer = await handleAgent(net, call.name, call.args as JsonValue, call.key);
+    // SAFETY: the envelope arrived as parsed JSON, so its args array holds
+    // only JSON values; the cast names that for the operations below.
+    const answer = await handleAgent(net, call.name, call.args as JsonValue, call.key);
 
-      return Response.json(answer, { status: 200 });
-    } catch {
-      // Only an unknown name throws: the program named a call the
-      // endpoint never had, which is Outer's bug, not the program's.
-      return Response.json({ error: "the call is malformed" }, { status: 400 });
-    }
+    return Response.json(answer, { status: 200 });
   } catch (error) {
     // Unexpected: D1 trouble, the room gone. Log it and answer 503, so
     // Outer retries with the same key. Nothing logged names the secret,

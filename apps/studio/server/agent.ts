@@ -1,9 +1,10 @@
-import { LiveError, parseManifest } from "areia/live";
+import { parseManifest } from "areia/live";
 import type { Artboard, ArtboardConnection, CanvasOp, JsonValue, Selection } from "areia/live";
 import { Schema } from "effect";
 
 import { MAX_CANVAS_OPS, MAX_FILE_SIZE } from "./live/limits.ts";
 import type { ShotAnswer } from "./live/project.ts";
+import type { AgentRefusal } from "./live/room-actions.ts";
 import { cappedText } from "areia/live";
 import { ProjectCreateError, cleanProjectName } from "./projects.ts";
 
@@ -42,11 +43,15 @@ export interface AgentState {
 
 /**
  * What the operations need from the server. The caller is already proved
- * (the agent secret) and the account named; every project here belongs
- * to that account, and anything else answers unknown. The route answers
- * through the room's actions.
+ * (the agent secret) and the account named. `owns` names the caller's
+ * projects; every project here belongs to that account, and anything
+ * else answers unknown before any room is touched. The route answers
+ * through the room's actions, which return refusals for domain
+ * complaints and throw only for unexpected failures.
  */
 export interface AgentNet {
+  /** True when the named project belongs to the calling account. */
+  readonly owns: (id: string) => Promise<boolean>;
   /** The caller's projects, newest change last. */
   readonly listProjects: () => Promise<readonly { id: string; name: string; updatedAt: number }[]>;
   /** Create a project and seed its room once; the key makes it idempotent. */
@@ -60,17 +65,17 @@ export interface AgentNet {
   readonly editText: (
     name: string,
     call: { key: string; file: string; old: string; next: string },
-  ) => Promise<{ version: number; text: string }>;
+  ) => Promise<{ version: number; text: string } | AgentRefusal>;
   /** An agent file creation with its full text. */
   readonly createFile: (
     name: string,
     call: { key: string; file: string; text: string },
-  ) => Promise<{ version: number; text: string }>;
+  ) => Promise<{ version: number; text: string } | AgentRefusal>;
   /** Agent canvas ops as one transaction, answering the artboard count. */
   readonly editCanvas: (
     name: string,
     call: { key: string; ops: readonly CanvasOp[] },
-  ) => Promise<{ artboards: number; version: number; text: string }>;
+  ) => Promise<{ artboards: number; version: number; text: string } | AgentRefusal>;
   /** One screenshot round trip: whose tab answered, and its PNG if real. */
   readonly shot: (name: string) => Promise<ShotAnswer>;
 }
@@ -190,23 +195,53 @@ const shortReason = (message: string): string =>
     .join(" ")
     .slice(0, 200);
 
-/**
- * One operation: its signature, its args, and its run. The run trusts
- * the decode: every cast below names the shape the schema just proved.
- */
-interface AgentOperation {
-  /** `studio.read takes (project, file)`: names the call in every mistake answer. */
-  readonly signature: string;
-  readonly decode: (args: JsonValue) => readonly unknown[];
-  /** Index of the project id in the decoded args; null when the call names none. */
-  readonly projectIndex: number | null;
-  readonly run: (net: AgentNet, args: readonly unknown[], key: string) => Promise<AgentAnswer>;
+/** One call the endpoint answers: decode, prove, run. */
+export interface AgentCall {
+  readonly call: (net: AgentNet, args: JsonValue, key: string) => Promise<AgentAnswer>;
 }
 
-// SAFETY: the table's decode proved this exact tuple shape in handleAgent just below.
-const asTuple = <T extends readonly unknown[]>(args: readonly unknown[]): T => args as T;
+/**
+ * One table entry: the schema infers the tuple type, so the run takes
+ * exactly what the schema proved — no cast. A program mistake answers
+ * 200 with the signature and the reason. The project resolves once,
+ * after the decode: the id comes typed out of the proved tuple, and
+ * anything else answers unknown before any room is touched. Anything
+ * the run throws is unexpected and rides up to the route's 503.
+ */
+const agentOperation = <S extends Schema.ConstraintDecoder<unknown>>(
+  signature: string,
+  schema: S,
+  projectOf: ((args: S["Type"]) => string) | null,
+  run: (net: AgentNet, args: S["Type"], key: string) => Promise<AgentAnswer>,
+): AgentCall => ({
+  call: async (net, args, key) => {
+    let decoded: S["Type"];
 
-const runProjects = async (net: AgentNet): Promise<AgentAnswer> => {
+    try {
+      decoded = Schema.decodeUnknownSync(schema)(args);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+
+      return { error: `${signature}: ${shortReason(message)}` };
+    }
+
+    if (projectOf !== null) {
+      const id = projectOf(decoded);
+
+      if (!(await net.owns(id))) {
+        return unknownProject(id);
+      }
+    }
+
+    return run(net, decoded, key);
+  },
+});
+
+const runProjects = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
+  if (args.length !== 0) {
+    return { error: "studio.projects takes (): Expected no arguments" };
+  }
+
   const listed = await net.listProjects();
 
   return {
@@ -220,10 +255,9 @@ const runProjects = async (net: AgentNet): Promise<AgentAnswer> => {
 
 const runCreateProject = async (
   net: AgentNet,
-  args: readonly unknown[],
+  [name]: readonly [string],
   key: string,
 ): Promise<AgentAnswer> => {
-  const [name] = asTuple<readonly [string]>(args);
   const cleaned = cleanProjectName({ name });
 
   if (cleaned === null) {
@@ -246,8 +280,7 @@ const runCreateProject = async (
   }
 };
 
-const runCanvas = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
-  const [project] = asTuple<readonly [string]>(args);
+const runCanvas = async (net: AgentNet, [project]: readonly [string]): Promise<AgentAnswer> => {
   const state = await net.state(project);
 
   let manifest;
@@ -271,15 +304,16 @@ const runCanvas = async (net: AgentNet, args: readonly unknown[]): Promise<Agent
   };
 };
 
-const runFiles = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
-  const [project] = asTuple<readonly [string]>(args);
+const runFiles = async (net: AgentNet, [project]: readonly [string]): Promise<AgentAnswer> => {
   const state = await net.state(project);
 
   return { value: Object.keys(state.files).toSorted() };
 };
 
-const runRead = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
-  const [project, file] = asTuple<readonly [string, string]>(args);
+const runRead = async (
+  net: AgentNet,
+  [project, file]: readonly [string, string],
+): Promise<AgentAnswer> => {
   const state = await net.state(project);
   const source = state.files[file];
 
@@ -292,22 +326,15 @@ const runRead = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAn
 
 const runWrite = async (
   net: AgentNet,
-  args: readonly unknown[],
+  [project, file, text]: readonly [string, string, string],
   key: string,
 ): Promise<AgentAnswer> => {
-  const [project, file, text] = asTuple<readonly [string, string, string]>(args);
+  const adopted = await net.createFile(project, { file, key, text });
 
-  try {
-    await net.createFile(project, { file, key, text });
-
-    return { value: { file } };
-  } catch (error) {
-    // Errors cross the room action boundary as plain Errors, so match
-    // the message: this string is this module's own contract with the
-    // project layer. Other LiveErrors are domain refusals (an edit that
-    // stops parsing) and answer 200; anything else is unexpected and
-    // rides up to 503.
-    if (error instanceof Error && error.message.includes("already exists")) {
+  if ("refused" in adopted) {
+    // The file is there: the closest current text says what to edit
+    // instead. Anything else stands on the refusal's message.
+    if (adopted.kind === "exists") {
       const state = await net.state(project);
       const current = state.files[file] ?? "";
 
@@ -316,20 +343,17 @@ const runWrite = async (
       };
     }
 
-    if (error instanceof LiveError) {
-      return { error: error.message };
-    }
-
-    throw error;
+    return { error: adopted.refused };
   }
+
+  return { value: { file } };
 };
 
 const runEdit = async (
   net: AgentNet,
-  args: readonly unknown[],
+  [project, file, old, next]: readonly [string, string, string, string],
   key: string,
 ): Promise<AgentAnswer> => {
-  const [project, file, old, next] = asTuple<readonly [string, string, string, string]>(args);
   const state = await net.state(project);
   const current = state.files[file];
 
@@ -337,32 +361,28 @@ const runEdit = async (
     return { error: `${file} does not exist. Pass its full text to write to add it.` };
   }
 
-  try {
-    await net.editText(project, { file, key, next, old });
+  const adopted = await net.editText(project, { file, key, next, old });
 
-    return { value: { file } };
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("not in")) {
+  if ("refused" in adopted) {
+    // The old text is not there: the closest current text says what to
+    // match instead. Anything else stands on the refusal's message.
+    if (adopted.kind === "missing-text") {
       return {
         error: `that text is not in ${file}. The closest current text:\n${closestText(current, old)}`,
       };
     }
 
-    if (error instanceof LiveError) {
-      return { error: error.message };
-    }
-
-    throw error;
+    return { error: adopted.refused };
   }
+
+  return { value: { file } };
 };
 
 const runUpdate = async (
   net: AgentNet,
-  args: readonly unknown[],
+  [project, ops]: readonly [string, readonly CanvasOp[]],
   key: string,
 ): Promise<AgentAnswer> => {
-  const [project, ops] = asTuple<readonly [string, readonly CanvasOp[]]>(args);
-
   if (ops.length === 0) {
     return { error: "ops is required: at least one add, move, resize, rename or remove" };
   }
@@ -371,23 +391,16 @@ const runUpdate = async (
     return { error: `at most ${MAX_CANVAS_OPS} canvas ops per call` };
   }
 
-  try {
-    const adopted = await net.editCanvas(project, { key, ops });
+  const adopted = await net.editCanvas(project, { key, ops });
 
-    return { value: { artboards: adopted.artboards } };
-  } catch (error) {
-    // A refused batch (a ghost artboard, a file that stops parsing)
-    // answers 200; anything unexpected rides up to 503.
-    if (error instanceof LiveError) {
-      return { error: error.message };
-    }
-
-    throw error;
+  if ("refused" in adopted) {
+    return { error: adopted.refused };
   }
+
+  return { value: { artboards: adopted.artboards } };
 };
 
-const runScreenshot = async (net: AgentNet, args: readonly unknown[]): Promise<AgentAnswer> => {
-  const [project] = asTuple<readonly [string]>(args);
+const runScreenshot = async (net: AgentNet, [project]: readonly [string]): Promise<AgentAnswer> => {
   const state = await net.state(project);
 
   if (!state.presence.some((item) => item.presence.shots)) {
@@ -406,95 +419,51 @@ const runScreenshot = async (net: AgentNet, args: readonly unknown[]): Promise<A
   return { value: { missing, png } };
 };
 
-/**
- * A tuple decoder naming JSON values: the schema proves the shape, the
- * wrapper names the return the table's `decode` slot expects.
- */
-const decoding =
-  <S extends Schema.ConstraintDecoder<unknown>>(schema: S) =>
-  (args: JsonValue): S["Type"] =>
-    Schema.decodeUnknownSync(schema)(args);
+/** The first tuple element names the project. */
+const firstOf = (args: readonly [string, ...unknown[]]): string => args[0];
 
 /** Every call the endpoint answers: nine names, one table. */
 const operations = {
-  canvas: {
-    decode: decoding(ProjectArgs),
-    projectIndex: 0,
-    run: runCanvas,
-    signature: "studio.canvas takes (project)",
-  },
-  createProject: {
-    decode: decoding(NameArgs),
-    projectIndex: null,
-    run: runCreateProject,
-    signature: "studio.createProject takes (name)",
-  },
-  edit: {
-    decode: decoding(EditArgs),
-    projectIndex: 0,
-    run: runEdit,
-    signature: "studio.edit takes (project, file, old, new)",
-  },
-  files: {
-    decode: decoding(ProjectArgs),
-    projectIndex: 0,
-    run: runFiles,
-    signature: "studio.files takes (project)",
-  },
-  projects: {
-    decode: (args) => {
-      const list = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(args);
-
-      if (list.length !== 0) {
-        throw new Error("Expected no arguments");
-      }
-
-      return list;
-    },
-    projectIndex: null,
-    run: (net: AgentNet) => runProjects(net),
-    signature: "studio.projects takes ()",
-  },
-  read: {
-    decode: decoding(ReadArgs),
-    projectIndex: 0,
-    run: runRead,
-    signature: "studio.read takes (project, file)",
-  },
-  screenshot: {
-    decode: decoding(ProjectArgs),
-    projectIndex: 0,
-    run: runScreenshot,
-    signature: "studio.screenshot takes (project)",
-  },
-  update: {
-    decode: decoding(UpdateArgs),
-    projectIndex: 0,
-    run: runUpdate,
-    signature: "studio.update takes (project, ops)",
-  },
-  write: {
-    decode: decoding(WriteArgs),
-    projectIndex: 0,
-    run: runWrite,
-    signature: "studio.write takes (project, file, text)",
-  },
-} satisfies Record<string, AgentOperation>;
+  canvas: agentOperation("studio.canvas takes (project)", ProjectArgs, firstOf, runCanvas),
+  createProject: agentOperation(
+    "studio.createProject takes (name)",
+    NameArgs,
+    null,
+    runCreateProject,
+  ),
+  edit: agentOperation("studio.edit takes (project, file, old, new)", EditArgs, firstOf, runEdit),
+  files: agentOperation("studio.files takes (project)", ProjectArgs, firstOf, runFiles),
+  projects: agentOperation(
+    "studio.projects takes ()",
+    Schema.Array(Schema.Unknown),
+    null,
+    runProjects,
+  ),
+  read: agentOperation("studio.read takes (project, file)", ReadArgs, firstOf, runRead),
+  screenshot: agentOperation(
+    "studio.screenshot takes (project)",
+    ProjectArgs,
+    firstOf,
+    runScreenshot,
+  ),
+  update: agentOperation("studio.update takes (project, ops)", UpdateArgs, firstOf, runUpdate),
+  write: agentOperation("studio.write takes (project, file, text)", WriteArgs, firstOf, runWrite),
+} satisfies Record<string, AgentCall>;
 
 /** True when the program named a call the endpoint answers. */
-const isOperationName = (name: string): name is keyof typeof operations =>
+export const isOperationName = (name: string): name is keyof typeof operations =>
   Object.hasOwn(operations, name);
 
 /**
- * Run one agent call for an already proved caller. A program mistake —
- * a missing argument, a wrong type, an unknown op — answers 200 with
- * the signature and the reason, so Outer can hand it back to the
- * program; only a broken envelope or an unknown name throws, which the
- * route answers as a 400. Anything unexpected (D1 down, the room gone)
- * propagates, which the route answers as a 503 with the same key safe
- * to retry.
+ * Run one agent call for an already proved caller. The project resolves
+ * once, here: the first argument names it, except the two calls that
+ * name none — anything else answers unknown before any room is touched.
+ * A program mistake answers 200 with the signature and the reason; only
+ * an unknown name throws, which the route answers as a 400. Anything
+ * unexpected (D1 down, the room gone) propagates, which the route
+ * answers as a 503 with the same key safe to retry.
  */
-export const handleAgent = async (
+export const handleAgent = (
   net: AgentNet,
   name: string,
   args: JsonValue,
@@ -504,30 +473,5 @@ export const handleAgent = async (
     throw new Error("malformed");
   }
 
-  const operation = operations[name];
-
-  let decoded: readonly unknown[];
-
-  try {
-    decoded = operation.decode(args);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-
-    return { error: `${operation.signature}: ${shortReason(message)}` };
-  }
-
-  try {
-    return await operation.run(net, decoded, key);
-  } catch (error) {
-    // The project resolves here, in the one place: the first argument
-    // names it, except the two calls that name none. The room and the
-    // route's guard both refuse a foreign id with this message.
-    if (error instanceof Error && error.message.startsWith("unknown project")) {
-      const index = operation.projectIndex;
-
-      return unknownProject(index === null ? "none" : String(decoded[index]));
-    }
-
-    throw error;
-  }
+  return operations[name].call(net, args, key);
 };

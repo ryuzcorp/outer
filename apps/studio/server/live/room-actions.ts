@@ -48,13 +48,53 @@ export const gates = new ProjectGates();
 export const budgeted = (storage: DurableStorage): LivePool =>
   poolFor(storage, (name, tokens) => gates.take(name, tokens));
 
+/**
+ * A refused agent write: the room checked and said no. `exists` and
+ * `missing-text` want the closest current text alongside; `invalid`
+ * stands on the message alone.
+ */
+export interface AgentRefusal {
+  readonly refused: string;
+  readonly kind: "exists" | "missing-text" | "invalid";
+}
+
+/**
+ * A domain refusal from the room, or null for anything unexpected.
+ * The project layer marks the two closest-text cases on the error's
+ * `cause`; every other change refusal is invalid. Only change refusals
+ * convert — a gone project or a broken store still throws.
+ */
+export const refusalOf = (error: LiveError): AgentRefusal | null => {
+  if (error.code !== "LIVE_CHANGE") {
+    return null;
+  }
+
+  const kind = error.cause === "exists" || error.cause === "missing-text" ? error.cause : "invalid";
+
+  return { kind, refused: error.message };
+};
+
 /** An exact agent replacement against the current text. */
 export const agentText = async (
   ctx: RoomActionContext,
   name: string,
   call: { key: string; file: string; old: string; next: string },
-): Promise<{ text: string; version: number }> => {
-  const adopted = await budgeted(ctx.storage).agentText(name, call);
+): Promise<{ text: string; version: number } | AgentRefusal> => {
+  let adopted;
+
+  try {
+    adopted = await budgeted(ctx.storage).agentText(name, call);
+  } catch (error) {
+    if (error instanceof LiveError) {
+      const refused = refusalOf(error);
+
+      if (refused !== null) {
+        return refused;
+      }
+    }
+
+    throw error;
+  }
 
   if (adopted.update !== null) {
     await announce(ctx.room.getConnections(), {
@@ -73,8 +113,22 @@ export const agentCreate = async (
   ctx: RoomActionContext,
   name: string,
   call: { key: string; file: string; text: string },
-): Promise<{ text: string; version: number }> => {
-  const adopted = await budgeted(ctx.storage).agentCreate(name, call);
+): Promise<{ text: string; version: number } | AgentRefusal> => {
+  let adopted;
+
+  try {
+    adopted = await budgeted(ctx.storage).agentCreate(name, call);
+  } catch (error) {
+    if (error instanceof LiveError) {
+      const refused = refusalOf(error);
+
+      if (refused !== null) {
+        return refused;
+      }
+    }
+
+    throw error;
+  }
 
   if (adopted.update !== null) {
     await announce(ctx.room.getConnections(), {
@@ -98,8 +152,22 @@ export const agentCanvas = async (
   ctx: RoomActionContext,
   name: string,
   call: { key: string; ops: readonly CanvasOp[] },
-): Promise<{ artboards: number; text: string; version: number }> => {
-  const adopted = await budgeted(ctx.storage).agentCanvas(name, call);
+): Promise<{ artboards: number; text: string; version: number } | AgentRefusal> => {
+  let adopted;
+
+  try {
+    adopted = await budgeted(ctx.storage).agentCanvas(name, call);
+  } catch (error) {
+    if (error instanceof LiveError) {
+      const refused = refusalOf(error);
+
+      if (refused !== null) {
+        return refused;
+      }
+    }
+
+    throw error;
+  }
 
   if (adopted.update !== null) {
     await announce(ctx.room.getConnections(), {
