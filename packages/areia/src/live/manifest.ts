@@ -69,7 +69,7 @@ const readRequiredString = (entry: Fields, where: string, key: string): string =
 const readOptionalString = (entry: Fields, where: string, key: string): string | undefined => {
   const value: JsonValue | undefined = entry[key];
 
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return undefined;
   }
 
@@ -127,7 +127,7 @@ const readOptionalPath = (entry: Fields, where: string): string | undefined => {
 const readOptionalDuration = (entry: Fields, where: string): number | undefined => {
   const value: JsonValue | undefined = entry["duration"];
 
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return undefined;
   }
 

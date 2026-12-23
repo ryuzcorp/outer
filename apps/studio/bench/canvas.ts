@@ -135,10 +135,9 @@ const edit = (round: number, from: string) =>
       const file = "pages/pricing.tsx";
       const start = String(studio.state().files.get(file)).indexOf(${JSON.stringify(from)});
       if (start < 0) throw new Error("anchor gone");
-      return studio.applyRemote({
-        author: "bench", base: studio.revision(), id: "bench-${round}",
-        edits: [{ file, start, end: start + ${from.length}, insert: "Fjord ${round}." }],
-      });
+      return studio.agent(
+        [{ file, start, end: start + ${from.length}, insert: "Fjord ${round}." }],
+      );
     })()`,
   );
 

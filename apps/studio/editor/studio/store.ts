@@ -205,6 +205,17 @@ export interface Studio {
   readonly text: (edits: readonly TextEdit[]) => void;
   /** Send canvas ops through the document. A refusal names why. */
   readonly canvas: (ops: readonly CanvasOp[]) => string | null;
+  /**
+   * Apply an outside (agent) text edit: one agent-origin transaction, as a
+   * received room update arrives. Remote listeners hear it, so the canvas
+   * reloads what it touched. True when anything applied.
+   */
+  readonly agentText: (edits: readonly TextEdit[]) => boolean;
+  /**
+   * Apply outside (agent) canvas ops under the agent origin. Null when
+   * applied; a refusal names why and changes nothing.
+   */
+  readonly agentCanvas: (ops: readonly CanvasOp[]) => string | null;
   readonly beginDrag: () => void;
   readonly undo: () => boolean;
   readonly redo: () => boolean;
@@ -213,6 +224,12 @@ export interface Studio {
   readonly provideShots: (provide: () => Promise<string>) => void;
   /** Tell the room (and other tabs) where the person looks. */
   readonly select: (selection: LiveSelection) => void;
+  /**
+   * Surface a frame failure in the header: the document holds no trace of
+   * it, so the message sticks past refresh until an edit's own note or an
+   * empty clear replaces it.
+   */
+  readonly note: (message: string) => void;
   readonly presence: () => readonly PresenceView[];
   /** Artboard entries: compile roots only; shared files ride along. */
   readonly assets: (files: ProjectFiles) => ReadonlyMap<string, string>;
@@ -249,6 +266,8 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
   let client: StudioClient | null = null;
   let starting = false;
   let seeded = false;
+  /** A frame failure the document cannot see: survives refresh until cleared. */
+  let frameNote = "";
 
   const current = (): StudioClient => {
     if (client === null) {
@@ -286,7 +305,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     }
 
     if (note === "") {
-      note = doc.compileNote ?? "";
+      note = doc.compileNote ?? frameNote;
     }
 
     state.set({
@@ -472,6 +491,30 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       }
 
       return problem;
+    },
+    agentText: (edits: readonly TextEdit[]): boolean => {
+      const ok = current().submitAgentEdits(edits);
+
+      if (ok) {
+        refresh();
+      }
+
+      return ok;
+    },
+    agentCanvas: (ops: readonly CanvasOp[]): string | null => {
+      const problem = current().submitAgentCanvasOps(ops);
+
+      if (problem === null) {
+        refresh();
+      } else {
+        state.set({ ...state(), note: problem });
+      }
+
+      return problem;
+    },
+    note: (message: string): void => {
+      frameNote = message;
+      refresh();
     },
     presence: () => present(),
     provideShots: (provide: () => Promise<string>) => {

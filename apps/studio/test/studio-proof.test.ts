@@ -636,19 +636,14 @@ test("an outside change lands on the live artboard without errors", async () => 
     const from = "Shipping software across the fjords";
     const start = source.indexOf(from);
 
-    return window.__studio.applyRemote({
-      author: "outside",
-      base: window.__studio.revision(),
-      edits: [
-        {
-          end: start + from.length,
-          file: "pages/landing.tsx",
-          insert: "Shipping software across the outer fjords",
-          start,
-        },
-      ],
-      id: "outside-1",
-    });
+    return window.__studio.agent([
+      {
+        end: start + from.length,
+        file: "pages/landing.tsx",
+        insert: "Shipping software across the outer fjords",
+        start,
+      },
+    ]);
   });
 
   expect(ok).toBe(true);

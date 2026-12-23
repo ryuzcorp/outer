@@ -263,6 +263,7 @@ export const Studio = () => {
     const ids = studio.touchedBy(files);
 
     if (ids.length > 0) {
+      touchLive(ids);
       void changed(ids, liveSet());
     }
   });
@@ -394,6 +395,16 @@ export const Studio = () => {
     }
   };
 
+  /**
+   * An edit puts its boards back in the live budget, as if just used: an
+   * outside edit wakes its board into a frame instead of queueing behind
+   * the snapshots.
+   */
+  const touchLive = (ids: readonly string[]): void => {
+    recent.set([...ids, ...recent().filter((entry) => !ids.includes(entry))].slice(0, 10));
+    syncLive();
+  };
+
   const reloadHost = (id: string): Promise<void> => {
     const host = box().hosts.get(id);
     const state = studio.state();
@@ -429,6 +440,7 @@ export const Studio = () => {
         const message = error instanceof Error ? error.message : String(error);
 
         writeCard(cards(), id, { dead: message });
+        studio.note(message);
       }
     })();
   };
@@ -925,6 +937,7 @@ export const Studio = () => {
 
       selection.set({ copy: hit.copy, file: found.file, index: found.index });
       sendPresence(id);
+      studio.note("");
       editing.set(new Set([...editing(), id]));
       writeCard(cards(), id, {
         text: {
@@ -985,8 +998,7 @@ export const Studio = () => {
       const edit = diffEdit(file, String(state.files.get(file)), source);
 
       if (edit) {
-        studio.text([edit]);
-        void changed(studio.touchedBy([edit.file]), liveSet());
+        applyText([edit]);
       }
     } catch {
       // Unparseable sources cannot take an edit: the note already names
@@ -1010,8 +1022,7 @@ export const Studio = () => {
       const edit = diffEdit(file, String(state.files.get(file)), after);
 
       if (edit) {
-        studio.text([edit]);
-        void changed(studio.touchedBy([edit.file]), liveSet());
+        applyText([edit]);
       }
     } catch {
       // Unparseable sources cannot take an edit: the note already names
@@ -1025,8 +1036,11 @@ export const Studio = () => {
       return;
     }
 
+    const ids = studio.touchedBy(edits.map((edit) => edit.file));
+
     studio.text(edits);
-    void changed(studio.touchedBy(edits.map((edit) => edit.file)), liveSet());
+    touchLive(ids);
+    void changed(ids, liveSet());
   };
 
   const undo = (): boolean => {
@@ -1036,7 +1050,10 @@ export const Studio = () => {
       return false;
     }
 
-    void changed(studio.touchedBy(filesChanged(before, studio.state().files)), liveSet());
+    const ids = studio.touchedBy(filesChanged(before, studio.state().files));
+
+    touchLive(ids);
+    void changed(ids, liveSet());
 
     return true;
   };
@@ -1048,7 +1065,10 @@ export const Studio = () => {
       return false;
     }
 
-    void changed(studio.touchedBy(filesChanged(before, studio.state().files)), liveSet());
+    const ids = studio.touchedBy(filesChanged(before, studio.state().files));
+
+    touchLive(ids);
+    void changed(ids, liveSet());
 
     return true;
   };
@@ -1060,7 +1080,10 @@ export const Studio = () => {
       return false;
     }
 
-    void changed(studio.touchedBy(filesChanged(before, studio.state().files)), liveSet());
+    const ids = studio.touchedBy(filesChanged(before, studio.state().files));
+
+    touchLive(ids);
+    void changed(ids, liveSet());
 
     return true;
   };
@@ -1286,6 +1309,7 @@ export const Studio = () => {
       hover: onHover,
       fail: (id, message) => {
         writeCard(cards(), id, { dead: message });
+        studio.note(message);
       },
       mount: (id, handles) => {
         cards().mounted.set(id, handles);

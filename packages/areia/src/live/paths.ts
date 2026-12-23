@@ -175,6 +175,10 @@ export const checkPagePath = (path: string): string | null => {
     return `${path} is not a page address in the project`;
   }
 
+  if (path === "/") {
+    return null;
+  }
+
   for (const segment of path.slice(1).split("/")) {
     if (segment === "" || segment === "." || segment === "..") {
       return `${path} is not a page address in the project`;

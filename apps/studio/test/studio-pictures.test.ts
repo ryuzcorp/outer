@@ -142,19 +142,14 @@ test("a looping artboard and a throwing one show their error while the rest pict
         const studio = window.__studio;
         const before = String(studio.state().files.get(args.file));
 
-        return studio.applyRemote({
-          author: "pictures-test",
-          base: studio.revision(),
-          edits: [
-            {
-              end: before.length,
-              file: args.file,
-              insert: `${args.attack}\n${before}`,
-              start: 0,
-            },
-          ],
-          id: `pictures-${args.file}-${String(Date.now())}`,
-        });
+        return studio.agent([
+          {
+            end: before.length,
+            file: args.file,
+            insert: `${args.attack}\n${before}`,
+            start: 0,
+          },
+        ]);
       },
       { attack, file },
     );

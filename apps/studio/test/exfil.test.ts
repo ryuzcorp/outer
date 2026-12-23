@@ -243,19 +243,14 @@ const poison = (attack: string): Promise<boolean> =>
       const studio = window.__studio;
       const before = String(studio.state().files.get(args.file));
 
-      return studio.applyRemote({
-        author: "exfil-test",
-        base: studio.revision(),
-        edits: [
-          {
-            end: before.length,
-            file: args.file,
-            insert: `${args.attack}\n${before}`,
-            start: 0,
-          },
-        ],
-        id: `exfil-${String(Date.now())}-${Math.random().toString(36).slice(2)}`,
-      });
+      return studio.agent([
+        {
+          end: before.length,
+          file: args.file,
+          insert: `${args.attack}\n${before}`,
+          start: 0,
+        },
+      ]);
     },
     { attack, file: EVIL_FILE },
   );

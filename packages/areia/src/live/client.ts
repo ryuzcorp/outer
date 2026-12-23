@@ -283,6 +283,52 @@ export class StudioClient {
     return Promise.resolve({ version: this.version });
   }
 
+  /**
+   * Apply an outside (agent) text edit, as a received room update arrives:
+   * one transaction under the agent origin, no flush back to the room.
+   * The agent UndoManager tracks it and remote listeners hear it, exactly
+   * like a wire delivery. True when anything applied.
+   */
+  submitAgentEdits(edits: readonly TextEdit[]): boolean {
+    if (edits.length === 0) {
+      return false;
+    }
+
+    this.doc.transact(() => {
+      applyTextEdits(this.doc, edits, AGENT_ORIGIN);
+    }, AGENT_ORIGIN);
+
+    return true;
+  }
+
+  /**
+   * Apply outside (agent) canvas ops, as a received room update arrives:
+   * validated first under the agent origin, no flush back to the room.
+   * Null when applied; a refusal names why and changes nothing.
+   */
+  submitAgentCanvasOps(ops: readonly CanvasOp[]): string | null {
+    if (ops.length === 0) {
+      return null;
+    }
+
+    let problem: string | null = null;
+    const before = Y.encodeStateVector(this.doc);
+
+    this.doc.transact(() => {
+      problem = applyCanvasOps(this.doc, ops, AGENT_ORIGIN);
+    }, AGENT_ORIGIN);
+
+    if (problem === null) {
+      return null;
+    }
+
+    if (!vectorsEqual(before, Y.encodeStateVector(this.doc))) {
+      this.agentUndo.undo();
+    }
+
+    return problem;
+  }
+
   /** Whether the person has anything to undo or redo right now. */
   canUndo(): boolean {
     return this.localUndo.canUndo();

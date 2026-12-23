@@ -231,9 +231,9 @@ test("a burst of outside edits lands on the live frame and the later picture", a
   for (let round = 0; round < 10; round += 1) {
     const text = `Fjord ${round}.`;
 
-    // eslint-disable-next-line no-await-in-loop -- each edit's base is the previous edit's revision.
+    // eslint-disable-next-line no-await-in-loop -- sequential edits: each builds on the previous one's text.
     const ok = await page.evaluate(
-      ({ from, n, insert }) => {
+      ({ from, insert }) => {
         const studio = window.__studio;
         const file = "pages/pricing.tsx";
         const start = String(studio.state().files.get(file)).indexOf(from);
@@ -242,14 +242,9 @@ test("a burst of outside edits lands on the live frame and the later picture", a
           throw new Error("anchor gone");
         }
 
-        return studio.applyRemote({
-          author: "burst",
-          base: studio.revision(),
-          edits: [{ end: start + from.length, file, insert, start }],
-          id: `burst-${String(n)}`,
-        });
+        return studio.agent([{ end: start + from.length, file, insert, start }]);
       },
-      { from: anchor, insert: text, n: round },
+      { from: anchor, insert: text },
     );
 
     expect(ok).toBe(true);
@@ -308,12 +303,7 @@ test("a burst of outside edits lands on the live frame and the later picture", a
     const state = studio.state();
     const start = String(state.files.get(file)).indexOf("Fjord 9.");
 
-    return studio.applyRemote({
-      author: "burst",
-      base: state.revision,
-      edits: [{ end: start + "Fjord 9.".length, file, insert: want, start }],
-      id: "burst-idle",
-    });
+    return studio.agent([{ end: start + "Fjord 9.".length, file, insert: want, start }]);
   }, "Fjord 10.");
 
   expect(idleOk).toBe(true);
@@ -364,9 +354,9 @@ test("edits around an eviction converge on the latest revision", async () => {
   for (let round = 0; round < 3; round += 1) {
     const text = `Fjord evict ${round}.`;
 
-    // eslint-disable-next-line no-await-in-loop -- each edit's base is the previous edit's revision.
+    // eslint-disable-next-line no-await-in-loop -- sequential edits: each builds on the previous one's text.
     const ok = await page.evaluate(
-      ({ insert, n }) => {
+      ({ insert }) => {
         const studio = window.__studio;
         const file = "pages/pricing.tsx";
         const state = studio.state();
@@ -376,14 +366,9 @@ test("edits around an eviction converge on the latest revision", async () => {
           throw new Error("anchor gone");
         }
 
-        return studio.applyRemote({
-          author: "evict",
-          base: state.revision,
-          edits: [{ end: start + 5, file, insert, start }],
-          id: `evict-${String(n)}`,
-        });
+        return studio.agent([{ end: start + 5, file, insert, start }]);
       },
-      { insert: text, n: round },
+      { insert: text },
     );
 
     expect(ok).toBe(true);
@@ -423,13 +408,13 @@ test("a burst of edits lands under CPU throttling", async () => {
 
     let anchor = "Fjord";
 
-    /* oxlint-disable eslint/no-await-in-loop -- each edit's base is the previous edit's revision; the burst races in-flight pictures on purpose. */
+    /* oxlint-disable eslint/no-await-in-loop -- sequential edits; the burst races in-flight pictures on purpose. */
     for (let round = 0; round < 5; round += 1) {
       const text = `Fjord slow ${round}.`;
 
       // eslint-disable-next-line no-await-in-loop -- sequential edits, racing pump.
       const ok = await page.evaluate(
-        ({ from, insert, n }) => {
+        ({ from, insert }) => {
           const studio = window.__studio;
           const file = "pages/pricing.tsx";
           const start = String(studio.state().files.get(file)).indexOf(from);
@@ -438,14 +423,9 @@ test("a burst of edits lands under CPU throttling", async () => {
             throw new Error("anchor gone");
           }
 
-          return studio.applyRemote({
-            author: "slow",
-            base: studio.revision(),
-            edits: [{ end: start + from.length, file, insert, start }],
-            id: `slow-${String(n)}`,
-          });
+          return studio.agent([{ end: start + from.length, file, insert, start }]);
         },
-        { from: anchor, insert: text, n: round },
+        { from: anchor, insert: text },
       );
 
       expect(ok).toBe(true);
@@ -629,12 +609,7 @@ test("a shared component edit keeps off-screen artboards idle", async () => {
       throw new Error("anchor gone");
     }
 
-    return studio.applyRemote({
-      author: "shared",
-      base: studio.revision(),
-      edits: [{ end: start + from.length, file, insert: "Headwind", start }],
-      id: "shared-1",
-    });
+    return studio.agent([{ end: start + from.length, file, insert: "Headwind", start }]);
   });
 
   expect(ok).toBe(true);
@@ -772,19 +747,14 @@ test("a runtime error after load shows on the artboard and in the status line", 
     const file = "pages/pricing.tsx";
     const source = String(studio.state().files.get(file));
 
-    return studio.applyRemote({
-      author: "poison",
-      base: studio.revision(),
-      edits: [
-        {
-          end: source.length,
-          file,
-          insert: '\nsetTimeout(() => {\n  throw new Error("boom-canvas-6");\n}, 500);\n',
-          start: source.length,
-        },
-      ],
-      id: "poison-6",
-    });
+    return studio.agent([
+      {
+        end: source.length,
+        file,
+        insert: '\nsetTimeout(() => {\n  throw new Error("boom-canvas-6");\n}, 500);\n',
+        start: source.length,
+      },
+    ]);
   });
 
   expect(ok).toBe(true);
@@ -818,19 +788,14 @@ test("a runtime error after load shows on the artboard and in the status line", 
     const file = "pages/pricing.tsx";
     const source = String(studio.state().files.get(file));
 
-    return studio.applyRemote({
-      author: "poison",
-      base: studio.revision(),
-      edits: [
-        {
-          end: source.length,
-          file,
-          insert: 'export default function Poison() {\n  throw new Error("boom-canvas-6");\n}\n',
-          start: 0,
-        },
-      ],
-      id: "poison-6-render",
-    });
+    return studio.agent([
+      {
+        end: source.length,
+        file,
+        insert: 'export default function Poison() {\n  throw new Error("boom-canvas-6");\n}\n',
+        start: 0,
+      },
+    ]);
   });
 
   expect(okRender).toBe(true);
@@ -878,12 +843,7 @@ test("text is edited in editor DOM: the frame never sees a keystroke", async () 
     (args: { file: string; recorder: string }) => {
       const studio = window.__studio;
 
-      return studio.applyRemote({
-        author: "text-test",
-        base: studio.revision(),
-        edits: [{ end: 0, file: args.file, insert: args.recorder, start: 0 }],
-        id: `text-recorder-${String(Date.now())}`,
-      });
+      return studio.agent([{ end: 0, file: args.file, insert: args.recorder, start: 0 }]);
     },
     { file: entryFile, recorder },
   );

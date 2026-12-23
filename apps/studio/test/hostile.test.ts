@@ -3,7 +3,7 @@ import { appendFileSync, writeFileSync } from "node:fs";
  * Hostile artboards: what project code can do to the editor, the artboard
  * and the user, run against the real built app with real frames.
  *
- * Every attack goes through the app's own pipeline (`applyRemote`, the same
+ * Every attack goes through the app's own pipeline (`agent`, the same
  * compile, the same `FrameHost`): the evil file replaces pages/pricing.tsx,
  * selecting pricing boots it in a live frame on its own hostname, and
  * landing next to it stays the normal control. A fresh page load between
@@ -137,21 +137,16 @@ const touchLanding = (): Promise<boolean> =>
     const before = String(studio.state().files.get(file));
 
     // A comment line: a valid edit that recompiles. Appending the file to
-    // itself (the old shape here) duplicates every declaration and the
-    // commit rightly refuses it.
-    return studio.applyRemote({
-      author: "hostile-test",
-      base: studio.revision(),
-      edits: [
-        {
-          end: before.length,
-          file,
-          insert: "\n// hostile-touch\n",
-          start: before.length,
-        },
-      ],
-      id: `hostile-touch-${String(Date.now())}`,
-    });
+    // itself duplicates every declaration and the checker rightly refuses
+    // to show it.
+    return studio.agent([
+      {
+        end: before.length,
+        file,
+        insert: "\n// hostile-touch\n",
+        start: before.length,
+      },
+    ]);
   });
 
 /** Replace the evil artboard's file with `attack` plus its own source. */
@@ -161,19 +156,14 @@ const poison = (attack: string): Promise<boolean> =>
       const studio = window.__studio;
       const before = String(studio.state().files.get(args.file));
 
-      return studio.applyRemote({
-        author: "hostile-test",
-        base: studio.revision(),
-        edits: [
-          {
-            end: before.length,
-            file: args.file,
-            insert: `${args.attack}\n${before}`,
-            start: 0,
-          },
-        ],
-        id: `hostile-${String(Date.now())}`,
-      });
+      return studio.agent([
+        {
+          end: before.length,
+          file: args.file,
+          insert: `${args.attack}\n${before}`,
+          start: 0,
+        },
+      ]);
     },
     { attack, file: EVIL_FILE },
   );
@@ -1511,19 +1501,14 @@ test("the frame cannot fetch, but its own source is readable same-realm", async 
       (args: { before: string; file: string }) => {
         const studio = window.__studio;
 
-        return studio.applyRemote({
-          author: "hostile-test",
-          base: studio.revision(),
-          edits: [
-            {
-              end: args.before.length,
-              file: args.file,
-              insert: "\n",
-              start: args.before.length,
-            },
-          ],
-          id: `hostile-evil-touch-${String(Date.now())}`,
-        });
+        return studio.agent([
+          {
+            end: args.before.length,
+            file: args.file,
+            insert: "\n",
+            start: args.before.length,
+          },
+        ]);
       },
       { before: evilBefore, file: EVIL_FILE },
     ),
@@ -1704,19 +1689,14 @@ test("two live artboards never share a hostname, and a wedged one works again la
         const studio = window.__studio;
         const before = String(studio.state().files.get(args.file));
 
-        return studio.applyRemote({
-          author: "hostile-test",
-          base: studio.revision(),
-          edits: [
-            {
-              end: before.length,
-              file: args.file,
-              insert: args.clean,
-              start: 0,
-            },
-          ],
-          id: `hostile-restore-${String(Date.now())}`,
-        });
+        return studio.agent([
+          {
+            end: before.length,
+            file: args.file,
+            insert: args.clean,
+            start: 0,
+          },
+        ]);
       },
       { clean, file: EVIL_FILE },
     ),
