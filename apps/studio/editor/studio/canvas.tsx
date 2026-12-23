@@ -20,9 +20,13 @@
 import * as stylex from "@stylexjs/stylex";
 import { Virtualizer } from "@tanstack/virtual-core";
 import type { Artboard } from "areia/stage";
+import { button } from "coatx/button";
+import { colors } from "coatx/tokens.stylex";
 import { atom, untrack, watch } from "ilha";
 import type { AtomHandle } from "ilha";
+import { Minus, Plus } from "lucide";
 
+import { Icon } from "../icon.tsx";
 import { ArtboardCard, LABEL_H, LABEL_MIN_ZOOM } from "./card.tsx";
 import type { CanvasActions } from "./card.tsx";
 import type { CardStore, ProjectRef, StudioActions } from "./cards.ts";
@@ -34,22 +38,24 @@ const MAX_ZOOM = 4;
 
 const clampZoom = (zoom: number): number => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
 
+/** Static zoom classes: one string each, no per-card component. */
+const zoomIconButton = button({ size: "iconSm", variant: "outline" });
+const zoomWideButton = button({ size: "sm", variant: "outline" });
+
 const styles = stylex.create({
   artboard: { position: "absolute", transformOrigin: "top left" },
-  empty: { color: "#64748b", fontSize: 14 },
+  empty: { color: colors.mutedForeground, fontSize: 14 },
   layer: { left: 0, position: "absolute", top: 0, transformOrigin: "0 0" },
   root: {
-    backgroundColor: "#f8fafc",
-    backgroundImage: "radial-gradient(#cbd5e1 1px, transparent 1px)",
+    // One dotted canvas for both themes: the tokens flip with the theme
+    // class on <html>, so no dark prop reaches the cards or the toolbar.
+    backgroundColor: colors.muted,
+    backgroundImage: `radial-gradient(${colors.border} 1px, transparent 1px)`,
     backgroundSize: "24px 24px",
     height: "100%",
     overflow: "clip",
     position: "relative",
     width: "100%",
-  },
-  rootDark: {
-    backgroundColor: "#0f172a",
-    backgroundImage: "radial-gradient(#334155 1px, transparent 1px)",
   },
   // Bottom left: the first row's labels live at the top, and the zoom
   // controls must never cover them on open.
@@ -62,24 +68,12 @@ const styles = stylex.create({
     zIndex: 10,
   },
   viewport: { height: "100%", position: "absolute", width: "100%" },
-  zoomButton: {
-    backgroundColor: "#fff",
-    borderColor: "#cbd5e1",
-    borderRadius: 8,
-    borderStyle: "solid",
-    borderWidth: 1,
-    color: "#0f172a",
-    cursor: "pointer",
-    fontSize: 13,
-    padding: "6px 12px",
-  },
 });
 
 export interface CanvasProps {
   readonly artboards: readonly Artboard[];
   readonly cards: CardStore;
   readonly actions: StudioActions;
-  readonly dark: AtomHandle<boolean>;
   readonly viewOnly: AtomHandle<boolean>;
   readonly zoom: AtomHandle<number>;
   readonly pan: AtomHandle<{ x: number; y: number }>;
@@ -415,22 +409,13 @@ export const InfiniteCanvas = (props: CanvasProps) => {
       initialRect: { height: state.size.height, width: state.size.width },
       onChange,
       overscan: 1,
-      scrollToFn: (
-        offset: number,
-        _options: { adjustments?: number; behavior?: ScrollBehavior },
-        instance: Virtualizer<HTMLElement, HTMLElement>,
-      ): void => {
-        // The canvas pans by transform and never scrolls; map a commanded
-        // offset back to pan so programmatic scrolls still land.
-        const zoom = untrack(() => props.zoom());
-        const { originX, originY } = box().grid.grid;
-        const position = untrack(() => pan());
-
-        if (instance.options.horizontal === true) {
-          actions.setPan(-offset - originX * zoom, position.y);
-        } else {
-          actions.setPan(position.x, -offset - originY * zoom);
-        }
+      // The canvas pans by transform and never scrolls, and nothing
+      // programmatic scrolls it: the observers are fed from the pan/zoom
+      // atoms, so a write-back would only fight the pan (the mount writes
+      // its zero over the initial pan and over fit's, and grid updates
+      // rewrite it again on every arrival). This stays a no-op.
+      scrollToFn: (): void => {
+        // Nothing scrolls programmatically, so there is nothing to map back.
       },
     };
 
@@ -509,20 +494,54 @@ export const InfiniteCanvas = (props: CanvasProps) => {
     );
   };
 
+  // The first view keeps a 28 px margin left and above the content: a
+  // fitted project that overflows the viewport left-aligns at that margin
+  // instead of touching (or crossing) the edge.
+  const FIRST_MARGIN = 28;
+
   const fit = (): void => {
     const { room } = session();
 
-    if (props.artboards.length === 0 || !room) {
+    // Live card state, not the scheduling render's props: the automatic
+    // first fit is scheduled from one render and fires after later ones,
+    // whose props this closure never sees. The room handle never changes
+    // after mount, so only the boards need the live read.
+    const boards = [...box().byId.values()];
+
+    if (boards.length === 0 || !room) {
       return;
     }
 
     const rect = room.getBoundingClientRect();
+
+    // A phone shows one whole artboard width, not the fitted project: the
+    // selected board (landing on open) fills the width at a 28 px margin.
+    if (untrack(() => props.viewOnly())) {
+      const selected = box().lastSelected;
+      const board = boards.find((entry) => entry.id === selected) ?? boards[0];
+
+      if (!board) {
+        return;
+      }
+
+      const zoom = Math.min(
+        MAX_ZOOM,
+        Math.max(0.001, (rect.width - FIRST_MARGIN * 2) / board.width),
+      );
+
+      const labelWorld = zoom >= LABEL_MIN_ZOOM ? LABEL_H / zoom : 0;
+      actions.setZoom(zoom);
+      actions.setPan(FIRST_MARGIN - board.x * zoom, FIRST_MARGIN - (board.y - labelWorld) * zoom);
+
+      return;
+    }
+
     let right = -Infinity;
     let bottom = -Infinity;
     let left = Infinity;
     let top = Infinity;
 
-    for (const artboard of props.artboards) {
+    for (const artboard of boards) {
       left = Math.min(left, artboard.x);
       top = Math.min(top, artboard.y);
       right = Math.max(right, artboard.x + artboard.width);
@@ -554,8 +573,14 @@ export const InfiniteCanvas = (props: CanvasProps) => {
 
     actions.setZoom(zoom);
     actions.setPan(
-      80 + (rect.width - 160 - (right - left) * zoom) / 2 - left * zoom,
-      80 + (rect.height - 160 - (bottom - topWithLabels) * zoom) / 2 - topWithLabels * zoom,
+      Math.max(
+        80 + (rect.width - 160 - (right - left) * zoom) / 2 - left * zoom,
+        FIRST_MARGIN - left * zoom,
+      ),
+      Math.max(
+        80 + (rect.height - 160 - (bottom - topWithLabels) * zoom) / 2 - topWithLabels * zoom,
+        FIRST_MARGIN - topWithLabels * zoom,
+      ),
     );
   };
 
@@ -602,13 +627,26 @@ export const InfiniteCanvas = (props: CanvasProps) => {
       { signal },
     );
 
-    // Start fitted to the whole project, once the room is measured.
-    requestAnimationFrame(() => {
-      if (!fitted().done) {
-        fitted().done = true;
-        fit();
+    // Start fitted to the whole project, once the room is measured and
+    // the first artboards have arrived: the live document loads after
+    // mount, and a one-shot frame would fit an empty project and mark it
+    // done, leaving the raw initial pan. Only the first fit is automatic.
+    const fitWhenReady = (): void => {
+      if (fitted().done) {
+        return;
       }
-    });
+
+      if (box().byId.size === 0 || box().size.width === 0) {
+        requestAnimationFrame(fitWhenReady);
+
+        return;
+      }
+
+      fitted().done = true;
+      fit();
+    };
+
+    requestAnimationFrame(fitWhenReady);
 
     signal.addEventListener("abort", () => {
       ro.disconnect();
@@ -733,11 +771,9 @@ export const InfiniteCanvas = (props: CanvasProps) => {
   syncGrid();
   ensureVirtualizers();
 
-  const dark = props.dark();
-
   return (
     <div
-      {...stylex.attrs(styles.root, dark && styles.rootDark)}
+      {...stylex.attrs(styles.root)}
       data-canvas=""
       ref={(element: HTMLElement | null) => {
         session().room = element;
@@ -801,20 +837,22 @@ export const InfiniteCanvas = (props: CanvasProps) => {
     >
       <div {...stylex.attrs(styles.toolbar)}>
         <button
-          {...stylex.attrs(styles.zoomButton)}
+          aria-label="Zoom in"
+          class={zoomIconButton}
           onclick={() => actions.setZoom(clampZoom(zoom() * 1.25))}
           type="button"
         >
-          +
+          <Icon icon={Plus} />
         </button>
         <button
-          {...stylex.attrs(styles.zoomButton)}
+          aria-label="Zoom out"
+          class={zoomIconButton}
           onclick={() => actions.setZoom(clampZoom(zoom() / 1.25))}
           type="button"
         >
-          −
+          <Icon icon={Minus} />
         </button>
-        <button {...stylex.attrs(styles.zoomButton)} onclick={fit} type="button">
+        <button aria-label="Zoom to fit" class={zoomWideButton} onclick={fit} type="button">
           Fit · {Math.round(zoom() * 100)}%
         </button>
       </div>

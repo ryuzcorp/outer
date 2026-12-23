@@ -17,11 +17,16 @@ import type { ProjectFiles } from "areia/project";
 import { findText, writeStyle, writeText } from "areia/source";
 import { liveIds } from "areia/stage";
 import type { Artboard } from "areia/stage";
+import { button } from "coatx/button";
 import { colors } from "coatx/tokens.stylex";
 import { theme } from "coatx/themes.stylex";
+import { tooltipContent } from "coatx/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@ilha/ui-sdk/tooltip";
 import { atom, untrack, watch } from "ilha";
 import type { AtomHandle } from "ilha";
+import { History, Moon, Redo2, Sun, Undo2 } from "lucide";
 
+import { Icon } from "../icon.tsx";
 import { stepFrame } from "../math.ts";
 import { resolveSelection } from "../selection.ts";
 import type { Selection } from "../selection.ts";
@@ -91,7 +96,9 @@ const followTheme = (dark: AtomHandle<boolean>): void => {
     }
 
     root.style.colorScheme = dark() ? "dark" : "light";
-    root.style.backgroundColor = dark() ? "#09090b" : "#ffffff";
+    // A token var, not a hard-coded shade: the page behind the app flips
+    // with the same theme class as the editor.
+    root.style.backgroundColor = colors.background;
   });
 };
 
@@ -139,6 +146,10 @@ const syncGuests = (presence: readonly PresenceView[], cards: CardStore): void =
   }
 };
 
+/** Static header button classes: one string each, shared by every render. */
+const headerIconButton = button({ size: "iconSm", variant: "outline" });
+const headerIconButtonDisabled = button({ disabled: true, size: "iconSm", variant: "outline" });
+
 const styles = stylex.create({
   column: {
     display: "flex",
@@ -149,16 +160,29 @@ const styles = stylex.create({
   header: {
     alignItems: "center",
     display: "flex",
-    gap: 12,
-    padding: "8px 12px",
+    flexShrink: 0,
+    gap: 8,
+    height: 46,
+    paddingLeft: 12,
+    paddingRight: 12,
   },
   main: { display: "flex", flexGrow: 1, minHeight: 0 },
-  name: { color: colors.foreground, fontSize: 15, fontWeight: 700, margin: 0 },
+  name: {
+    color: colors.foreground,
+    flexShrink: 0,
+    fontSize: 15,
+    fontWeight: 700,
+    margin: 0,
+  },
   notice: {
-    backgroundColor: "#fef9c3",
-    color: "#713f12",
+    backgroundColor: colors.muted,
+    color: colors.mutedForeground,
+    flexShrink: 0,
     fontSize: 13,
+    overflow: "hidden",
     padding: "6px 12px",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   // The whole app paints below the pool's picture frames (positioned above
   // at 1% opacity for full-rate compositor paints): opaque everywhere, in
@@ -174,7 +198,15 @@ const styles = stylex.create({
     position: "relative",
     zIndex: 1,
   },
-  status: { color: colors.mutedForeground, fontSize: 13, marginLeft: 8 },
+  status: {
+    color: colors.warning,
+    flexGrow: 1,
+    fontSize: 13,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
 });
 
 /** Old source to new source, as one `TextEdit`. Null when identical. */
@@ -385,15 +417,7 @@ export const Studio = () => {
   /** Benchmark comparison: render every artboard, no virtualization. */
   const flat = new URLSearchParams(window.location.search).get("flat") === "1";
 
-  // The header note always reports something that needs attention (a
-  // reconnect, a refusal, a broken file), so it wears the coatx warning
-  // token, which reads on both themes, not the muted body colour.
-  const chrome = (): { background: string; text: string } =>
-    dark()
-      ? { background: "#1e293b", text: "#e2e8f0" }
-      : { background: "#ffffff", text: "#0f172a" };
-
-  const noteColor = colors.warning;
+  const noteText = "Editing needs a larger screen. Pan, zoom and play work here.";
 
   // Plain values would be reborn on every render; this box lives on.
   const box = atom.lazy<StudioBox>(
@@ -1544,7 +1568,9 @@ export const Studio = () => {
         throw new Error("no 2d context");
       }
 
-      context.fillStyle = chrome().background;
+      // The room behind the composed shot: the token light/dark paper,
+      // resolved here because a 2d context takes no var().
+      context.fillStyle = dark() ? "#09090b" : "#ffffff";
       context.fillRect(0, 0, width, height);
 
       for (const { board, canvas: picture } of placed) {
@@ -1805,105 +1831,90 @@ export const Studio = () => {
 
   const picked = resolveSelection(state.outline, selection());
   const backed = viewOnly();
+  const { undoable } = state;
+  const { redoable } = state;
+  const isDark = dark();
 
   return (
-    <main
-      {...stylex.attrs(styles.root)}
-      data-studio=""
-      style={{ backgroundColor: chrome().background, color: chrome().text }}
-    >
+    <main {...stylex.attrs(styles.root)} data-studio="">
       <header {...stylex.attrs(styles.header)}>
-        <h1 {...stylex.attrs(styles.name)} style={{ color: chrome().text }}>
-          Studio
-        </h1>
-        <button
-          data-theme-toggle=""
-          onclick={() => {
-            const next = !dark();
-
-            dark.set(next);
-            storeTheme(next);
-          }}
-          style={{
-            backgroundColor: "transparent",
-            border: "1px solid #94a3b8",
-            borderRadius: 8,
-            color: chrome().text,
-            cursor: "pointer",
-            fontSize: 13,
-            padding: "6px 12px",
-          }}
-          type="button"
-        >
-          {dark() ? "Light" : "Dark"}
-        </button>
-        <button
-          data-undo=""
-          disabled={!state.undoable}
-          onclick={() => {
-            undo();
-          }}
-          style={{
-            backgroundColor: "transparent",
-            border: "1px solid #94a3b8",
-            borderRadius: 8,
-            color: chrome().text,
-            cursor: "pointer",
-            fontSize: 13,
-            opacity: state.undoable ? 1 : 0.4,
-            padding: "6px 12px",
-          }}
-          type="button"
-        >
-          Undo
-        </button>
-        <button
-          data-redo=""
-          disabled={!state.redoable}
-          onclick={() => {
-            redo();
-          }}
-          style={{
-            backgroundColor: "transparent",
-            border: "1px solid #94a3b8",
-            borderRadius: 8,
-            color: chrome().text,
-            cursor: "pointer",
-            fontSize: 13,
-            opacity: state.redoable ? 1 : 0.4,
-            padding: "6px 12px",
-          }}
-          type="button"
-        >
-          Redo
-        </button>
-        {state.agentUndoable ? (
-          <button
-            data-undo-agent=""
+        <h1 {...stylex.attrs(styles.name)}>Studio</h1>
+        <Tooltip>
+          <TooltipTrigger
+            aria-label="Undo"
+            class={undoable ? headerIconButton : headerIconButtonDisabled}
+            data-undo=""
+            disabled={!undoable}
             onclick={() => {
-              undoAgent();
-            }}
-            style={{
-              backgroundColor: "transparent",
-              border: "1px solid #94a3b8",
-              borderRadius: 8,
-              color: chrome().text,
-              cursor: "pointer",
-              fontSize: 13,
-              padding: "6px 12px",
+              undo();
             }}
             type="button"
           >
-            Undo what the agent did
-          </button>
+            <Icon icon={Undo2} />
+          </TooltipTrigger>
+          <TooltipContent class={tooltipContent()}>Undo</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger
+            aria-label="Redo"
+            class={redoable ? headerIconButton : headerIconButtonDisabled}
+            data-redo=""
+            disabled={!redoable}
+            onclick={() => {
+              redo();
+            }}
+            type="button"
+          >
+            <Icon icon={Redo2} />
+          </TooltipTrigger>
+          <TooltipContent class={tooltipContent()}>Redo</TooltipContent>
+        </Tooltip>
+        {state.agentUndoable ? (
+          <Tooltip>
+            <TooltipTrigger
+              aria-label="Undo what the agent did"
+              class={headerIconButton}
+              data-undo-agent=""
+              onclick={() => {
+                undoAgent();
+              }}
+              type="button"
+            >
+              <Icon icon={History} />
+            </TooltipTrigger>
+            <TooltipContent class={tooltipContent()}>Undo what the agent did</TooltipContent>
+          </Tooltip>
         ) : null}
-        <span {...stylex.attrs(styles.status)} role="status" style={{ color: noteColor }}>
-          {state.note}
-        </span>
+        {state.note ? (
+          <span {...stylex.attrs(styles.status)} role="status" title={state.note}>
+            {state.note}
+          </span>
+        ) : (
+          <span {...stylex.attrs(styles.status)} role="status" />
+        )}
+        <Tooltip>
+          <TooltipTrigger
+            aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
+            class={headerIconButton}
+            data-theme-toggle=""
+            onclick={() => {
+              const next = !dark();
+
+              dark.set(next);
+              storeTheme(next);
+            }}
+            type="button"
+          >
+            <Icon icon={isDark ? Sun : Moon} />
+          </TooltipTrigger>
+          <TooltipContent class={tooltipContent()}>
+            {isDark ? "Switch to light theme" : "Switch to dark theme"}
+          </TooltipContent>
+        </Tooltip>
       </header>
       {backed ? (
-        <p {...stylex.attrs(styles.notice)}>
-          Editing needs a larger screen. Pan, zoom and play work here.
+        <p {...stylex.attrs(styles.notice)} title={noteText}>
+          {noteText}
         </p>
       ) : null}
       <div {...stylex.attrs(styles.main)}>
@@ -1912,7 +1923,6 @@ export const Studio = () => {
             actions={actions}
             artboards={state.manifest.artboards}
             cards={cards()}
-            dark={dark}
             flat={flat}
             pan={pan}
             pinned={editing()}
@@ -1941,7 +1951,6 @@ export const Studio = () => {
         </div>
         {backed ? null : (
           <RightPanel
-            dark={dark()}
             element={picked}
             files={state.shown}
             onStyle={editStyle}

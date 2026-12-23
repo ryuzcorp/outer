@@ -4,7 +4,7 @@ import { findText, readStyle } from "areia/source";
 import type { StyleValue } from "areia/source";
 import { input } from "coatx/input";
 import { textarea } from "coatx/textarea";
-import { colors, radii } from "coatx/tokens.stylex";
+import { colors } from "coatx/tokens.stylex";
 
 import type { SelectedElement } from "./selection.ts";
 
@@ -32,23 +32,17 @@ const styles = stylex.create({
     gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.2fr)",
   },
   root: {
-    backgroundColor: colors.card,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    borderStyle: "solid",
-    borderWidth: 1,
+    // No card of its own: the panel paints the one background.
     boxSizing: "border-box",
     display: "flex",
     flexDirection: "column",
-    flexShrink: 0,
+    flexGrow: 1,
     fontSize: 13,
     gap: 12,
+    minHeight: 0,
     overflowY: "auto",
     padding: 12,
-    width: 300,
   },
-  rootLight: { backgroundColor: "#ffffff", borderColor: "#e2e8f0" },
-  textLight: { color: "#475569" },
   swatch: {
     backgroundColor: "transparent",
     borderWidth: 0,
@@ -82,18 +76,16 @@ const liveValue =
   };
 
 interface PropertyProps {
-  readonly dark: boolean;
   readonly onChange: (value: string) => void;
   readonly style: StyleValue;
 }
 
-const Property = ({ dark, onChange, style }: PropertyProps) => {
+const Property = ({ onChange, style }: PropertyProps) => {
   const { locked, property, value } = style;
-  const dim = !dark && styles.textLight;
 
   return (
     <label {...stylex.attrs(styles.property)}>
-      <span {...stylex.attrs(styles.label, dim)} title={property}>
+      <span {...stylex.attrs(styles.label)} title={property}>
         {property}
       </span>
       {locked === undefined ? (
@@ -115,7 +107,7 @@ const Property = ({ dark, onChange, style }: PropertyProps) => {
           />
         </span>
       ) : (
-        <span {...stylex.attrs(styles.label, dim)} title={locked}>
+        <span {...stylex.attrs(styles.label)} title={locked}>
           🔒 {locked}
         </span>
       )}
@@ -124,21 +116,17 @@ const Property = ({ dark, onChange, style }: PropertyProps) => {
 };
 
 export interface InspectorProps {
-  readonly dark: boolean;
   readonly element: SelectedElement | null;
   readonly files: ProjectFiles;
   readonly onStyle: (id: string, property: string, value: string) => void;
   readonly onText: (value: string) => void;
 }
 
-export const Inspector = ({ dark, element, files, onStyle, onText }: InspectorProps) => {
-  const root = dark ? styles.root : [styles.root, styles.rootLight];
-  const dim = !dark && styles.textLight;
-
+export const Inspector = ({ element, files, onStyle, onText }: InspectorProps) => {
   if (!element) {
     return (
-      <aside {...stylex.attrs(root)} aria-label="Inspector">
-        <p {...stylex.attrs(styles.empty, dim)}>
+      <aside {...stylex.attrs(styles.root)} aria-label="Inspector">
+        <p {...stylex.attrs(styles.empty)}>
           Click something on the canvas to edit it. Double-click text to type in place.
         </p>
       </aside>
@@ -149,14 +137,14 @@ export const Inspector = ({ dark, element, files, onStyle, onText }: InspectorPr
   const text = findText(files, file, source.start);
 
   return (
-    <aside {...stylex.attrs(root)} aria-label="Inspector">
+    <aside {...stylex.attrs(styles.root)} aria-label="Inspector">
       <div>
         <h2 {...stylex.attrs(styles.heading)}>&lt;{source.tag}&gt;</h2>
-        <p {...stylex.attrs(styles.hint, dim)}>{file}</p>
+        <p {...stylex.attrs(styles.hint)}>{file}</p>
       </div>
       {text ? (
         <label>
-          <span {...stylex.attrs(styles.label, dim)}>Text</span>
+          <span {...stylex.attrs(styles.label)}>Text</span>
           <textarea
             class={textarea()}
             disabled={text.locked !== undefined}
@@ -165,7 +153,7 @@ export const Inspector = ({ dark, element, files, onStyle, onText }: InspectorPr
             ref={liveValue(text.value)}
           />
           {text.locked === undefined ? null : (
-            <p {...stylex.attrs(styles.hint, dim)}>🔒 {text.locked}</p>
+            <p {...stylex.attrs(styles.hint)}>🔒 {text.locked}</p>
           )}
         </label>
       ) : null}
@@ -174,7 +162,6 @@ export const Inspector = ({ dark, element, files, onStyle, onText }: InspectorPr
           <h3 {...stylex.attrs(styles.heading)}>{id}</h3>
           {readStyle(String(files.get(file)), id).map((style) => (
             <Property
-              dark={dark}
               key={`${file}:${source.start}:${id}.${style.property}`}
               onChange={(value: string) => onStyle(id, style.property, value)}
               style={style}

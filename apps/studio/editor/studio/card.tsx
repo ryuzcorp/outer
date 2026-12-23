@@ -11,6 +11,8 @@
 
 import * as stylex from "@stylexjs/stylex";
 import type { Artboard, FrameBox, FrameStyle } from "areia/stage";
+import { button } from "coatx/button";
+import { colors, shadows } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 import type { AtomHandle } from "ilha";
 
@@ -28,10 +30,22 @@ export const LABEL_H = 22;
  */
 export const LABEL_MIN_ZOOM = 0.25;
 
+/**
+ * The selection accent: one indigo, on white paper and on both canvas
+ * themes. The element outline always sits on the artboard's white paper;
+ * the label and the presence outline sit on the canvas, so this shade
+ * reads on both the light and the dark canvas.
+ */
+export const SELECTION = "#6366f1";
+
+/** Static retry class: one string for every card, no per-card component. */
+const retryButton = button({ size: "sm", variant: "outline" });
+
 const styles = stylex.create({
   body: {
-    backgroundColor: "#fff",
-    boxShadow: "0 2px 16px rgba(15, 23, 42, 0.18)",
+    // Artboards stay white paper in both themes.
+    backgroundColor: "#ffffff",
+    boxShadow: shadows.md,
     overflow: "clip",
     position: "relative",
   },
@@ -39,8 +53,8 @@ const styles = stylex.create({
   outer: { position: "absolute" },
   dead: {
     alignItems: "center",
-    backgroundColor: "#fef2f2",
-    color: "#b91c1c",
+    backgroundColor: colors.card,
+    color: colors.destructive,
     display: "flex",
     flexDirection: "column",
     fontSize: 14,
@@ -60,7 +74,7 @@ const styles = stylex.create({
     transformOrigin: "top left",
   },
   label: {
-    color: "#475569",
+    color: colors.mutedForeground,
     fontSize: 12,
     fontWeight: 600,
     overflow: "clip",
@@ -69,14 +83,16 @@ const styles = stylex.create({
     userSelect: "none",
     whiteSpace: "nowrap",
   },
-  labelSelected: { color: "#4f46e5" },
+  labelSelected: { color: SELECTION },
   outline: {
-    borderColor: "#4f46e5",
+    borderColor: SELECTION,
     borderStyle: "solid",
     borderWidth: 2,
     boxSizing: "border-box",
     pointerEvents: "none",
     position: "absolute",
+    // Above someone else's outline, below the resize handles.
+    zIndex: 3,
   },
   overlay: {
     height: "100%",
@@ -86,24 +102,31 @@ const styles = stylex.create({
     width: "100%",
   },
   presence: {
-    borderColor: "#f59e0b",
+    borderColor: colors.warning,
     borderStyle: "solid",
     borderWidth: 2,
     boxSizing: "border-box",
     pointerEvents: "none",
     position: "absolute",
+    // Below the own-selection outline, so both stay visible on one board.
+    zIndex: 2,
   },
+  // Someone else's name badge: top right, above the artboard, so it never
+  // covers the artboard's own label on the left.
   presenceName: {
-    backgroundColor: "#f59e0b",
-    color: "#451a03",
+    backgroundColor: colors.warning,
+    borderRadius: 6,
+    color: colors.warningForeground,
     fontSize: 12,
     fontWeight: 700,
+    maxWidth: "100%",
     overflow: "clip",
     padding: "2px 6px",
     position: "absolute",
+    right: 0,
     textOverflow: "ellipsis",
     top: 0,
-    transformOrigin: "top left",
+    transformOrigin: "top right",
     userSelect: "none",
     whiteSpace: "nowrap",
   },
@@ -119,8 +142,8 @@ const styles = stylex.create({
   },
   waiting: {
     alignItems: "center",
-    backgroundColor: "#f1f5f9",
-    color: "#94a3b8",
+    backgroundColor: colors.muted,
+    color: colors.mutedForeground,
     display: "flex",
     fontSize: 14,
     height: "100%",
@@ -695,6 +718,7 @@ export const ArtboardCard = (props: CardProps) => {
           <div {...stylex.attrs(styles.dead)}>
             <span>{dead}</span>
             <button
+              class={retryButton}
               onpointerdown={(event: PointerEvent) => event.stopPropagation()}
               onclick={() => actions.retry(artboard.id)}
               type="button"
@@ -716,6 +740,9 @@ export const ArtboardCard = (props: CardProps) => {
                   height: `${String(12 * counter)}px`,
                   position: "absolute",
                   width: `${String(12 * counter)}px`,
+                  // Handles draw above the own-selection outline and
+                  // someone else's presence outline alike.
+                  zIndex: "4",
                   ...(corner.includes("n")
                     ? { top: `${String(-6 * counter)}px` }
                     : { bottom: `${String(-6 * counter)}px` }),
@@ -726,7 +753,7 @@ export const ArtboardCard = (props: CardProps) => {
               >
                 <div
                   style={{
-                    backgroundColor: "#4f46e5",
+                    backgroundColor: SELECTION,
                     height: "12px",
                     transform: `scale(${String(counter)})`,
                     transformOrigin: "top left",
