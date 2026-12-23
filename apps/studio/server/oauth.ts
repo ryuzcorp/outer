@@ -2,7 +2,7 @@
 import { Effect, Option } from "effect";
 
 import { OUTER_CHANNEL } from "../editor/outer/channel.ts";
-import { OuterError, signedOut } from "./http.ts";
+import { OuterError, routeOrigin, signedOut } from "./http.ts";
 import type { RouteContext } from "./http.ts";
 import { authorizeUrl, clientIdFor, outerUrl as outerOrigin, tradeTokens } from "./oauth-client.ts";
 import { readCookie, writeCookie } from "./session.ts";
@@ -20,43 +20,42 @@ const base64Url = (bytes: Uint8Array): string => {
 
 const randomText = (): string => base64Url(crypto.getRandomValues(new Uint8Array(32)));
 
-const callbackUrl = ({ req }: RouteContext): string => new URL("/outer/callback", req.raw.url).href;
+const callbackUrl = (origin: string): string => new URL("/outer/callback", origin).href;
 
 const requestTokens = (
   context: RouteContext,
   grant: Record<string, string>,
+  origin: string,
 ): Effect.Effect<Session, OuterError> =>
-  Effect.tryPromise({
-    catch: () => new OuterError({ message: "Outer is not reachable right now.", status: 502 }),
-    try: async () => {
-      const tokens = await tradeTokens(outerOrigin(context.env), {
-        client_id: clientIdFor(context.req.raw),
-        ...grant,
-      });
+  Effect.gen(function* steps() {
+    const tokens = yield* Effect.tryPromise({
+      catch: () => new OuterError({ message: "Outer is not reachable right now.", status: 502 }),
+      try: () =>
+        tradeTokens(outerOrigin(context.env), {
+          client_id: clientIdFor(origin),
+          ...grant,
+        }),
+    });
 
-      if (tokens === null || tokens.refreshToken === null) {
-        throw new Error("Outer refused the grant.");
-      }
+    if (tokens === null || tokens.refreshToken === null) {
+      return yield* Effect.fail(
+        new OuterError({ message: "Outer refused the grant.", status: 401 }),
+      );
+    }
 
-      return {
-        accessToken: tokens.accessToken,
-        expiresAt: Date.now() + tokens.expiresInMs,
-        refreshToken: tokens.refreshToken,
-      };
-    },
-  }).pipe(
-    Effect.mapError((error) =>
-      error instanceof OuterError
-        ? error
-        : new OuterError({ message: "Outer refused the grant.", status: 401 }),
-    ),
-  );
+    return {
+      accessToken: tokens.accessToken,
+      expiresAt: Date.now() + tokens.expiresInMs,
+      refreshToken: tokens.refreshToken,
+    };
+  });
 
 /** Send the popup to Outer's sign-in page. */
 export const startSignIn = (context: RouteContext): Effect.Effect<Response, OuterError> =>
   Effect.gen(function* steps() {
     const outer = outerOrigin(context.env);
-    const clientId = clientIdFor(context.req.raw);
+    const origin = yield* routeOrigin(context);
+    const clientId = clientIdFor(origin);
     const state = randomText();
     const verifier = randomText();
 
@@ -69,7 +68,7 @@ export const startSignIn = (context: RouteContext): Effect.Effect<Response, Oute
     const location = authorizeUrl(outer, {
       challenge,
       clientId,
-      redirectUri: callbackUrl(context),
+      redirectUri: callbackUrl(origin),
       resource: `${outer}/mcp`,
       scope: "apps offline_access",
       state,
@@ -78,7 +77,7 @@ export const startSignIn = (context: RouteContext): Effect.Effect<Response, Oute
     return new Response(null, {
       headers: {
         Location: location,
-        "Set-Cookie": writeCookie(context, "login", { state, verifier }),
+        "Set-Cookie": writeCookie(context, "login", { state, verifier }, origin),
       },
       status: 302,
     });
@@ -111,41 +110,49 @@ export const popupPage = (message: string, cookies: string[]): Response => {
 };
 
 /** Outer sent the popup back: trade the code for tokens. */
-export const finishSignIn = (context: RouteContext): Effect.Effect<Response> =>
+export const finishSignIn = (context: RouteContext): Effect.Effect<Response, OuterError> =>
   Effect.gen(function* steps() {
-    const query = new URL(context.req.raw.url).searchParams;
-    const login = Option.getOrNull(yield* readCookie(context, "login"));
-    const code = query.get("code");
+    const origin = yield* routeOrigin(context);
 
-    if (
-      !login ||
-      !code ||
-      query.get("state") !== login.state ||
-      query.get("iss") !== outerOrigin(context.env)
-    ) {
-      return yield* signedOut();
-    }
+    return yield* Effect.gen(function* inner() {
+      const query = new URL(context.req.raw.url).searchParams;
+      const login = Option.getOrNull(yield* readCookie(context, "login"));
+      const code = query.get("code");
 
-    const session = yield* requestTokens(context, {
-      code,
-      code_verifier: login.verifier,
-      grant_type: "authorization_code",
-      redirect_uri: callbackUrl(context),
-    });
+      if (
+        !login ||
+        !code ||
+        query.get("state") !== login.state ||
+        query.get("iss") !== outerOrigin(context.env)
+      ) {
+        return yield* signedOut();
+      }
 
-    return popupPage("Connected. You can close this window.", [
-      writeCookie(context, "session", session),
-      writeCookie(context, "login", null),
-    ]);
-  }).pipe(
-    Effect.catchTag("OuterError", () =>
-      Effect.succeed(
-        popupPage("Signing in did not work. Close this window and try again.", [
-          writeCookie(context, "login", null),
-        ]),
+      const session = yield* requestTokens(
+        context,
+        {
+          code,
+          code_verifier: login.verifier,
+          grant_type: "authorization_code",
+          redirect_uri: callbackUrl(origin),
+        },
+        origin,
+      );
+
+      return popupPage("Connected. You can close this window.", [
+        writeCookie(context, "session", session, origin),
+        writeCookie(context, "login", null, origin),
+      ]);
+    }).pipe(
+      Effect.catchTag("OuterError", () =>
+        Effect.succeed(
+          popupPage("Signing in did not work. Close this window and try again.", [
+            writeCookie(context, "login", null, origin),
+          ]),
+        ),
       ),
-    ),
-  );
+    );
+  });
 
 /**
  * The current session, renewed when it is about to end. `cookie` is set after
@@ -156,6 +163,8 @@ export const currentSession = (
   context: RouteContext,
 ): Effect.Effect<{ readonly cookie?: string; readonly session: Session }, OuterError> =>
   Effect.gen(function* steps() {
+    const origin = yield* routeOrigin(context);
+
     const session = yield* readCookie(context, "session").pipe(
       Effect.flatMap(Effect.fromOption),
       Effect.mapError(signedOut),
@@ -165,20 +174,25 @@ export const currentSession = (
       return { session };
     }
 
-    const renewed = yield* requestTokens(context, {
-      grant_type: "refresh_token",
-      refresh_token: session.refreshToken,
-    }).pipe(Effect.mapError(signedOut));
+    const renewed = yield* requestTokens(
+      context,
+      {
+        grant_type: "refresh_token",
+        refresh_token: session.refreshToken,
+      },
+      origin,
+    ).pipe(Effect.mapError(signedOut));
 
     return {
-      cookie: writeCookie(context, "session", renewed),
+      cookie: writeCookie(context, "session", renewed, origin),
       session: renewed,
     };
   });
 
 /** Forget the session here, and ask Outer to forget it too. */
-export const signOut = (context: RouteContext): Effect.Effect<Response> =>
+export const signOut = (context: RouteContext): Effect.Effect<Response, OuterError> =>
   Effect.gen(function* steps() {
+    const origin = yield* routeOrigin(context);
     const session = Option.getOrNull(yield* readCookie(context, "session"));
 
     for (const token of session ? [session.refreshToken, session.accessToken] : []) {
@@ -191,7 +205,7 @@ export const signOut = (context: RouteContext): Effect.Effect<Response> =>
     }
 
     return new Response(null, {
-      headers: { "Set-Cookie": writeCookie(context, "session", null) },
+      headers: { "Set-Cookie": writeCookie(context, "session", null, origin) },
       status: 204,
     });
   });

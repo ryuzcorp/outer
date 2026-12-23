@@ -182,20 +182,28 @@ export default defineRoom({
     state,
   },
   messages: { client: clientMessage, server: serverMessage },
-  onBeforeConnect(ctx) {
+  async onBeforeConnect(ctx) {
     // Authorized BEFORE the upgrade is accepted: a socket without an
     // account never exists, so there is no waiting room, no pending cap
     // and no 5 s timer. D1 trouble answers 503, never a sign-out.
-    return authorizeRoom(
+    const verdict = await authorizeRoom(
       storeForDatabase(dbOf(ctx)),
       envOf(ctx),
       ctx.request,
       projectOf(ctx.params),
-    ).then((verdict) =>
-      "grant" in verdict
-        ? undefined
-        : new Response("not allowed", { status: verdict.refusal.status }),
     );
+
+    if ("grant" in verdict) {
+      return;
+    }
+
+    if (verdict.refusal.status === 500) {
+      console.error(
+        `[studio] STUDIO_ORIGIN is not set and ${new URL(ctx.request.url).host} is not local; refusing the upgrade.`,
+      );
+    }
+
+    return new Response("not allowed", { status: verdict.refusal.status });
   },
   async onConnect(ctx) {
     const project = projectOf(ctx.params);

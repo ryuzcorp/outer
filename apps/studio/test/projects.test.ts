@@ -21,7 +21,8 @@ import type { KeyStore } from "../server/live/durable.ts";
 import { fakeStore } from "./fake-store.ts";
 import type { FakeStore } from "./fake-store.ts";
 
-const env: StudioEnv = { STUDIO_ACCOUNTS: "*" };
+const ORIGIN = "http://studio.test";
+const env: StudioEnv = { STUDIO_ACCOUNTS: "*", STUDIO_ORIGIN: ORIGIN };
 
 const signed = async (store: FakeStore, account = "acct-1"): Promise<string> => {
   const id = await mintSession(store, account, "Ada");
@@ -220,8 +221,8 @@ test("the home props sign out to nobody and list to members", async () => {
   const store = fakeStore();
   const bare = new Request("http://studio.test/");
 
-  expect(await homeProps(bare, env, store)).toEqual({ account: null, projects: [] });
-  expect(await homeProps(bare, { STUDIO_ACCOUNTS: "other" }, store)).toEqual({
+  expect(await homeProps(bare, env, store, ORIGIN)).toEqual({ account: null, projects: [] });
+  expect(await homeProps(bare, { STUDIO_ACCOUNTS: "other" }, store, ORIGIN)).toEqual({
     account: null,
     projects: [],
   });
@@ -233,6 +234,7 @@ test("the home props sign out to nobody and list to members", async () => {
     new Request("http://studio.test/", { headers: { cookie } }),
     env,
     store,
+    ORIGIN,
   );
 
   expect(home.account?.displayName).toBe("Ada");
@@ -251,6 +253,7 @@ test("a project page opens only for its owner", async () => {
       env,
       store,
       id,
+      ORIGIN,
     );
 
   expect(await page("", created.id)).toBe(false);

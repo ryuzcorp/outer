@@ -21,6 +21,7 @@ import {
 } from "./auth.ts";
 import type { StudioEnv } from "./auth.ts";
 import { authorizeUrl, clientIdFor, fetchAccount, outerUrl, tradeTokens } from "./oauth-client.ts";
+import { studioOrigin, unconfigured } from "./origin.ts";
 import { darkClasses, firstPaintTheme } from "./theme-script.ts";
 
 // The same theme rule as the app: the first-paint script sets the dark
@@ -57,6 +58,12 @@ const notOpen = (cookies: string[]): Response =>
 
 /** `GET /auth/sign-in`: start the OAuth trip, remembering where to return. */
 export const startSignIn = async (req: Request, env: StudioEnv): Promise<Response> => {
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    return unconfigured(req);
+  }
+
   const outer = outerUrl(env);
 
   const login = {
@@ -69,13 +76,13 @@ export const startSignIn = async (req: Request, env: StudioEnv): Promise<Respons
     headers: {
       Location: authorizeUrl(outer, {
         challenge: await pkceChallenge(login.verifier),
-        clientId: clientIdFor(req),
-        redirectUri: new URL("/auth/callback", req.url).href,
-        resource: `${new URL(req.url).origin}/mcp`,
+        clientId: clientIdFor(origin),
+        redirectUri: new URL("/auth/callback", origin).href,
+        resource: `${origin}/mcp`,
         scope: "studio",
         state: login.state,
       }),
-      "Set-Cookie": loginCookie(req, login),
+      "Set-Cookie": loginCookie(origin, login),
     },
     status: 302,
   });
@@ -91,9 +98,15 @@ export const finishSignIn = async (
   env: StudioEnv,
   store: StudioStore,
 ): Promise<Response> => {
-  const clear = loginCookie(req, null);
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    return unconfigured(req);
+  }
+
+  const clear = loginCookie(origin, null);
   const query = new URL(req.url).searchParams;
-  const login = readLogin(req);
+  const login = readLogin(origin, req);
   const code = query.get("code");
 
   if (
@@ -110,11 +123,11 @@ export const finishSignIn = async (
 
   try {
     tokens = await tradeTokens(outerUrl(env), {
-      client_id: clientIdFor(req),
+      client_id: clientIdFor(origin),
       code,
       code_verifier: login.verifier,
       grant_type: "authorization_code",
-      redirect_uri: new URL("/auth/callback", req.url).href,
+      redirect_uri: new URL("/auth/callback", origin).href,
     });
   } catch {
     return failed([clear]);
@@ -141,7 +154,7 @@ export const finishSignIn = async (
   return new Response(null, {
     headers: [
       ["Location", safeNext(login.next)],
-      ["Set-Cookie", sessionCookie(req, id)],
+      ["Set-Cookie", sessionCookie(origin, id)],
       ["Set-Cookie", clear],
     ],
     status: 302,
@@ -149,19 +162,29 @@ export const finishSignIn = async (
 };
 
 /** `POST /auth/sign-out`: delete the session. Same-origin only. */
-export const signOut = async (req: Request, store: StudioStore): Promise<Response> => {
-  if (!isSameOrigin(req)) {
+export const signOut = async (
+  req: Request,
+  env: StudioEnv,
+  store: StudioStore,
+): Promise<Response> => {
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    return unconfigured(req);
+  }
+
+  if (!isSameOrigin(origin, req)) {
     return Response.json({ error: "Not allowed from here." }, { status: 403 });
   }
 
-  const id = readSessionId(req);
+  const id = readSessionId(origin, req);
 
   if (id !== null) {
     await store.deleteSession(await hashId(id));
   }
 
   return new Response(null, {
-    headers: { "Set-Cookie": sessionCookie(req, null) },
+    headers: { "Set-Cookie": sessionCookie(origin, null) },
     status: 204,
   });
 };
@@ -171,8 +194,9 @@ export const currentAccount = (
   req: Request,
   env: StudioEnv,
   store: StudioStore,
+  origin: string,
 ): Promise<{ readonly accountId: string; readonly displayName: string } | null> => {
-  const id = readSessionId(req);
+  const id = readSessionId(origin, req);
 
   if (id === null) {
     return Promise.resolve(null);

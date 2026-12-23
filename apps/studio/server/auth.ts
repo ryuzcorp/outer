@@ -13,6 +13,7 @@ const LOGIN_TTL_S = 600;
 export interface StudioEnv {
   readonly OUTER_URL?: string;
   readonly STUDIO_ACCOUNTS?: string;
+  readonly STUDIO_ORIGIN?: string;
 }
 
 /** What a sign-in attempt carries across the trip to Outer and back. */
@@ -63,13 +64,14 @@ export const pkceChallenge = async (verifier: string): Promise<string> => {
 /**
  * With this prefix a browser only accepts the cookie from this exact
  * host, so a sibling subdomain cannot plant its own session. It needs
- * HTTPS, so plain http (localhost) uses the bare name.
+ * HTTPS, so plain http (localhost) uses the bare name. The origin is
+ * always STUDIO_ORIGIN, never the request URL.
  */
-const cookieName = (url: string, base: string): string =>
-  (url.startsWith("https:") ? "__Host-" : "") + base;
+const cookieName = (origin: string, base: string): string =>
+  (origin.startsWith("https:") ? "__Host-" : "") + base;
 
-const cookieValue = (headers: Headers, url: string, base: string): string | null => {
-  const name = cookieName(url, base);
+const cookieValue = (headers: Headers, origin: string, base: string): string | null => {
+  const name = cookieName(origin, base);
 
   const pair = headers
     .get("cookie")
@@ -88,8 +90,8 @@ const cookieValue = (headers: Headers, url: string, base: string): string | null
 };
 
 /** Read the login attempt a callback must complete, if it parses. */
-export const readLogin = (req: Request): LoginState | null => {
-  const raw = cookieValue(req.headers, req.url, "studio_login");
+export const readLogin = (origin: string, req: Request): LoginState | null => {
+  const raw = cookieValue(req.headers, origin, "studio_login");
 
   if (raw === null) {
     return null;
@@ -103,8 +105,8 @@ export const readLogin = (req: Request): LoginState | null => {
 };
 
 /** Read the session id the browser presents, if any. */
-export const readSessionId = (req: Request): string | null => {
-  const raw = cookieValue(req.headers, req.url, "studio_session");
+export const readSessionId = (origin: string, req: Request): string | null => {
+  const raw = cookieValue(req.headers, origin, "studio_session");
 
   if (raw === null) {
     return null;
@@ -118,18 +120,23 @@ export const readSessionId = (req: Request): string | null => {
 };
 
 /** A `Set-Cookie` value for the login attempt; null clears it. */
-export const loginCookie = (req: Request, login: LoginState | null): string =>
-  bakeCookie(req, "studio_login", login === null ? null : JSON.stringify(login), LOGIN_TTL_S);
+export const loginCookie = (origin: string, login: LoginState | null): string =>
+  bakeCookie(origin, "studio_login", login === null ? null : JSON.stringify(login), LOGIN_TTL_S);
 
 /** A `Set-Cookie` value for the session; null clears it. */
-export const sessionCookie = (req: Request, id: string | null): string =>
-  bakeCookie(req, "studio_session", id === null ? null : JSON.stringify(id), SESSION_TTL_MS / 1000);
+export const sessionCookie = (origin: string, id: string | null): string =>
+  bakeCookie(
+    origin,
+    "studio_session",
+    id === null ? null : JSON.stringify(id),
+    SESSION_TTL_MS / 1000,
+  );
 
-const bakeCookie = (req: Request, base: string, value: string | null, maxAge: number): string => {
-  const secure = req.url.startsWith("https:");
+const bakeCookie = (origin: string, base: string, value: string | null, maxAge: number): string => {
+  const secure = origin.startsWith("https:");
 
   return [
-    `${cookieName(req.url, base)}=${value === null ? "" : encodeURIComponent(value)}`,
+    `${cookieName(origin, base)}=${value === null ? "" : encodeURIComponent(value)}`,
     `Max-Age=${value === null ? 0 : maxAge}`,
     "Path=/",
     "HttpOnly",
@@ -181,5 +188,5 @@ export const accountAllowed = (env: StudioEnv, accountId: string): boolean => {
 };
 
 /** This request comes from our own origin (browsers always send it). */
-export const isSameOrigin = (req: Request): boolean =>
-  req.headers.get("origin") === new URL(req.url).origin;
+export const isSameOrigin = (origin: string, req: Request): boolean =>
+  req.headers.get("origin") === origin;

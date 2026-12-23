@@ -10,6 +10,7 @@ import { authorizeSession, MAX_PROJECTS, newProjectId } from "./accounts.ts";
 import type { Authorized, StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
 import { readSessionId } from "./auth.ts";
+import { studioOrigin, unconfigured } from "./origin.ts";
 import { BodyError, readJsonBody } from "./live/body.ts";
 import { MAX_PROJECT_BODY_BYTES } from "./live/limits.ts";
 
@@ -43,8 +44,13 @@ const badBody = (error: BodyError): Response =>
   );
 
 /** The session behind the request, proved again. Null when signed out. */
-const caller = (req: Request, env: StudioEnv, store: StudioStore): Promise<Authorized | null> => {
-  const id = readSessionId(req);
+const caller = (
+  origin: string,
+  req: Request,
+  env: StudioEnv,
+  store: StudioStore,
+): Promise<Authorized | null> => {
+  const id = readSessionId(origin, req);
 
   if (id === null) {
     return Promise.resolve(null);
@@ -120,7 +126,13 @@ export const createProject = async (
   store: StudioStore,
   rooms: ProjectSeed,
 ): Promise<Response> => {
-  const account = await caller(req, env, store);
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    return unconfigured(req);
+  }
+
+  const account = await caller(origin, req, env, store);
 
   if (account === null) {
     return unauthorized();
@@ -162,7 +174,13 @@ export const renameProject = async (
   store: StudioStore,
   id: string,
 ): Promise<Response> => {
-  const account = await caller(req, env, store);
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    return unconfigured(req);
+  }
+
+  const account = await caller(origin, req, env, store);
 
   if (account === null) {
     return unauthorized();
@@ -206,7 +224,13 @@ export const deleteProject = async (
   rooms: ProjectWipe,
   id: string,
 ): Promise<Response> => {
-  const account = await caller(req, env, store);
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    return unconfigured(req);
+  }
+
+  const account = await caller(origin, req, env, store);
 
   if (account === null) {
     return unauthorized();
@@ -256,8 +280,9 @@ export const homeProps = async (
   req: Request,
   env: StudioEnv,
   store: StudioStore,
+  origin: string,
 ): Promise<HomeProps> => {
-  const account = await caller(req, env, store);
+  const account = await caller(origin, req, env, store);
 
   if (account === null) {
     return { account: null, projects: [] };
@@ -275,8 +300,9 @@ export const projectPageAllowed = async (
   env: StudioEnv,
   store: StudioStore,
   id: string,
+  origin: string,
 ): Promise<boolean> => {
-  const account = await caller(req, env, store);
+  const account = await caller(origin, req, env, store);
 
   if (account === null) {
     return false;

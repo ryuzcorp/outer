@@ -1,7 +1,8 @@
 import type { Option } from "effect";
 import { Effect, Schema } from "effect";
 
-import type { RouteContext } from "./http.ts";
+import { routeOrigin } from "./http.ts";
+import type { OuterError, RouteContext } from "./http.ts";
 
 /**
  * The publish connection's tokens. Page scripts never see them. The client
@@ -31,39 +32,44 @@ type Cookies = typeof COOKIES;
 
 /**
  * With this prefix a browser only accepts the cookie from this exact host, so
- * a sibling subdomain cannot plant its own session. It needs HTTPS.
+ * a sibling subdomain cannot plant its own session. It needs HTTPS. The
+ * origin is always STUDIO_ORIGIN, never the request URL.
  */
-const cookieName = ({ url }: Request, key: keyof Cookies): string =>
-  (url.startsWith("https:") ? "__Host-" : "") + COOKIES[key].name;
+const cookieName = (origin: string, key: keyof Cookies): string =>
+  (origin.startsWith("https:") ? "__Host-" : "") + COOKIES[key].name;
 
 export const readCookie = <K extends keyof Cookies>(
-  { req }: RouteContext,
+  context: RouteContext,
   key: K,
-): Effect.Effect<Option.Option<Cookies[K]["schema"]["Type"]>> => {
-  const { schema } = COOKIES[key];
-  const name = cookieName(req.raw, key);
+): Effect.Effect<Option.Option<Cookies[K]["schema"]["Type"]>, OuterError> =>
+  routeOrigin(context).pipe(
+    Effect.flatMap((origin) => {
+      const { schema } = COOKIES[key];
+      const name = cookieName(origin, key);
 
-  const pair = req.raw.headers
-    .get("cookie")
-    ?.split("; ")
-    .find((entry) => entry.startsWith(`${name}=`));
+      const pair = context.req.raw.headers
+        .get("cookie")
+        ?.split("; ")
+        .find((entry) => entry.startsWith(`${name}=`));
 
-  return Effect.try(() =>
-    JSON.parse(decodeURIComponent(pair?.slice(name.length + 1) ?? "null")),
-  ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(schema)), Effect.option);
-};
+      return Effect.try(() =>
+        JSON.parse(decodeURIComponent(pair?.slice(name.length + 1) ?? "null")),
+      ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(schema)), Effect.option);
+    }),
+  );
 
 /** A `Set-Cookie` value; null deletes the cookie. */
 export const writeCookie = <K extends keyof Cookies>(
-  { req }: RouteContext,
+  _context: RouteContext,
   key: K,
   value: Cookies[K]["schema"]["Type"] | null,
+  origin: string,
 ): string => {
   const { maxAge } = COOKIES[key];
-  const isSecure = req.raw.url.startsWith("https:");
+  const isSecure = origin.startsWith("https:");
 
   return [
-    `${cookieName(req.raw, key)}=${value === null ? "" : encodeURIComponent(JSON.stringify(value))}`,
+    `${cookieName(origin, key)}=${value === null ? "" : encodeURIComponent(JSON.stringify(value))}`,
     `Max-Age=${value === null ? 0 : maxAge}`,
     "Path=/",
     "HttpOnly",

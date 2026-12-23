@@ -18,8 +18,14 @@ export class BodyError extends Error {
   }
 }
 
-/** Parse `req`'s JSON body, refusing bodies past `maxBytes`. */
+/** Parse `req`'s JSON body: only `application/json` (415 otherwise), refusing bodies past `maxBytes`. */
 export const readJsonBody = async (req: Request, maxBytes: number): Promise<JsonValue> => {
+  const media = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+
+  if (media !== "application/json") {
+    throw new BodyError(415, "the body must be JSON");
+  }
+
   const declared = Number(req.headers.get("content-length") ?? "0");
 
   if (declared > maxBytes) {

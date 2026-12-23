@@ -24,7 +24,7 @@ let env: StudioEnv;
 
 beforeEach(async () => {
   outer = await startFakeOuter();
-  env = { OUTER_URL: outer.url, STUDIO_ACCOUNTS: "acct-test-1" };
+  env = { OUTER_URL: outer.url, STUDIO_ACCOUNTS: "acct-test-1", STUDIO_ORIGIN: STUDIO };
 });
 
 afterEach(() => outer.close());
@@ -82,6 +82,7 @@ test("signing in lands on next with our own session, forgetting Outer's token", 
     new Request(`${STUDIO}/`, { headers: { cookie: cookiesOf(answer) } }),
     env,
     store,
+    STUDIO,
   );
 
   expect(account?.accountId).toBe("acct-test-1");
@@ -208,15 +209,16 @@ test("signing out deletes the session and clears the cookie", async () => {
 
   const left = await signOut(
     new Request(`${STUDIO}/auth/sign-out`, { headers: { cookie, origin: STUDIO }, method: "POST" }),
+    env,
     store,
   );
 
   expect(left.status).toBe(204);
   expect(store.sessions.size).toBe(0);
 
-  expect(await currentAccount(new Request(`${STUDIO}/`, { headers: { cookie } }), env, store)).toBe(
-    null,
-  );
+  expect(
+    await currentAccount(new Request(`${STUDIO}/`, { headers: { cookie } }), env, store, STUDIO),
+  ).toBe(null);
 });
 
 test("sign-out from another website is refused", async () => {
@@ -227,6 +229,7 @@ test("sign-out from another website is refused", async () => {
       headers: { origin: "https://evil.test" },
       method: "POST",
     }),
+    env,
     store,
   );
 
@@ -234,7 +237,7 @@ test("sign-out from another website is refused", async () => {
 });
 
 test("the client document names Outer Studio with both redirect URIs", () => {
-  const document: ClientDocument = clientDocument(new Request(`${STUDIO}/oauth/client.json`));
+  const document: ClientDocument = clientDocument(STUDIO);
 
   expect(document.client_id).toBe(`${STUDIO}/oauth/client.json`);
   expect(document.client_name).toBe("Outer Studio");
@@ -252,5 +255,7 @@ test("a login cookie that does not parse completes nothing", async () => {
   );
 
   expect(await answer.text()).toContain("did not work");
-  expect(readLogin(new Request(STUDIO, { headers: { cookie: "studio_login=%%%" } }))).toBe(null);
+  expect(readLogin(STUDIO, new Request(STUDIO, { headers: { cookie: "studio_login=%%%" } }))).toBe(
+    null,
+  );
 });

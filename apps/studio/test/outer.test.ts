@@ -143,7 +143,7 @@ const contextFor = (
   cookie = "",
   headers: Record<string, string> = {},
 ): RouteContext => ({
-  env: { OUTER_URL: outerAddress },
+  env: { OUTER_URL: outerAddress, STUDIO_ORIGIN: EDITOR },
   req: {
     raw: new Request(EDITOR + route, { headers: { cookie, ...headers } }),
   },
@@ -157,11 +157,16 @@ const cookiesOf = (response: Response): string =>
     .join("; ");
 
 const signedIn = (accessToken = "access", expiresIn = 3_600_000): string =>
-  writeCookie(contextFor("/"), "session", {
-    accessToken,
-    expiresAt: Date.now() + expiresIn,
-    refreshToken: "refresh-1",
-  });
+  writeCookie(
+    contextFor("/"),
+    "session",
+    {
+      accessToken,
+      expiresAt: Date.now() + expiresIn,
+      refreshToken: "refresh-1",
+    },
+    EDITOR,
+  );
 
 test("signing in, using, renewing and leaving an account", async () => {
   const start = await respond(startSignIn(contextFor("/outer/connect")));
@@ -232,11 +237,16 @@ test.each(["state=other", "state=STATE&iss=https://evil.test", "code="])(
 );
 
 test("without a session, or with one Outer no longer accepts, it asks to connect", async () => {
-  const expired = writeCookie(contextFor("/"), "session", {
-    accessToken: "access",
-    expiresAt: 0,
-    refreshToken: "revoked",
-  });
+  const expired = writeCookie(
+    contextFor("/"),
+    "session",
+    {
+      accessToken: "access",
+      expiresAt: 0,
+      refreshToken: "revoked",
+    },
+    EDITOR,
+  );
 
   const responses = await Promise.all(
     ["", "__Host-areia_outer=garbage", expired, signedIn("revoked")].map((cookie) =>

@@ -9,6 +9,7 @@ import { authorizeSessionHash } from "./accounts.ts";
 import type { StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
 import { hashId, readSessionId } from "./auth.ts";
+import { studioOrigin } from "./origin.ts";
 
 export interface RoomGrant {
   readonly accountId: string;
@@ -16,7 +17,10 @@ export interface RoomGrant {
   readonly idHash: string;
 }
 
-export type RoomRefusal = { readonly status: 401 } | { readonly status: 503 };
+export type RoomRefusal =
+  | { readonly status: 401 }
+  | { readonly status: 500 }
+  | { readonly status: 503 };
 
 /**
  * The one read the upgrade and the once-a-minute recheck share: the
@@ -52,14 +56,21 @@ export const authorizeRoom = async (
   req: Request,
   projectId: string,
 ): Promise<{ grant: RoomGrant } | { refusal: RoomRefusal }> => {
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    // Fail closed without logging here: the route logs once per upgrade.
+    return { refusal: { status: 500 } };
+  }
+
   // Browsers always send Origin on the upgrade; a missing or foreign one
   // is refused, so only our own pages open sockets.
-  if (req.headers.get("origin") !== new URL(req.url).origin) {
+  if (req.headers.get("origin") !== origin) {
     return { refusal: { status: 401 } };
   }
 
   try {
-    const id = readSessionId(req);
+    const id = readSessionId(origin, req);
 
     if (id === null) {
       return { refusal: { status: 401 } };

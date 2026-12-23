@@ -18,6 +18,7 @@ import {
   verifyStudioToken,
 } from "../server/mcp-auth.ts";
 import { OuterFetchError, outerUrl } from "../server/oauth-client.ts";
+import { studioOrigin, unconfigured } from "../server/origin.ts";
 import { createProjectRow } from "../server/projects.ts";
 import { buildSampleUpdate } from "../sample.ts";
 
@@ -42,7 +43,14 @@ const unauthorized = (origin: string): Response =>
 
 export const POST = defineHandler(async (context) => {
   const req = context.req.raw;
-  const { origin } = new URL(req.url);
+  // SAFETY: Void types the env as its own bindings object; the vars below
+  // are plain strings, documented in the README and checked with `in`.
+  const env = context.env as StudioEnv;
+  const origin = studioOrigin(env, req);
+
+  if (origin === null) {
+    return unconfigured(req);
+  }
 
   // A browser Origin that is not ours is refused; other clients send none.
   const requestOrigin = req.headers.get("origin");
@@ -53,11 +61,6 @@ export const POST = defineHandler(async (context) => {
 
   const header = req.headers.get("authorization") ?? "";
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-
-  // SAFETY: Void types the env as its own bindings object; the two vars
-  // below are plain strings, documented in the README and checked with
-  // `in` before use.
-  const env = context.env as StudioEnv;
 
   if (token === "") {
     return unauthorized(origin);

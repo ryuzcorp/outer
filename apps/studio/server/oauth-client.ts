@@ -20,7 +20,7 @@ export const outerUrl = (env: StudioEnv): string => {
 };
 
 /** This app's client id: the metadata document Outer fetches. */
-export const clientIdFor = (req: Request): string => `${new URL(req.url).origin}/oauth/client.json`;
+export const clientIdFor = (origin: string): string => `${origin}/oauth/client.json`;
 
 /** The document Outer fetches for the client id: our name and the two redirect URIs our flows use. */
 export interface ClientDocument {
@@ -29,15 +29,11 @@ export interface ClientDocument {
   readonly redirect_uris: readonly string[];
 }
 
-export const clientDocument = (req: Request): ClientDocument => {
-  const { origin } = new URL(req.url);
-
-  return {
-    client_id: `${origin}/oauth/client.json`,
-    client_name: "Outer Studio",
-    redirect_uris: [`${origin}/auth/callback`, `${origin}/outer/callback`],
-  };
-};
+export const clientDocument = (origin: string): ClientDocument => ({
+  client_id: `${origin}/oauth/client.json`,
+  client_name: "Outer Studio",
+  redirect_uris: [`${origin}/auth/callback`, `${origin}/outer/callback`],
+});
 
 /** Where the browser goes to approve: code + PKCE S256, per OAuth 2.1. */
 export const authorizeUrl = (
