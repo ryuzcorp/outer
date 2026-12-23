@@ -202,7 +202,13 @@ async fn api_connections(
         Ok(account) => account,
         Err(res) => return *res,
     };
-    match auth::list_connections(&mcp.pool, &account.id).await {
+    match auth::list_connections(
+        &mcp.pool,
+        mcp.auth.config.studio_resource.as_deref(),
+        &account.id,
+    )
+    .await
+    {
         Ok(grants) => ok_json(json!({
             "console_session": "web",
             "connections": grants.iter().map(|g| json!({
@@ -211,6 +217,7 @@ async fn api_connections(
                 "client_name": g.client_name,
                 "host": g.client_host,
                 "scope": g.scope,
+                "product": g.product,
                 "created_at": g.created_at,
                 "last_used_at": g.last_used_at,
             })).collect::<Vec<_>>(),

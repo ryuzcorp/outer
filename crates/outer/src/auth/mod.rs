@@ -220,6 +220,10 @@ pub struct ConnectionInfo {
     pub client_name: Option<String>,
     pub client_host: Option<String>,
     pub scope: String,
+    /// Which product the grant is for: `"studio"` for the Studio resource,
+    /// `"outer"` for Outer's MCP (including pre-Studio rows, which store no
+    /// resource and mean Outer's MCP).
+    pub product: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
 }
@@ -995,7 +999,7 @@ pub async fn revoke_api_key(
     Ok(result.rows_affected() > 0)
 }
 
-/// One consent row with the client label: consent id, clientId, consent/client names, host, scopes, created, last used.
+/// One consent row with the client label: consent id, clientId, consent/client names, host, scopes, resource, created, last used.
 type ConnectionRow = (
     String,
     String,
@@ -1003,17 +1007,19 @@ type ConnectionRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
     i64,
     Option<i64>,
 );
 
 pub async fn list_connections(
     pool: &SqlitePool,
+    studio_resource: Option<&str>,
     account_id: &str,
 ) -> anyhow::Result<Vec<ConnectionInfo>> {
     let rows: Vec<ConnectionRow> =
         sqlx::query_as(
-            "SELECT c.id, c.clientId, c.clientName, o.name, o.host, c.scopes, c.createdAt, c.lastUsedAt \
+            "SELECT c.id, c.clientId, c.clientName, o.name, o.host, c.scopes, c.resources, c.createdAt, c.lastUsedAt \
              FROM oauthConsent c LEFT JOIN oauthClient o ON o.clientId = c.clientId \
              WHERE c.userId = ? AND c.revokedAt IS NULL ORDER BY c.createdAt",
         )
@@ -1030,15 +1036,22 @@ pub async fn list_connections(
                 client_name,
                 client_host,
                 scope,
+                resource,
                 created_at,
                 last_used_at,
             )| {
+                let product = match (studio_resource, resource.as_deref()) {
+                    (Some(studio), Some(resource)) if resource == studio => "studio",
+                    _ => "outer",
+                }
+                .to_string();
                 ConnectionInfo {
                     grant_id,
                     client_id,
                     client_name: grant_name.or(client_name),
                     client_host,
                     scope,
+                    product,
                     created_at,
                     last_used_at,
                 }

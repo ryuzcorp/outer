@@ -167,9 +167,13 @@ async fn api_keys_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, To
 }
 
 async fn connections_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, ToolError> {
-    let grants = auth::list_connections(&ctx.state.pool, account_id)
-        .await
-        .map_err(internal)?;
+    let grants = auth::list_connections(
+        &ctx.state.pool,
+        ctx.state.auth.config.studio_resource.as_deref(),
+        account_id,
+    )
+    .await
+    .map_err(internal)?;
     Ok(grants
         .iter()
         .map(|g| {
@@ -179,6 +183,7 @@ async fn connections_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>,
                 "client_name": g.client_name,
                 "host": g.client_host,
                 "scope": g.scope,
+                "product": g.product,
                 "created_at": g.created_at,
                 "last_used_at": g.last_used_at,
             })
