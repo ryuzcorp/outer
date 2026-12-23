@@ -338,6 +338,133 @@ test("display names hold any printable characters", () => {
   expect(client.undo()).toBe(false);
 });
 
+/**
+ * A socket the test drives by hand: open, message and close arrive when
+ * the test dispatches them, and every send is recorded.
+ */
+class FakeSocket extends EventTarget {
+  readonly sent: string[] = [];
+  readyState = 1;
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(): void {
+    this.readyState = 3;
+  }
+}
+
+const liveClient = (
+  events: {
+    onAuthLost?: () => void;
+    onStatus?: (status: string) => void;
+  } = {},
+) => {
+  const sockets: FakeSocket[] = [];
+
+  const client = new StudioClient("", "test", events, {
+    createWebSocket: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+
+      // SAFETY: the test drives the socket by hand; only the listener
+      // and send shapes matter, never a real connection.
+      // eslint-disable-next-line anti-slop/no-chained-type-assertions -- FakeSocket is a structural stand-in for the transport surface the client uses.
+      return socket as unknown as WebSocket;
+    },
+    heartbeatMs: 0,
+    retryDelay: () => 0,
+  });
+
+  const socket = (): FakeSocket => {
+    const current = sockets.at(-1);
+
+    if (current === undefined) {
+      throw new Error("no socket yet");
+    }
+
+    return current;
+  };
+
+  return { client, socket, socketCount: () => sockets.length };
+};
+
+const openSocket = (socket: FakeSocket): void => {
+  socket.dispatchEvent(new Event("open"));
+};
+
+const closeSocket = (socket: FakeSocket, code: number): void => {
+  socket.dispatchEvent(new CloseEvent("close", { code }));
+};
+
+test("a 4001 after a working connection fires onAuthLost once, then stays shut", () => {
+  const statuses: string[] = [];
+  let lost = 0;
+
+  const { client, socket, socketCount } = liveClient({
+    onAuthLost: () => {
+      lost += 1;
+    },
+    onStatus: (status) => {
+      statuses.push(status);
+    },
+  });
+
+  client.connect();
+  openSocket(socket());
+  closeSocket(socket(), 4001);
+
+  expect(lost).toBe(1);
+  expect(statuses).toContain("closed");
+  // No reconnect: the session is gone, knocking again would only fail.
+  expect(socketCount()).toBe(1);
+  client.close();
+});
+
+test("a 4001 before the first open never fires onAuthLost", () => {
+  let lost = 0;
+  const statuses: string[] = [];
+
+  const { client, socket } = liveClient({
+    onAuthLost: () => {
+      lost += 1;
+    },
+    onStatus: (status) => {
+      statuses.push(status);
+    },
+  });
+
+  client.connect();
+  closeSocket(socket(), 4001);
+
+  expect(lost).toBe(0);
+  expect(statuses).toContain("closed");
+  client.close();
+});
+
+test("unsent edits round-trip through a stash", () => {
+  const { client } = liveClient();
+
+  expect(client.unsentUpdate()).toBe(null);
+
+  client.seed((doc) => {
+    textOf(doc, "a.txt").insert(0, "hello");
+  });
+
+  const unsent = client.unsentUpdate();
+
+  if (unsent === null) {
+    throw new Error("expected an unsent update");
+  }
+
+  const next = liveClient().client;
+
+  expect(next.applyUnsent(unsent)).toBe(true);
+  expect(next.applyUnsent("not an update")).toBe(false);
+  expect(readText(next.doc, "a.txt")?.toString()).toBe("hello");
+  client.close();
+  next.close();
+});
+
 test("the checker still refuses text that stops parsing", () => {
   expect(() => checkArtboard("a.tsx", "export default ((")).toThrow();
   expect(() => checkArtboard("a.tsx", "export default 1")).not.toThrow();
