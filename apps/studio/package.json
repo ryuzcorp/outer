@@ -11,17 +11,18 @@
     "test": "vp test run"
   },
   "dependencies": {
-    "@ilha/ui-sdk": "0.1.0-beta.3",
-    "@stylexjs/stylex": "0.19.2",
+    "@ilha/ui-sdk": "catalog:",
+    "@stylexjs/stylex": "catalog:",
     "@tanstack/virtual-core": "3.22.2",
-    "@ui-sdk/core": "0.1.0-beta.25",
+    "@ui-sdk/core": "catalog:",
     "areia": "workspace:*",
-    "coatx": "^0.1.0-beta.4",
+    "coatx": "catalog:",
     "create-vice": "0.1.7",
     "effect": "^4.2.1",
     "fflate": "^0.8.2",
-    "ilha": "^0.17.4",
-    "lucide": "^1.94.0"
+    "ilha": "catalog:",
+    "lucide": "catalog:",
+    "yjs": "13.6.33"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261217.1",
@@ -30,8 +31,9 @@
     "@types/node": "26.6.11",
     "@vitejs/plugin-basic-ssl": "^2.1.0",
     "playwright": "1.65.1",
+    "typescript": "7.1.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
-    "vite-plus": "1.11.0",
+    "vite-plus": "catalog:",
     "void": "^1.18.1"
   }
 }

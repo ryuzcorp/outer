@@ -24,6 +24,7 @@
     "./live": "./src/live/index.ts"
   },
   "scripts": {
+    "check:frame": "bun ./check-frame-bundle.ts",
     "typecheck": "tsc --noEmit",
     "test": "vp test run"
   },
@@ -31,10 +32,10 @@
     "@babel/standalone": "8.1.9",
     "@mediabunny/aac-encoder": "^1.66.5",
     "@oxc-parser/binding-wasm32-wasip1": "0.164.0",
-    "@stylexjs/babel-plugin": "0.19.2",
-    "@stylexjs/stylex": "0.19.2",
+    "@stylexjs/babel-plugin": "catalog:",
+    "@stylexjs/stylex": "catalog:",
     "effect": "^4.2.1",
-    "ilha": "^0.17.4",
+    "ilha": "catalog:",
     "mediabunny": "1.66.5",
     "oxc-parser": "0.164.0",
     "yjs": "13.6.33"
@@ -44,7 +45,8 @@
     "@types/babel__standalone": "^7.1.9",
     "@types/node": "26.6.11",
     "playwright": "1.65.1",
+    "typescript": "7.1.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
-    "vite-plus": "1.11.0"
+    "vite-plus": "catalog:"
   }
 }
