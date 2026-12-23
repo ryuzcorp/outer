@@ -1152,42 +1152,24 @@ pub async fn resolve_bearer(
             return Ok(None);
         }
         let hash = tokens::sha256_hex(token);
-        // Unset, this is the query it always was: every stored row means
-        // Outer's MCP, byte for byte. Configured, a grant belongs to
-        // exactly one resource: Studio tokens are refused here exactly like
-        // invalid ones (they authenticate at Studio's own endpoint), and
-        // `t.resources IS NULL` is a pre-Studio row, which means Outer's
-        // MCP.
-        let row: Option<(String, String, String, i64, Option<i64>)> =
-            if cfg.studio_resource.is_some() {
-                sqlx::query_as(
-                    "SELECT c.id, c.userId, u.email, c.createdAt, c.lastUsedAt \
-                 FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
-                 JOIN user u ON u.id = c.userId \
-                 WHERE t.token = ? AND t.expiresAt > ? \
-                   AND (t.revoked IS NULL OR t.revoked = 0) \
-                   AND c.revokedAt IS NULL AND u.banned = 0 \
-                   AND (t.resources = ? OR t.resources IS NULL)",
-                )
-                .bind(&hash)
-                .bind(now)
-                .bind(&cfg.resource)
-                .fetch_optional(pool)
-                .await?
-            } else {
-                sqlx::query_as(
-                    "SELECT c.id, c.userId, u.email, c.createdAt, c.lastUsedAt \
-                 FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
-                 JOIN user u ON u.id = c.userId \
-                 WHERE t.token = ? AND t.expiresAt > ? \
-                   AND (t.revoked IS NULL OR t.revoked = 0) \
-                   AND c.revokedAt IS NULL AND u.banned = 0",
-                )
-                .bind(&hash)
-                .bind(now)
-                .fetch_optional(pool)
-                .await?
-            };
+        // A grant belongs to exactly one resource. A token for any other one
+        // (Studio's, say) is refused here like an invalid token, whether or
+        // not that resource is still configured. NULL is a row from before
+        // resources were stored, which means Outer's MCP.
+        let row: Option<(String, String, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT c.id, c.userId, u.email, c.createdAt, c.lastUsedAt \
+             FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
+             JOIN user u ON u.id = c.userId \
+             WHERE t.token = ? AND t.expiresAt > ? \
+               AND (t.revoked IS NULL OR t.revoked = 0) \
+               AND c.revokedAt IS NULL AND u.banned = 0 \
+               AND (t.resources = ? OR t.resources IS NULL)",
+        )
+        .bind(&hash)
+        .bind(now)
+        .bind(&cfg.resource)
+        .fetch_optional(pool)
+        .await?;
         let Some((grant_id, account_id, email, _, last_used_at)) = row else {
             return Ok(None);
         };

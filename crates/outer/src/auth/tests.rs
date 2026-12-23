@@ -1955,25 +1955,24 @@ async fn token_resource_must_match_authorize_request() {
     let (status, _, body) = redeem(&code, Some(FOREIGN)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let issued: serde_json::Value = body.parse().unwrap();
+    let (resources,): (Option<String>,) =
+        sqlx::query_as("SELECT resources FROM oauthConsent WHERE resources = ?")
+            .bind(FOREIGN)
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(resources.as_deref(), Some(FOREIGN));
+
+    // A token for another resource opens nothing here, even though this
+    // server issued it and knows no such resource (any more).
     let principal = auth::resolve_bearer(
         &flow.state.pool,
         &flow.state.config,
         issued["access_token"].as_str().unwrap(),
     )
     .await
-    .unwrap()
-    .expect("bound token resolves");
-    let grant_id = match &principal.credential {
-        auth::Credential::OAuth { grant_id } => grant_id.clone(),
-        _ => panic!("expected an OAuth grant"),
-    };
-    let (resources,): (Option<String>,) =
-        sqlx::query_as("SELECT resources FROM oauthConsent WHERE id = ?")
-            .bind(&grant_id)
-            .fetch_one(&flow.state.pool)
-            .await
-            .unwrap();
-    assert_eq!(resources.as_deref(), Some(FOREIGN));
+    .unwrap();
+    assert!(principal.is_none());
 }
 
 #[tokio::test]
