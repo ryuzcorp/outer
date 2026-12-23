@@ -54,6 +54,10 @@ pub struct AuthConfig {
     pub issuer: String,
     /// Issuer + `/mcp`.
     pub resource: String,
+    /// `OUTER_STUDIO_RESOURCE`: the second OAuth resource `studio`-scope
+    /// grants belong to. `None` means Studio does not exist for Outer and
+    /// everything behaves as before it.
+    pub studio_resource: Option<String>,
     /// `OUTER_ADMIN_EMAILS`, normalized.
     pub admin_emails: Vec<String>,
     /// `OUTER_REVIEW_LOGINS_FILE`: reviewer accounts that sign in with a
@@ -241,6 +245,18 @@ pub(crate) fn valid_email(email: &str) -> bool {
 
 pub fn is_admin(cfg: &AuthConfig, email: &str) -> bool {
     cfg.admin_emails.iter().any(|admin| admin == email)
+}
+
+impl AuthConfig {
+    /// True when `resource` names the configured Studio resource. `None`
+    /// (an authorize request without `resource`, and every pre-Studio row)
+    /// means Outer's MCP, never Studio.
+    pub fn is_studio_resource(&self, resource: Option<&str>) -> bool {
+        match (&self.studio_resource, resource) {
+            (Some(studio), Some(resource)) => studio == resource,
+            _ => false,
+        }
+    }
 }
 
 /// A valid Argon2id PHC (default params, fixed salt, 32-byte hash) that no
@@ -1358,6 +1374,7 @@ pub mod test_support {
         let config = AuthConfig {
             issuer: "http://outer.localhost:8080".to_string(),
             resource: "http://outer.localhost:8080/mcp".to_string(),
+            studio_resource: None,
             admin_emails: vec!["owner@example.com".to_string()],
             review_logins: vec![crate::config::ReviewLogin {
                 email: REVIEW_EMAIL.to_string(),

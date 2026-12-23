@@ -386,6 +386,12 @@ pub struct Config {
     pub oauth_access_ttl: Duration,
     /// `OUTER_OAUTH_REFRESH_TTL_D` (default 90).
     pub oauth_refresh_ttl: Duration,
+    /// `OUTER_STUDIO_RESOURCE` (absent = Studio does not exist for Outer):
+    /// the second OAuth resource Outer issues `studio`-scope grants for
+    /// (production: `https://studio.outer.now/mcp`). Unset, everything
+    /// behaves byte for byte as today: `studio` is not a known scope and
+    /// `/oauth/account` does not exist.
+    pub studio_resource: Option<String>,
     /// `OUTER_TOOL_WAIT_S` (default 50): cap on one awaited tool call.
     pub tool_wait: Duration,
     /// Log filter directives (`RUST_LOG`, default `info`).
@@ -731,6 +737,23 @@ impl Config {
             50u64,
             &mut problems,
         ));
+        // The second OAuth resource: an absolute http(s) URL distinct from
+        // the MCP resource below, or nothing (Studio does not exist).
+        let studio_resource = match get("OUTER_STUDIO_RESOURCE") {
+            None => None,
+            Some(raw) => match url::Url::parse(raw) {
+                Ok(url) if url.scheme() == "http" || url.scheme() == "https" => {
+                    Some(url.to_string())
+                }
+                _ => {
+                    problems.push(
+                        "OUTER_STUDIO_RESOURCE must be an absolute http(s) URL, e.g. https://studio.outer.now/mcp"
+                            .to_string(),
+                    );
+                    None
+                }
+            },
+        };
         let log_filter = get("RUST_LOG").unwrap_or("info").to_string();
         if let Err(err) = tracing_subscriber::EnvFilter::try_new(&log_filter) {
             problems.push(format!(
@@ -1141,6 +1164,7 @@ impl Config {
             google_connected_apps_tokens,
             oauth_access_ttl,
             oauth_refresh_ttl,
+            studio_resource,
             tool_wait,
             log_filter,
             stripe,
@@ -1162,6 +1186,22 @@ impl Config {
     /// Cross-field rules that keep a production boot from running on dev settings.
     fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
+        // One grant belongs to exactly one resource: the Studio resource
+        // must name something other than Outer's own MCP endpoint, or every
+        // token would be ambiguous.
+        if let Some(studio) = &self.studio_resource {
+            let scheme = if self.is_local() { "http" } else { "https" };
+            let port = if self.is_local() && self.listen.port() != 80 {
+                format!(":{}", self.listen.port())
+            } else {
+                String::new()
+            };
+            if *studio == format!("{scheme}://{}{port}/mcp", self.domain) {
+                problems.push(
+                    "OUTER_STUDIO_RESOURCE must not be Outer's own MCP URL (issuer + /mcp): one grant belongs to exactly one resource".to_string(),
+                );
+            }
+        }
         // The phase-3 forward is a privileged decision path: the loopback
         // edge must be reachable only by this authority uid, never a tenant
         // uid that could spoof the trusted forwarding headers. The shared

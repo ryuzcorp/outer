@@ -700,6 +700,7 @@ fn auth_state(
         config: outer::auth::AuthConfig {
             issuer: issuer.clone(),
             resource: format!("{issuer}/mcp"),
+            studio_resource: config.studio_resource.clone(),
             admin_emails: config.admin_emails.clone(),
             review_logins: config.review_logins.clone(),
             password_permits: Arc::new(tokio::sync::Semaphore::new(outer::auth::VERIFY_PERMITS)),
