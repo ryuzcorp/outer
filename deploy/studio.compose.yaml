@@ -1,0 +1,39 @@
+# Outer Studio (studio.outer.now): one Cello node running apps/studio.
+#
+# Its own compose project beside Outer and Noite, with nothing shared: no
+# host network, no Docker socket, no host path. The tunnel reaches the
+# worker on 127.0.0.1:8092 (deploy/cloudflared/config.yml). All state lives
+# in an R2 bucket of its own; the local volume is only the working copy, so
+# losing this host loses no project. deploy/release-studio.sh installs this
+# file at /srv/outer-studio and publishes the worker; see deploy/STUDIO.md.
+name: outer-studio
+
+services:
+  cello:
+    image: ghcr.io/ryuzcorp/cello:0.8.0@sha256:9ae206b4dae43fb2290d88ccb8b50bf333afefe321b47470ffa9d113a75ff061
+    mem_limit: ${STUDIO_MEM_LIMIT:-1536m}
+    restart: unless-stopped
+    # A stop ships what is left to the bucket first; this is a cap.
+    stop_grace_period: 60s
+    command: [--listen, "0.0.0.0:8080", --internal-listen, "0.0.0.0:8081", --advertise, "cello:8081"]
+    env_file:
+      - /srv/outer-studio/studio.env
+    environment:
+      # Workers may only call public addresses, never this host.
+      CELLO_EGRESS: public
+      CELLO_WATCH: /data
+      CELLO_NODE: studio
+    volumes:
+      - data:/data
+    ports:
+      - 127.0.0.1:8092:8080
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  data:

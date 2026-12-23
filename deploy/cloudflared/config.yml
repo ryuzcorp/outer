@@ -7,8 +7,8 @@
 #
 # Ingress: SSH to the host sshd on loopback (gated by a Cloudflare Access
 # self-hosted app, configured in the dashboard, not here), apex to Outer,
-# and all app hosts to Noite. Preserve the final catch-all:
-# Cloudflare for SaaS forwards through domains.outer.now with the
+# Studio and its artboard hosts to Studio, and all app hosts to Noite.
+# Preserve the final catch-all: Cloudflare for SaaS forwards through domains.outer.now with the
 # customer's original Host, not the fallback origin's hostname.
 tunnel: TUNNEL_ID
 credentials-file: /etc/cloudflared/TUNNEL_ID.json
@@ -20,6 +20,74 @@ ingress:
     service: ssh://127.0.0.1:22
   - hostname: outer.now
     service: http://127.0.0.1:8443
+  # Outer Studio (deploy/STUDIO.md): the editor, then the 32 hosts its
+  # artboards run on. A hostname takes no pattern besides a leading `*.`.
+  - hostname: studio.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s01--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s02--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s03--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s04--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s05--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s06--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s07--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s08--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s09--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s10--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s11--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s12--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s13--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s14--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s15--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s16--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s17--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s18--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s19--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s20--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s21--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s22--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s23--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s24--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s25--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s26--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s27--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s28--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s29--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s30--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s31--artboard.outer.now
+    service: http://127.0.0.1:8092
+  - hostname: s32--artboard.outer.now
+    service: http://127.0.0.1:8092
   - hostname: "*.outer.now"
     service: http://127.0.0.1:8091
   - service: http://127.0.0.1:8091
