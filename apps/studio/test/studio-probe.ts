@@ -78,6 +78,8 @@ export interface StudioProbe {
   readonly renderCounts: () => { canvas: number; cards: [string, number][] };
   readonly resetRenderCounts: () => void;
   readonly revision: () => number;
+  /** The last version the room announced; -1 before the first sync. */
+  readonly version: () => number;
   readonly select: (id: string | null) => void;
   readonly visible: () => string[];
   readonly setZoom: (value: number) => void;

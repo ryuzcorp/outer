@@ -158,12 +158,38 @@ export class LivePool {
   }
 
   /**
+   * Seed an empty project with the starting content, exactly once. The
+   * provisioning route calls this before minting the token, so every live
+   * project opens with the sample. A second provision of a name changes
+   * nothing: only a version-0 empty document seeds, and any adopted update
+   * (including a wipe) moves the clock, so re-provisioning keeps every
+   * edit and a wiped project stays empty.
+   */
+  provision(
+    name: string,
+    seed: string,
+  ): Promise<
+    { project: LiveProject } & { seeded: boolean; version: number; update: string | null }
+  > {
+    return this.serial(name, (entry) => {
+      if (entry.project.version !== 0 || !entry.project.isEmpty()) {
+        return { seeded: false, update: null, version: entry.project.version };
+      }
+
+      const adopted = entry.project.applyUpdate(seed, null);
+
+      return { seeded: true, update: adopted.update, version: adopted.version };
+    });
+  }
+
+  /**
    * One serialized turn per project: run the mutation, persist what it
    * adopted, and hand back what to broadcast. Memory adopts only what
    * storage kept: when storage throws, the project unloads and the next
-   * turn reloads from what storage never lost.
+   * turn reloads from what storage never lost. A null update means the
+   * turn changed nothing and persists nothing.
    */
-  private async serial<Result extends { update: string }>(
+  private async serial<Result extends { update: string | null }>(
     name: string,
     run: (entry: PoolEntry) => Result,
   ): Promise<{ project: LiveProject } & Result> {
@@ -181,27 +207,29 @@ export class LivePool {
       const entry = await this.entry(name);
       const result = run(entry);
 
-      try {
-        // The answer travels in the same put as its update: both exist or
-        // neither does, so a crash can never report "applied" while the
-        // change is lost.
-        await entry.store.append(result.update, entry.project.takePendingAnswer());
-      } catch (error) {
-        this.projects.delete(name);
-        throw error;
-      }
+      if (result.update !== null) {
+        try {
+          // The answer travels in the same put as its update: both exist or
+          // neither does, so a crash can never report "applied" while the
+          // change is lost.
+          await entry.store.append(result.update, entry.project.takePendingAnswer());
+        } catch (error) {
+          this.projects.delete(name);
+          throw error;
+        }
 
-      if (entry.store.shouldSnapshot() || entry.project.needsCompaction) {
-        // Snapshots are idempotent full states: a crash between the
-        // snapshot write and the log cleanup replays twice, harmlessly.
-        // The checkpoint measures the document exactly where it encodes
-        // anyway, and clears the compaction flag with a fresh baseline.
-        await entry.store.snapshot(
-          entry.project.checkpoint(),
-          entry.project.version,
-          entry.project.exportAnswers(),
-        );
-        entry.project.noteCompacted();
+        if (entry.store.shouldSnapshot() || entry.project.needsCompaction) {
+          // Snapshots are idempotent full states: a crash between the
+          // snapshot write and the log cleanup replays twice, harmlessly.
+          // The checkpoint measures the document exactly where it encodes
+          // anyway, and clears the compaction flag with a fresh baseline.
+          await entry.store.snapshot(
+            entry.project.checkpoint(),
+            entry.project.version,
+            entry.project.exportAnswers(),
+          );
+          entry.project.noteCompacted();
+        }
       }
 
       return { project: entry.project, ...result };

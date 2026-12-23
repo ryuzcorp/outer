@@ -30,7 +30,11 @@ import "./studio-probe.ts";
 const root = path.join(import.meta.dirname, "..");
 const PORT = 5258;
 const SETUP = "live-test-setup-token";
-const PROJECT = "studio-live";
+
+// Unique per suite run: preview storage persists across restarts, so fixed
+// names would reopen the previous run's edited documents.
+const RUN = Date.now().toString(36);
+const PROJECT = `studio-live-${RUN}`;
 const LATENCY_EDITS = 30;
 
 let browser: Browser;
@@ -677,4 +681,106 @@ test("both tabs, the server and the exported files are identical", async () => {
 
   expect(serverFiles).toEqual(tabFiles);
   expect(problems).toEqual([]);
+}, 240_000);
+
+/** One simultaneous-open race: both tabs navigate before either syncs. */
+const raceOnce = async (run: number): Promise<void> => {
+  const name = `${PROJECT}-race-${String(run)}`;
+  const token = await provision(name);
+
+  // Both tabs navigate before either syncs: the room seeds once, and the
+  // tabs share it instead of each writing their own.
+  await Promise.all([
+    pageA.goto(`${base()}/p/${name}#key=${token}`, { waitUntil: "load" }),
+    pageB.goto(`${base()}/p/${name}#key=${token}`, { waitUntil: "load" }),
+  ]);
+
+  await Promise.all([
+    pageA.waitForSelector("[data-studio]"),
+    pageB.waitForSelector("[data-studio]"),
+  ]);
+
+  await Promise.all([
+    pageA.waitForFunction(() => window.__studio.state().manifest.artboards.length > 0, null, {
+      timeout: 120_000,
+    }),
+    pageB.waitForFunction(() => window.__studio.state().manifest.artboards.length > 0, null, {
+      timeout: 120_000,
+    }),
+  ]);
+
+  // A duplicated seed would land twice the artboards and a later version;
+  // one seed is 30 artboards at version 1 on both tabs.
+  const [artboardsA, artboardsB] = await Promise.all([
+    pageA.evaluate(() => window.__studio.state().manifest.artboards.length),
+    pageB.evaluate(() => window.__studio.state().manifest.artboards.length),
+  ]);
+
+  expect(artboardsA).toBe(30);
+  expect(artboardsB).toBe(30);
+
+  const [versionA, versionB] = await Promise.all([
+    pageA.evaluate(() => window.__studio.version()),
+    pageB.evaluate(() => window.__studio.version()),
+  ]);
+
+  expect(versionA).toBe(1);
+  expect(versionB).toBe(1);
+
+  const [filesA, filesB] = await Promise.all([filesOf(pageA), filesOf(pageB)]);
+
+  expect(fileTexts(filesB)).toEqual(fileTexts(filesA));
+};
+
+test("two tabs opening a fresh project at once see one version", async () => {
+  for (let run = 0; run < 10; run += 1) {
+    // eslint-disable-next-line no-await-in-loop -- the ten races run in order.
+    await raceOnce(run);
+  }
+}, 600_000);
+
+test("provisioning twice keeps every edit", async () => {
+  const name = `${PROJECT}-reprovision`;
+  const first = await provision(name);
+
+  await openTab(pageA, name, first);
+
+  const versionAfterSeed = await pageA.evaluate(() => window.__studio.version());
+  expect(versionAfterSeed).toBe(1);
+
+  const from = "Shipping software across the fjords";
+
+  await tool(name, first, "edit_artboard", {
+    file: "pages/landing.tsx",
+    new: "Reprovisioned fjords",
+    old: from,
+  });
+
+  await pageA.waitForFunction(
+    () =>
+      String(window.__studio.state().files.get("pages/landing.tsx")).includes(
+        "Reprovisioned fjords",
+      ),
+    null,
+    { timeout: 60_000 },
+  );
+
+  const versionAfterEdit = await pageA.evaluate(() => window.__studio.version());
+  expect(versionAfterEdit).toBe(2);
+
+  // The second provision changes nothing: same token, same version, the
+  // edit intact, on every tab that opens afterwards.
+  const second = await provision(name);
+  expect(second).toBe(first);
+
+  await openTab(pageB, name, second);
+
+  const kept = await pageB.evaluate(() =>
+    String(window.__studio.state().files.get("pages/landing.tsx")).includes("Reprovisioned fjords"),
+  );
+
+  expect(kept).toBe(true);
+
+  const versionAfterReprovision = await pageB.evaluate(() => window.__studio.version());
+  expect(versionAfterReprovision).toBe(2);
 }, 240_000);

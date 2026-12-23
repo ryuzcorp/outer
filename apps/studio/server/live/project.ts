@@ -22,6 +22,7 @@ import {
   encodeUpdate,
   exportStudioJson,
   importManifest,
+  isEmptyDoc,
   parseManifest,
   readFiles,
   readText,
@@ -361,6 +362,15 @@ export class LiveProject {
 
   get version(): number {
     return this.clock;
+  }
+
+  /**
+   * True when the document holds no files and no canvas: nothing was ever
+   * adopted, so provisioning may seed. A wiped project still carries its
+   * version, so the provision guard pairs this with version 0.
+   */
+  isEmpty(): boolean {
+    return isEmptyDoc(this.doc);
   }
 
   /** The whole coded document, for snapshots and joins. */

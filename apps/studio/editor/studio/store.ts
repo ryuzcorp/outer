@@ -23,7 +23,8 @@ import type {
   Selection as LiveSelection,
   TextEdit,
 } from "areia/live";
-import { artboardsForFiles, importManifest, parseManifest, readManifest, textOf } from "areia/live";
+import { fillSampleDoc } from "../../sample.ts";
+import { artboardsForFiles, readManifest } from "areia/live";
 import type { FileContent, ProjectFiles } from "areia/project";
 import { readElements, readTracks } from "areia/source";
 import type { SourceElement, Track } from "areia/source";
@@ -35,58 +36,6 @@ export interface StudioFile {
   readonly elements: readonly SourceElement[];
   readonly tracks: readonly Track[];
 }
-
-// SAFETY: with `?raw` every matched file is served as its text, so the glob is a path-to-source map.
-/** Raw fixture sources, as the bundler served them. */
-const raw = import.meta.glob("./project/**/*", {
-  eager: true,
-  import: "default",
-  query: "?raw",
-}) as Record<string, string>;
-
-const fixtureFiles = (): Map<string, string> => {
-  const files = new Map<string, string>();
-
-  for (const [path, content] of Object.entries(raw)) {
-    files.set(path.replace("./project/", ""), content);
-  }
-
-  return files;
-};
-
-/** Seed an empty document with the sample project, once. */
-const seedSample = (client: StudioClient, copies: number): void => {
-  const files = fixtureFiles();
-
-  const parsed = parseManifest(String(files.get("studio.json") ?? "{}"));
-
-  files.delete("studio.json");
-
-  const artboards = [...parsed.artboards];
-
-  for (let i = 0; i < copies; i += 1) {
-    const source = parsed.artboards[i % parsed.artboards.length];
-
-    if (source) {
-      artboards.push({
-        ...source,
-        id: `${source.id}-copy-${String(i)}`,
-        name: `${source.name} (${String(i + 2)})`,
-        x: source.x + 13_000 + Math.floor(i / parsed.artboards.length) * 13_000,
-      });
-    }
-  }
-
-  const manifest = { ...parsed, artboards };
-
-  client.seed((doc) => {
-    for (const [path, content] of files) {
-      textOf(doc, path).insert(0, content);
-    }
-
-    importManifest(doc, manifest);
-  });
-};
 
 const outlineOf = (files: ProjectFiles): StudioFile[] =>
   [...files].flatMap(([path, content]) => {
@@ -238,6 +187,8 @@ export interface Studio {
   readonly assets: (files: ProjectFiles) => ReadonlyMap<string, string>;
   readonly start: (project: string | null) => void;
   readonly state: () => StudioState;
+  /** The last version the room announced; -1 before the first sync. */
+  readonly version: () => number;
 }
 
 /**
@@ -268,7 +219,6 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
   let client: StudioClient | null = null;
   let starting = false;
-  let seeded = false;
   /** The initial fill has landed: later arrivals are edits, the first is loading. */
   let filled = false;
   /** A frame failure the document cannot see: survives refresh until cleared. */
@@ -362,27 +312,6 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     arrived?.(files);
   };
 
-  /** Seed a fresh live project with the sample, exactly once. */
-  const seedIfEmpty = (): void => {
-    const doc = current();
-
-    if (seeded || doc.view.size > 0) {
-      return;
-    }
-
-    try {
-      if (readManifest(doc.doc).artboards.length > 0) {
-        return;
-      }
-    } catch {
-      // No manifest to preserve in an empty document: seed below.
-    }
-
-    seeded = true;
-    seedSample(doc, 0);
-    filled = true;
-  };
-
   const start = (project: string | null): void => {
     if (client !== null || starting) {
       return;
@@ -397,7 +326,9 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
       client = local;
       local.setChecker(checkFile);
-      seedSample(local, Number(new URLSearchParams(window.location.search).get("copies") ?? 0));
+      local.seed((doc) => {
+        fillSampleDoc(doc, Number(new URLSearchParams(window.location.search).get("copies") ?? 0));
+      });
       filled = true;
       refresh();
 
@@ -474,7 +405,6 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
             }
           },
           onVersion: () => {
-            seedIfEmpty();
             refresh();
           },
         },
@@ -555,6 +485,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     },
     start,
     state,
+    version: (): number => current().currentVersion,
     text: (edits: readonly TextEdit[]): void => {
       void current().submitEdits(edits);
       refresh();

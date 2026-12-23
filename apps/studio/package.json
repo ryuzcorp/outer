@@ -4,6 +4,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "build:sample": "bun ./build-sample.ts",
+    "check:sample": "bun ./build-sample.ts --check",
     "dev": "vp dev",
     "build": "vp build",
     "preview": "vp preview",

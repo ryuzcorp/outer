@@ -243,6 +243,35 @@ export default defineRoom({
     rotate(ctx, _name: string): Promise<string> {
       return rotateStudioToken(keyStoreOf(ctx.storage));
     },
+    /**
+     * Seed an empty project with the starting content, exactly once, and
+     * broadcast the seed when one landed: a tab that opened the bare room
+     * a breath before the seed heals on the next beat, and usually at once.
+     * The provisioning route calls this before minting the token, so every
+     * live project opens with the sample.
+     */
+    async provision(
+      ctx,
+      name: string,
+      seed: string,
+    ): Promise<{ seeded: boolean; version: number }> {
+      const adopted = await budgeted(ctx.storage).provision(name, seed);
+
+      if (adopted.update !== null) {
+        sweepPending(ctx.room.getConnections());
+        await announce(
+          ctx.room.getConnections(),
+          {
+            type: "sync.update",
+            update: adopted.update,
+            version: adopted.version,
+          },
+          await tokenGeneration(keyStoreOf(ctx.storage)),
+        );
+      }
+
+      return { seeded: adopted.seeded, version: adopted.version };
+    },
     /** The document, canvas and presence, for the MCP route to read. */
     async state(
       ctx,

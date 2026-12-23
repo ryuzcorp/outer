@@ -38,15 +38,36 @@ export const LOCAL_ORIGIN = "local";
 /** Origin of transactions the agent made through MCP. */
 export const AGENT_ORIGIN = "agent";
 
-/**
- * Item client for the initial seed: every tab seeds byte-identical items,
- * so concurrent seeds of a fresh project merge idempotently instead of
- * duplicating. Restored to the tab's own id right after the seed.
- */
-export const SEED_CLIENT_ID = 1;
-
 /** The files map, created on first use. */
 export const filesOf = (doc: Y.Doc): Y.Map<Y.Text> => doc.getMap(FILES_MAP);
+
+/**
+ * True when the document holds no files and no canvas entries. Reading
+ * never creates the roots: a creating read would plant empty arrays that
+ * later fight the seed's own arrays for the same canvas keys, and the
+ * winner would be random per provision.
+ */
+export const isEmptyDoc = (doc: Y.Doc): boolean => {
+  const files = doc.share.get(FILES_MAP);
+
+  if (files instanceof Y.Map && files.size > 0) {
+    return false;
+  }
+
+  const canvas = doc.share.get(CANVAS_MAP);
+
+  if (!(canvas instanceof Y.Map)) {
+    return true;
+  }
+
+  const artboards = canvas.get(ARTBOARDS_KEY);
+  const connections = canvas.get(CONNECTIONS_KEY);
+
+  return (
+    !(artboards instanceof Y.Array && artboards.length > 0) &&
+    !(connections instanceof Y.Array && connections.length > 0)
+  );
+};
 
 /** The text of one file, created empty on first use. */
 export const textOf = (doc: Y.Doc, path: string): Y.Text => {

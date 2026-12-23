@@ -5,6 +5,7 @@ import { getRoom } from "void/ws/server";
 import { bearerToken, tokensEqual } from "../../server/live/auth.ts";
 import { BodyError, readJsonBody } from "../../server/live/body.ts";
 import { MAX_PROJECT_BODY_BYTES } from "../../server/live/limits.ts";
+import { buildSampleUpdate } from "../../sample.ts";
 
 /**
  * Provision a live project: create its document and hand out its bearer
@@ -116,12 +117,14 @@ export const POST = defineHandler(async (context) => {
 
   // One room holds one project, so touching the room opens the addressed one.
   // Provisioning is the one path that mints: the setup gate above already
-  // admitted this caller, so the token read below may create.
+  // admitted this caller, so the seed and the token read below may create.
+  // The seed lands first, so the token never names an empty project: a
+  // second provision of a name changes nothing and keeps every edit.
   const room = getRoom("/studio/live/[project]", {
     params: { project: body.name },
   });
 
-  await room.actions.state(body.name);
+  await room.actions.provision(body.name, buildSampleUpdate(0));
 
   return Response.json({ name: body.name, token: await room.actions.mint() });
 });

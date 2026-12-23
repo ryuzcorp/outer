@@ -1536,6 +1536,7 @@ export const Studio = () => {
       presence: () => studio.presence(),
       pick,
       revision: () => box().epoch,
+      version: () => studio.version(),
       select,
       selected: () => ({ element: selection(), id: selectedId() }),
       visible: () => box().visibleIds,

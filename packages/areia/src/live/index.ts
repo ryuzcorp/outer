@@ -13,7 +13,7 @@ export {
   CONNECTIONS_KEY,
   FILES_MAP,
   LOCAL_ORIGIN,
-  SEED_CLIENT_ID,
+  isEmptyDoc,
   applyTextEdits,
   decodeCaret,
   decodeUpdate,

@@ -36,8 +36,10 @@ const ignorePatterns = [
   "apps/dashboard/public/**",
   // Studio build output: the committed frame bundle is generated
   // (regenerate with `bun ./build-frame.ts` in packages/areia), and
-  // void writes its own state beside the app.
+  // the embedded sample (regenerate with `bun ./build-sample.ts` in
+  // apps/studio); void writes its own state beside the app.
   "**/*.min.js",
+  "apps/studio/sample-content.ts",
   "apps/studio/.void/**",
   "apps/studio/.wrangler/**",
   "dist/**",

@@ -1,7 +1,6 @@
 import {
   AGENT_ORIGIN,
   LOCAL_ORIGIN,
-  SEED_CLIENT_ID,
   applyCanvasOps,
   applyTextEdits,
   decodeCaret,
@@ -135,8 +134,8 @@ export class StudioClient {
   /** Local edits made while the socket is down. Flushed on reconnect. */
   private dirtyWhileDown = false;
   /**
-   * No version announced yet: the join's full state (version 0 for a fresh
-   * project) still counts as new, so the first sync seeds and renders.
+   * No version announced yet: the join's full state still counts as new,
+   * so the first sync renders even when the room holds version 0.
    */
   private version = -1;
   private selection: Selection = null;
@@ -289,27 +288,16 @@ export class StudioClient {
   }
 
   /**
-   * Fill a fresh document with the initial project: loading is not an
-   * edit, so the fill runs under the local origin (no remote arrival, no
-   * promotion, no reload) and both undo stacks are cleared afterwards.
-   * Items carry the shared seed client id, so two tabs seeding the same
-   * fresh project concurrently write identical updates that merge
-   * idempotently instead of duplicating. The seed flushes at once so a
-   * later joiner finds content and does not seed again.
+   * Fill a fresh local document with the initial project: loading is not
+   * an edit, so the fill runs under the local origin (no remote arrival,
+   * no promotion, no reload) and both undo stacks are cleared afterwards.
+   * Live projects never fill here: the room seeds them at provision, so a
+   * tab only ever renders and edits what the document already holds.
    */
   seed(fill: (doc: Y.Doc) => void): void {
-    const mine = this.doc.clientID;
-
-    this.doc.clientID = SEED_CLIENT_ID;
-
-    try {
-      this.doc.transact(() => {
-        fill(this.doc);
-      }, this.origin);
-    } finally {
-      this.doc.clientID = mine;
-    }
-
+    this.doc.transact(() => {
+      fill(this.doc);
+    }, this.origin);
     this.localUndo.clear();
     this.agentUndo.clear();
     this.flush();
@@ -618,6 +606,11 @@ export class StudioClient {
     } finally {
       this.echoing = false;
     }
+
+    // What just landed no longer needs sending: the next flush diffs
+    // against this vector, so an idle tab stays silent instead of
+    // re-sending its own echoes on every beat.
+    this.sentVector = Y.encodeStateVector(this.doc);
   }
 
   private afterUpdate(_update: Uint8Array, origin: TransactionOrigin): void {
@@ -773,7 +766,9 @@ export class StudioClient {
       // The unacked update goes first, verbatim: the fresh diff below is
       // coded against vectors that advanced past it at send time, so it no
       // longer names its inserts, while the delete set rides along either
-      // way. Resends merge idempotently; the echo clears them.
+      // way. Resends merge idempotently; the echo clears them. A refused
+      // update the sender never hears back about can only land through
+      // this resend, never through a vector round trip.
       if (this.lastSent !== null) {
         this.send({ type: "sync.update", update: this.lastSent });
       }
