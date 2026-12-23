@@ -41,10 +41,11 @@ export type { Artboard, ArtboardConnection, Manifest, Selection, TextEdit } from
 
 export { StudioClient, snapshotOf } from "./client.ts";
 
-export type { ClientEvents, ClientOptions, ClientStatus, PresenceView } from "./client.ts";
+export type { ClientEvents, ClientOptions, ClientStatus, PresenceView, Shot } from "./client.ts";
 
 export {
   MAX_SHOT_CHARS,
+  MAX_SHOT_MISSING,
   cappedText,
   clientMessage,
   parseClient,

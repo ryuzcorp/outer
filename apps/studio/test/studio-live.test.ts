@@ -230,7 +230,11 @@ const decodeMcp = Schema.decodeUnknownSync(McpText);
 const McpShot = Schema.Struct({
   result: Schema.Struct({
     content: Schema.Array(
-      Schema.Struct({ data: Schema.optional(Schema.String), type: Schema.String }),
+      Schema.Struct({
+        data: Schema.optional(Schema.String),
+        text: Schema.optional(Schema.String),
+        type: Schema.String,
+      }),
     ),
   }),
 });
@@ -933,36 +937,8 @@ const raceOnce = async (run: number): Promise<void> => {
   expect(fileTexts(filesB)).toEqual(fileTexts(filesA));
 };
 
-test("an agent sees the canvas through an open tab", async () => {
-  const id = await provision(pageA, `${PROJECT}-shot`);
-  const token = await studioToken();
-
-  // Noise hardly compresses: this canvas is over the size of one message
-  // until the tab makes its picture smaller.
-  await tool(id, token, "edit_artboard", {
-    create: `export default function Noise() {
-  return (
-    <svg width="6000" height="6000">
-      <filter id="n"><feTurbulence baseFrequency="0.02" numOctaves="4" /></filter>
-      <rect width="6000" height="6000" filter="url(#n)" />
-    </svg>
-  );
-}`,
-    file: "pages/noise.tsx",
-  });
-  await tool(id, token, "update_canvas", {
-    ops: [
-      { file: "pages/noise.tsx", height: 6000, id: "noise", op: "add", width: 6000, x: 0, y: 8000 },
-    ],
-  });
-
-  await openTab(pageA, id);
-  await pageA.waitForFunction(
-    () => window.__studio.shots().has("noise") && window.__studio.shots().size >= 10,
-    null,
-    { timeout: 60_000 },
-  );
-
+/** One screenshot call: what it says, and the pixel in the middle of each artboard asked for. */
+const seenBy = async (page: Page, id: string, token: string, ids: readonly string[]) => {
   const response = await fetch(`${base()}/mcp`, {
     body: JSON.stringify({
       id: (rpcId += 1),
@@ -975,24 +951,90 @@ test("an agent sees the canvas through an open tab", async () => {
   });
 
   const { content } = decodeShot(await response.json()).result;
-  expect(content.map((item) => item.type)).toContain("image");
-  const data = content.find((item) => item.type === "image")?.data ?? "";
 
-  // A real picture of artboards, not one flat colour.
-  const seen = await pageA.evaluate(async (png) => {
-    const image = new Image();
-    image.src = `data:image/png;base64,${png}`;
-    await image.decode();
-    const canvas = new OffscreenCanvas(64, 64);
-    const context = canvas.getContext("2d");
-    context?.drawImage(image, 0, 0, 64, 64);
-    const pixels = new Uint32Array(context?.getImageData(0, 0, 64, 64).data.buffer ?? []);
+  expect(content.map((item) => item.type)).toEqual(["text", "image"]);
 
-    return { colours: new Set(pixels).size, width: image.naturalWidth };
-  }, data);
+  const pixels = await page.evaluate(
+    async ({ png, wanted }) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${png}`;
+      await image.decode();
+      const canvas = new OffscreenCanvas(image.naturalWidth, image.naturalHeight);
+      const context = canvas.getContext("2d");
+      context?.drawImage(image, 0, 0);
+      const boards = window.__studio.state().manifest.artboards;
+      const left = Math.min(...boards.map((board) => board.x));
+      const top = Math.min(...boards.map((board) => board.y));
+      const right = Math.max(...boards.map((board) => board.x + board.width));
+      const scale = image.naturalWidth / (right - left);
 
-  expect(seen.width).toBeGreaterThan(500);
-  expect(seen.colours).toBeGreaterThan(20);
+      return wanted.map((name) => {
+        const board = boards.find((entry) => entry.id === name);
+        const x = ((board?.x ?? 0) + (board?.width ?? 0) / 2 - left) * scale;
+        const y = ((board?.y ?? 0) + (board?.height ?? 0) / 2 - top) * scale;
+
+        return [...(context?.getImageData(x, y, 1, 1).data ?? [])].slice(0, 3).join(" ");
+      });
+    },
+    { png: content[1]?.data ?? "", wanted: ids },
+  );
+
+  return { pixels, text: content[0]?.text ?? "" };
+};
+
+test("an agent sees every artboard as it is now, or is told which it does not", async () => {
+  const id = await provision(pageA, `${PROJECT}-shot`);
+  const token = await studioToken();
+
+  const add = async (name: string, body: string, x: number, size: number): Promise<void> => {
+    await tool(id, token, "edit_artboard", {
+      create: `export default function Board() {\n  return ${body};\n}\n`,
+      file: `pages/${name}.tsx`,
+    });
+    await tool(id, token, "update_canvas", {
+      ops: [
+        { file: `pages/${name}.tsx`, height: size, id: name, op: "add", width: size, x, y: 9000 },
+      ],
+    });
+  };
+
+  // Noise hardly compresses: this canvas is over the size of one message
+  // until the tab makes its picture smaller.
+  await add(
+    "noise",
+    `<svg width="6000" height="6000"><filter id="n"><feTurbulence baseFrequency="0.02" numOctaves="4" /></filter><rect width="6000" height="6000" filter="url(#n)" /></svg>`,
+    0,
+    6000,
+  );
+  await add("picked", `<div style="height:1500px;background:#ff0000" />`, 6500, 1500);
+
+  await openTab(pageA, id);
+  await pageA.waitForFunction(() => window.__studio.shots().size >= 10, null, { timeout: 60_000 });
+
+  // The selected artboard is a live frame and has no picture of its own,
+  // and the new one is asked for before it ever was photographed.
+  await pageA.evaluate(() => window.__studio.select("picked"));
+  await add("late", `<div style="height:1500px;background:#00ff00" />`, 8500, 1500);
+
+  const now = await seenBy(pageA, id, token, ["picked", "late"]);
+
+  expect(now.pixels).toEqual(["255 0 0", "0 255 0"]);
+  expect(now.text).not.toContain("out of date");
+
+  // A tab in the background cannot photograph the change, and says so.
+  await pageA.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+  });
+  await tool(id, token, "edit_artboard", {
+    file: "pages/late.tsx",
+    new: "#0000ff",
+    old: "#00ff00",
+  });
+
+  const hidden = await seenBy(pageA, id, token, []);
+
+  expect(hidden.text).toContain("out of date");
+  expect(hidden.text).toContain("late");
 }, 240_000);
 
 test("two tabs opening a fresh project at once see one version", async () => {

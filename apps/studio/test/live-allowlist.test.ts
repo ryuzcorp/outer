@@ -424,7 +424,7 @@ test("unknown tools answer as errors and run nothing", async () => {
     editText: () => {
       throw new Error("unreachable");
     },
-    shot: () => Promise.resolve({ png: null, provider: "" }),
+    shot: () => Promise.resolve({ missing: [], png: null, provider: "" }),
     state: () => {
       states += 1;
 

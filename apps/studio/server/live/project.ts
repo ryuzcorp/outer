@@ -73,6 +73,8 @@ export interface ShotAnswer {
   /** The connection that provided it: only the asked tab's answer counts. */
   readonly provider: string;
   readonly png: string | null;
+  /** Artboards the picture could not show as they are now. */
+  readonly missing: readonly string[];
 }
 
 /** The whole document at one version, for joins and MCP reads. */
@@ -740,7 +742,7 @@ export class LiveProject {
     const [provider] = this.shotProviders();
 
     if (provider === undefined) {
-      return Promise.resolve({ png: null, provider: "" });
+      return Promise.resolve({ missing: [], png: null, provider: "" });
     }
 
     const id = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
@@ -748,7 +750,7 @@ export class LiveProject {
 
     const timer = setTimeout(() => {
       this.shots.delete(id);
-      resolve({ png: null, provider });
+      resolve({ missing: [], png: null, provider });
     }, timeoutMs);
 
     this.shots.set(id, {
@@ -782,7 +784,12 @@ export class LiveProject {
    * forged answer from another tab is ignored, and a corrupt one answers
    * nothing instead of feeding the agent pixels from nowhere.
    */
-  resolveShot(id: string, png: string | null, from: string): boolean {
+  resolveShot(
+    id: string,
+    png: string | null,
+    from: string,
+    missing: readonly string[] = [],
+  ): boolean {
     const pending = this.shots.get(id);
 
     if (pending === undefined || pending.provider !== from) {
@@ -790,6 +797,7 @@ export class LiveProject {
     }
 
     pending.resolve({
+      missing,
       png: png === null ? null : LiveProject.checkPng(png),
       provider: pending.provider,
     });

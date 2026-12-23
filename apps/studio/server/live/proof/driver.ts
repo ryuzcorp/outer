@@ -158,7 +158,10 @@ client.provideShots(() => {
   ctx.font = "16px sans-serif";
   ctx.fillText(`version ${client.currentVersion}`, 20, 130);
 
-  return Promise.resolve(canvas.toDataURL("image/png").split(",", 2)[1] ?? "");
+  return Promise.resolve({
+    missing: [],
+    png: canvas.toDataURL("image/png").split(",", 2)[1] ?? "",
+  });
 });
 
 const settle = async (insert: string, file: string, at: number): Promise<void> => {

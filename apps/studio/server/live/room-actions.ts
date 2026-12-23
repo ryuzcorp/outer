@@ -6,7 +6,7 @@ import { buryProject, keyStoreOf } from "./durable.ts";
 import type { DurableStorage } from "./durable.ts";
 import { MAX_MCP_BAD_PER_MINUTE, MAX_MCP_CALLS_PER_MINUTE, SHOT_TOKENS } from "./limits.ts";
 import type { LivePool } from "./pool.ts";
-import type { Presence } from "./project.ts";
+import type { Presence, ShotAnswer } from "./project.ts";
 import { announce, hears } from "./room.ts";
 import type { AudiencePeer } from "./room.ts";
 import { poolFor } from "./studio.ts";
@@ -119,7 +119,7 @@ export const requestShot = async (
   ctx: RoomActionContext,
   name: string,
   timeoutMs: number,
-): Promise<{ png: string | null; provider: string }> => {
+): Promise<ShotAnswer> => {
   if (!gates.take(name, SHOT_TOKENS)) {
     throw new LiveError(
       "LIVE_CHANGE",
@@ -129,7 +129,7 @@ export const requestShot = async (
 
   const project = await budgeted(ctx.storage).project(name);
 
-  const { png, provider } = await project.requestShot((connection, message) => {
+  const answer = await project.requestShot((connection, message) => {
     const peer = ctx.room.getConnection(connection);
 
     if (peer === undefined || !hears(peer.state)) {
@@ -139,7 +139,8 @@ export const requestShot = async (
     peer.send(message).catch(logSendError);
   }, timeoutMs);
 
-  return { png, provider };
+  // A plain copy: this crosses to the worker.
+  return { ...answer };
 };
 
 /**

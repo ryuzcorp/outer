@@ -12,7 +12,13 @@
 
 import * as stylex from "@stylexjs/stylex";
 import type { CompiledProject } from "areia/compiler";
-import type { CanvasOp, PresenceView, Selection as LiveSelection, TextEdit } from "areia/live";
+import type {
+  CanvasOp,
+  PresenceView,
+  Selection as LiveSelection,
+  Shot,
+  TextEdit,
+} from "areia/live";
 import type { ProjectFiles } from "areia/project";
 import { findText, writeStyle, writeText } from "areia/source";
 import { liveIds } from "areia/stage";
@@ -1526,22 +1532,86 @@ export const Studio = () => {
    * composed and encoded off the main thread. One picture per request,
    * through one worker, so concurrent calls share the encode.
    */
-  const shotCanvas = (maxBytes: number): Promise<string> => {
-    const run = box().shotQueue.then(() => {
-      const state = studio.state();
-      const boards = new Map(state.manifest.artboards.map((board) => [board.id, board]));
-      const placed: { canvas: HTMLCanvasElement; board: Artboard }[] = [];
+  /** An agent waits this long for pictures that are not there yet. */
+  const SHOT_WAIT_MS = 8000;
 
-      for (const [id, value] of cards().values) {
-        const board = boards.get(id);
+  /**
+   * One artboard as it is now, for an agent: the card's picture when that
+   * is current, else a new one. The selected artboard is a live frame and
+   * has none, and one changed out of view waits for its picture until
+   * someone looks at it.
+   */
+  const pictureNow = async (
+    board: Artboard,
+    scale: number,
+    deadline: AbortSignal,
+    tries = 2,
+  ): Promise<CanvasImageSource | null> => {
+    const value = cards().values.get(board.id);
+    const need = box().needRev.get(board.id);
+    const shot = value?.shot;
 
-        if (board && value.shot) {
-          placed.push({ board, canvas: value.shot.canvas });
-        }
+    if (
+      shot &&
+      shot.width === board.width &&
+      shot.height === board.height &&
+      (need === undefined || shot.rev === need)
+    ) {
+      return shot.canvas;
+    }
+
+    const state = studio.state();
+
+    // A hidden tab photographs nothing until someone looks at it again.
+    if (document.hidden || deadline.aborted || !state.compiled) {
+      return null;
+    }
+
+    const late = Promise.withResolvers<null>();
+    deadline.addEventListener("abort", () => late.resolve(null), { once: true });
+
+    const taken = box().snapshots.shoot(
+      {
+        artboard: board,
+        assets: studio.assets(state.shown),
+        compiled: state.compiled,
+        conceal: null,
+        time: timeOf(board.id),
+      },
+      scale,
+    );
+
+    try {
+      const bitmap = await Promise.race([taken, late.promise]);
+
+      if (bitmap === null) {
+        void taken.then(
+          (unused) => unused.close(),
+          () => null,
+        );
+
+        return null;
       }
 
-      if (placed.length === 0) {
-        throw new Error("no pictures yet");
+      // Blank once is a capture that raced the boot; twice, it is empty.
+      if (isBlank(bitmap) && tries > 1) {
+        bitmap.close();
+
+        return await pictureNow(board, scale, deadline, tries - 1);
+      }
+
+      return bitmap;
+    } catch {
+      return null;
+    }
+  };
+
+  const shotCanvas = (maxBytes: number): Promise<Shot> => {
+    const run = box().shotQueue.then(async () => {
+      const boards = studio.state().manifest.artboards;
+
+      if (boards.length === 0) {
+        throw new Error("no artboards yet");
       }
 
       let left = Infinity;
@@ -1549,7 +1619,7 @@ export const Studio = () => {
       let right = -Infinity;
       let bottom = -Infinity;
 
-      for (const { board } of placed) {
+      for (const board of boards) {
         left = Math.min(left, board.x);
         top = Math.min(top, board.y);
         right = Math.max(right, board.x + board.width);
@@ -1573,14 +1643,35 @@ export const Studio = () => {
       context.fillStyle = dark() ? "#09090b" : "#ffffff";
       context.fillRect(0, 0, width, height);
 
-      for (const { board, canvas: picture } of placed) {
-        context.drawImage(
-          picture,
-          (board.x - left) * scale,
-          (board.y - top) * scale,
-          board.width * scale,
-          board.height * scale,
-        );
+      context.imageSmoothingQuality = "high";
+
+      const deadline = AbortSignal.timeout(SHOT_WAIT_MS);
+
+      const pictures = await Promise.all(boards.map((board) => pictureNow(board, scale, deadline)));
+
+      const missing: string[] = [];
+
+      for (const [index, board] of boards.entries()) {
+        const now = pictures[index] ?? null;
+        const picture = now ?? cards().values.get(board.id)?.shot?.canvas;
+
+        if (now === null) {
+          missing.push(board.id);
+        }
+
+        if (picture) {
+          context.drawImage(
+            picture,
+            (board.x - left) * scale,
+            (board.y - top) * scale,
+            board.width * scale,
+            board.height * scale,
+          );
+        }
+
+        if (picture instanceof ImageBitmap) {
+          picture.close();
+        }
       }
 
       let worker = box().shotWorker;
@@ -1621,7 +1712,7 @@ export const Studio = () => {
       const picture = canvas.transferToImageBitmap();
       worker.postMessage({ maxBytes, picture }, [picture]);
 
-      return answer.promise;
+      return { missing, png: await answer.promise };
     });
 
     // Requests share one encode at a time; a failure clears the way for

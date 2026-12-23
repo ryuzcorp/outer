@@ -300,7 +300,7 @@ export const onMessage = async (
     }
 
     case "shot.result": {
-      project.resolveShot(message.id, message.png ?? null, connection);
+      project.resolveShot(message.id, message.png ?? null, connection, message.missing);
 
       return;
     }

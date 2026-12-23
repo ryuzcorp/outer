@@ -140,9 +140,10 @@ const main = async (): Promise<void> => {
     );
 
     tab.provideShots(() =>
-      Promise.resolve(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-      ),
+      Promise.resolve({
+        missing: [],
+        png: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      }),
     );
     tab.connect();
 

@@ -58,18 +58,23 @@ const ClientPresence = Schema.Struct({
   type: Schema.Literal("presence.set"),
 });
 
-const ClientShot = Schema.Struct({
-  error: Schema.optional(Schema.String),
-  id: cappedText(128),
-  png: Schema.optional(Schema.String),
-  type: Schema.Literal("shot.result"),
-});
-
 /**
  * Base64 characters in one screenshot: a socket message holds a megabyte,
  * so the tab makes its picture smaller until it is under this.
  */
 export const MAX_SHOT_CHARS = 950_000;
+
+/** Artboard ids one screenshot names as not shown at most. */
+export const MAX_SHOT_MISSING = 100;
+
+const ClientShot = Schema.Struct({
+  id: cappedText(128),
+  missing: Schema.optional(
+    Schema.Array(cappedText(128)).check(Schema.isMaxLength(MAX_SHOT_MISSING)),
+  ),
+  png: Schema.optional(Schema.String),
+  type: Schema.Literal("shot.result"),
+});
 
 const ClientMessageSchema = Schema.Union([SyncVector, ClientUpdate, ClientPresence, ClientShot]);
 

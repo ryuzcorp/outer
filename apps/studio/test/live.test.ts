@@ -1030,7 +1030,7 @@ const mcpNet = (pool: LivePool): McpNet => ({
   createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
   editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
   editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
-  shot: () => Promise.resolve({ png: null, provider: "" }),
+  shot: () => Promise.resolve({ missing: [], png: null, provider: "" }),
   state: async (name) => {
     const project = await pool.project(name);
     const { canvas, files, version } = project.snapshot();
@@ -1265,7 +1265,7 @@ test("the screenshot names whose tab it looked through", async () => {
     createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
     editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
     editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
-    shot: () => Promise.resolve({ png: png1x1, provider: "c1" }),
+    shot: () => Promise.resolve({ missing: [], png: png1x1, provider: "c1" }),
     state: () => {
       const { canvas, files, version } = seen.snapshot();
 
