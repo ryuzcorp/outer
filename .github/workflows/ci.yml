@@ -96,6 +96,7 @@ jobs:
       # Playwright browsers and build the Studio app; running them here
       # would duplicate those jobs and slow the site signal).
       - run: vp run --filter outer-website --filter outer-dashboard --if-present test
+      - run: vp -C apps/dashboard run typecheck
       - run: vp -C apps/website run doctor
       - run: vp -C apps/website run validate
       - run: vp -C apps/website run typecheck:landing
