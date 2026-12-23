@@ -227,6 +227,16 @@ const McpText = Schema.Struct({
 
 const decodeMcp = Schema.decodeUnknownSync(McpText);
 
+const McpShot = Schema.Struct({
+  result: Schema.Struct({
+    content: Schema.Array(
+      Schema.Struct({ data: Schema.optional(Schema.String), type: Schema.String }),
+    ),
+  }),
+});
+
+const decodeShot = Schema.decodeUnknownSync(McpShot);
+
 const tool = async (
   project: string,
   token: string,
@@ -922,6 +932,44 @@ const raceOnce = async (run: number): Promise<void> => {
 
   expect(fileTexts(filesB)).toEqual(fileTexts(filesA));
 };
+
+test("an agent sees the canvas through an open tab", async () => {
+  const id = await provision(pageA, `${PROJECT}-shot`);
+  const token = await studioToken();
+
+  await openTab(pageA, id);
+  await pageA.waitForFunction(() => window.__studio.shots().size >= 10, null, { timeout: 60_000 });
+
+  const response = await fetch(`${base()}/mcp`, {
+    body: JSON.stringify({
+      id: (rpcId += 1),
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { arguments: { project: id }, name: "screenshot" },
+    }),
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    method: "POST",
+  });
+
+  const { content } = decodeShot(await response.json()).result;
+  const data = content.find((item) => item.type === "image")?.data ?? "";
+
+  // A real picture of artboards, not one flat colour.
+  const seen = await pageA.evaluate(async (png) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${png}`;
+    await image.decode();
+    const canvas = new OffscreenCanvas(64, 64);
+    const context = canvas.getContext("2d");
+    context?.drawImage(image, 0, 0, 64, 64);
+    const pixels = new Uint32Array(context?.getImageData(0, 0, 64, 64).data.buffer ?? []);
+
+    return { colours: new Set(pixels).size, width: image.naturalWidth };
+  }, data);
+
+  expect(seen.width).toBeGreaterThan(500);
+  expect(seen.colours).toBeGreaterThan(20);
+}, 240_000);
 
 test("two tabs opening a fresh project at once see one version", async () => {
   for (let run = 0; run < 10; run += 1) {

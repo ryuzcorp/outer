@@ -42,6 +42,10 @@ const unauthorized = (origin: string): Response =>
     { headers: { "WWW-Authenticate": mcpChallenge(origin) }, status: 401 },
   );
 
+/** A notification has no answer, not even `null`. */
+const answer = (json: JsonValue, status: number): Response =>
+  json === null ? new Response(null, { status }) : Response.json(json, { status });
+
 export const POST = defineHandler(async (context) => {
   const req = context.req.raw;
   // SAFETY: Void types the env as its own bindings object; the vars below
@@ -67,8 +71,8 @@ export const POST = defineHandler(async (context) => {
     return unauthorized(origin);
   }
 
-  // Per account, 600 calls a minute, counted in the limits room's own
-  // storage — never in worker memory that an eviction wipes.
+  // Per account, 600 calls a minute, counted by the one limits room, so
+  // every worker isolate shares the count.
   const limits = getRoom("/studio/live/[project]", { params: { project: MCP_LIMITS_ROOM } });
   const address = await hashAddress(clientAddress(req));
 
@@ -200,7 +204,7 @@ export const POST = defineHandler(async (context) => {
 
   const { json, status } = await handleMcp(net, body);
 
-  return Response.json(json, { status });
+  return answer(json, status);
 });
 
 export const GET = defineHandler(() =>

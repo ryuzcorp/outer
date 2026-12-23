@@ -584,7 +584,8 @@ export class StudioClient {
           try {
             const png = await this.provide();
             this.send({ id: message.id, png, type: "shot.result" });
-          } catch {
+          } catch (error) {
+            reportLiveError(error instanceof Error ? error : new Error(String(error)));
             this.send({ id: message.id, type: "shot.result" });
           }
         }

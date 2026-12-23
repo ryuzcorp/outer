@@ -6,7 +6,7 @@
  */
 
 interface ShotScope {
-  onmessage: ((event: MessageEvent<{ canvas: OffscreenCanvas }>) => void) | null;
+  onmessage: ((event: MessageEvent<{ picture: ImageBitmap }>) => void) | null;
   postMessage: (message: { bytes: ArrayBuffer }, transfer: Transferable[]) => void;
 }
 
@@ -17,8 +17,10 @@ const scope = self as unknown as ShotScope;
 
 // eslint-disable-next-line unicorn/prefer-add-event-listener -- a dedicated worker has exactly one message handler; nothing else registers.
 /* oxlint-disable-next-line unicorn/prefer-add-event-listener -- a dedicated worker has exactly one message handler; nothing else registers. */
-scope.onmessage = (event: MessageEvent<{ canvas: OffscreenCanvas }>): void => {
-  const { canvas } = event.data;
+scope.onmessage = (event: MessageEvent<{ picture: ImageBitmap }>): void => {
+  const { picture } = event.data;
+  const canvas = new OffscreenCanvas(picture.width, picture.height);
+  canvas.getContext("bitmaprenderer")?.transferFromImageBitmap(picture);
 
   void (async () => {
     const blob = await canvas.convertToBlob({ type: "image/png" });

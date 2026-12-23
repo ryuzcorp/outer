@@ -1,7 +1,7 @@
 import { JsonValueSchema, parseManifest } from "areia/live";
 import type { Artboard, CanvasOp, JsonValue, Selection } from "areia/live";
 import { resolveImport } from "areia/project";
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 import type * as JsonSchema from "effect/JsonSchema";
 
 import { MAX_FILE_SIZE } from "./limits.ts";
@@ -159,6 +159,14 @@ const EditReplaceArgs = Schema.Struct({
 
 const EditArgs = Schema.Union([EditCreateArgs, EditReplaceArgs]);
 
+/** What the tool list shows: clients accept only one flat object, no union. */
+const EditToolArgs = Schema.Struct({
+  ...EditReplaceArgs.fields,
+  create: Schema.optional(EditCreateArgs.fields.create),
+  new: Schema.optional(EditReplaceArgs.fields.new),
+  old: Schema.optional(EditReplaceArgs.fields.old),
+});
+
 const AddOp = Schema.Struct({
   duration: Schema.optional(
     Schema.Number.annotate({
@@ -229,8 +237,6 @@ const ProjectArgs = Schema.Struct({
   project: ProjectArg,
 });
 
-const NoArgs = Schema.Struct({});
-
 const CreateProjectArgs = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80)).annotate({
     description: "The new project's name, 1 to 80 characters.",
@@ -242,7 +248,7 @@ export const MCP_TOOLS: ToolDef[] = [
     annotations: { openWorldHint: false, readOnlyHint: true },
     description:
       "List your Studio projects: every id with its name and last change. Start here before any other call, then pass the id as `project` to the canvas tools.",
-    inputSchema: schemaJson(NoArgs),
+    inputSchema: { additionalProperties: false, properties: {}, type: "object" },
     name: "list_projects",
   },
   {
@@ -259,7 +265,7 @@ export const MCP_TOOLS: ToolDef[] = [
   },
   {
     annotations: { openWorldHint: false, readOnlyHint: true },
-    description: `${ARTBOARD_LEAD}Show the whole canvas: every artboard with its position, size, page address or video length, the links between artboards, and what the person has selected right now. Start here before any other call. ${DATA_NOTE}`,
+    description: `${ARTBOARD_LEAD}Show the whole canvas: every artboard with its position, size, page address or video length, the links between artboards, and what the person has selected right now. Read it before you edit a project. ${DATA_NOTE}`,
     inputSchema: schemaJson(ProjectArgs),
     name: "get_canvas",
   },
@@ -277,7 +283,7 @@ export const MCP_TOOLS: ToolDef[] = [
       readOnlyHint: false,
     },
     description: `${ARTBOARD_LEAD}Change an artboard's source with an exact old/new text replacement against the current text (old must occur exactly once, empty old appends at the end), or add a new file with create. A mismatch refuses with the closest current text so you can retry with more context. An edit that stops parsing is refused and the project stays as it was, unless the file already fails to parse: then the edit goes through, so you can repair a broken file step by step. The person may be typing in the same file: your replacement lands as the smallest text change, and their caret survives. A call that fails without an answer may or may not have applied: retry it with the same attempt value to get the first call's result instead of applying twice. ${DATA_NOTE}`,
-    inputSchema: schemaJson(EditArgs),
+    inputSchema: schemaJson(EditToolArgs),
     name: "edit_artboard",
   },
   {
@@ -373,6 +379,19 @@ interface RpcOk {
 // literals, so it is always JSON-serializable; the cast only names that.
 const ok = <J>(json: J): RpcOk => ({ json: json as JsonValue, status: 200 });
 
+/** Versions this endpoint speaks, newest first; they differ in nothing it uses. */
+const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+const InitializeParams = Schema.Struct({ protocolVersion: Schema.String });
+const decodeInitialize = Schema.decodeUnknownOption(InitializeParams);
+
+/** The version the client asked for if we speak it, else our newest. */
+const protocolVersionFor = (params: JsonValue | undefined): string => {
+  const asked = Option.getOrNull(decodeInitialize(params))?.protocolVersion;
+
+  return PROTOCOL_VERSIONS.find((version) => version === asked) ?? "2025-11-25";
+};
+
 const fail = (status: number, message: string, id: JsonRpcId): RpcOk =>
   status === 401
     ? { json: { error: message }, status }
@@ -454,12 +473,13 @@ export const handleMcp = (net: McpNet, body: JsonValue): Promise<RpcOk> | RpcOk 
   switch (envelope.method) {
     case "initialize": {
       return ok({
-        capabilities: { tools: {} },
         id: envelope.id ?? null,
         jsonrpc: "2.0",
-        protocolVersion: "2025-06-18",
-        result: {},
-        serverInfo: { name: "studio", version: "0.1.0" },
+        result: {
+          capabilities: { tools: {} },
+          protocolVersion: protocolVersionFor(envelope.params),
+          serverInfo: { name: "outer-studio", title: "Outer Studio", version: "0.1.0" },
+        },
       });
     }
 
@@ -485,7 +505,11 @@ export const handleMcp = (net: McpNet, body: JsonValue): Promise<RpcOk> | RpcOk 
     }
 
     default: {
-      return fail(400, `unknown method ${envelope.method}`, envelope.id ?? null);
+      return ok({
+        error: { code: -32_601, message: `unknown method ${envelope.method}` },
+        id: envelope.id ?? null,
+        jsonrpc: "2.0",
+      });
     }
   }
 };
@@ -961,7 +985,7 @@ const screenshot = async (net: McpNet, name: string): Promise<McpResult> => {
   const { png, provider } = await net.shot(name);
 
   if (png === null) {
-    return textResult("An editor tab is open but did not answer in time. Try again.");
+    return textResult("An editor tab is open but could not take the picture. Try again.");
   }
 
   const by =

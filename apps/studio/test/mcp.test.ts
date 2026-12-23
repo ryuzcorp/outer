@@ -7,6 +7,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { JsonValue } from "areia/live";
 import { afterAll, beforeAll, beforeEach, expect, test } from "vite-plus/test";
 import { createTestApp } from "void/testing";
@@ -174,6 +176,41 @@ test("the client address prefers the edge header, then the proxy chain", () => {
       }),
     ),
   ).toBe("10.9.9.9");
+});
+
+test("the official MCP client connects, lists tools and calls one", async () => {
+  const token = await studioToken();
+  const client = new Client({ name: "test", version: "1.0.0" });
+
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${token}` } },
+    }),
+  );
+
+  expect(client.getServerVersion()?.name).toBe("outer-studio");
+  await client.ping();
+
+  const { tools } = await client.listTools();
+  const edit = tools.find((tool) => tool.name === "edit_artboard");
+  expect(Object.keys(edit?.inputSchema.properties ?? {}).toSorted()).toEqual([
+    "artboard",
+    "attempt",
+    "create",
+    "file",
+    "new",
+    "old",
+    "project",
+  ]);
+  expect(edit?.inputSchema.required).toEqual(["project"]);
+
+  const created = await client.callTool({ arguments: { name: "By hand" }, name: "create_project" });
+  expect(created.isError ?? false).toBe(false);
+
+  const projects = await client.callTool({ arguments: {}, name: "list_projects" });
+  expect(JSON.stringify(projects.content)).toContain("By hand");
+
+  await client.close();
 });
 
 test("a tool naming a malformed project answers unknown, like another account's", async () => {

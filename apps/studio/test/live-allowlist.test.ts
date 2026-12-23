@@ -443,7 +443,7 @@ test("unknown tools answer as errors and run nothing", async () => {
   // document: the state below would count it.
   const unknownMethod = await handleMcp(net, { id: 1, jsonrpc: "2.0", method: "nope" });
 
-  expect(unknownMethod.status).toBe(400);
+  expect(unknownMethod.status).toBe(200);
 
   const unknownTool = await handleMcp(net, {
     id: 1,

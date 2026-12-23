@@ -1617,7 +1617,9 @@ export const Studio = () => {
 
       worker.addEventListener("message", onMessage, { once: true });
       worker.addEventListener("error", onError, { once: true });
-      worker.postMessage({ canvas }, [canvas]);
+      // A canvas that was drawn on cannot be handed over, its picture can.
+      const picture = canvas.transferToImageBitmap();
+      worker.postMessage({ picture }, [picture]);
 
       return answer.promise;
     });
