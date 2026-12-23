@@ -1649,13 +1649,21 @@ export function DeploysView({
                       </button>
                     </span>
                   </div>
-                  {d.message && (
-                    <p class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
-                      <span class={x(ui.minW0, ui.breakAll)} title={d.message}>
-                        {d.message}
-                      </span>
-                    </p>
-                  )}
+                  {d.message &&
+                    (d.status === "failed" ? (
+                      <p class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+                        <span class={x(ui.minW0, ui.breakAll)} title={d.message}>
+                          {d.message}
+                        </span>
+                      </p>
+                    ) : (
+                      <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                        <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Message</span>
+                        <span class={x(ui.minW0, ui.flex1, ui.breakAll)} title={d.message}>
+                          {d.message}
+                        </span>
+                      </div>
+                    ))}
                   {canRollback && (
                     <div class={x(ui.flex, ui.minW0, ui.gap3)}>
                       <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Rollback</span>

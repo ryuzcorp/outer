@@ -92,6 +92,7 @@ export const ui = stylex.create({
     minWidth: 0,
   },
   whitespaceNowrap: { whiteSpace: "nowrap" },
+  whitespacePre: { whiteSpace: "pre" },
   whitespacePreWrap: { whiteSpace: "pre-wrap" },
   breakWords: { overflowWrap: "break-word" },
   breakAll: { wordBreak: "break-all" },

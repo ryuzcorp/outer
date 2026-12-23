@@ -352,7 +352,7 @@ function DiffSection({ path, lines }: { path: string; lines: string[] }) {
     <ol aria-label={`Patch for ${path}`}>
       {lines.map((line, i) => (
         <li key={i} class={`${x(ui.logLine)} ${diffLineClass(line)}`}>
-          <code>{line === "" ? " " : line}</code>
+          <code class={x(ui.whitespacePreWrap)}>{line === "" ? " " : line}</code>
         </li>
       ))}
     </ol>
@@ -885,7 +885,9 @@ function FileViewer({
                   >
                     {i + 1}
                   </span>
-                  <code>{line === "" ? " " : line}</code>
+                  <code class={x(wrap ? ui.whitespacePreWrap : ui.whitespacePre)}>
+                    {line === "" ? " " : line}
+                  </code>
                 </li>
               ))}
             </ol>

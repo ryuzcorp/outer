@@ -185,6 +185,8 @@ export function ErrorsView({
   }
 
   // Adopt the shell's first load once; tab switches and mutations fetch.
+  // A failed poll adopts its message — the API 503s when the backend is
+  // down, and ignoring the error would hang the view on its skeleton.
   if (!adopted() && panel.kind === "ready") {
     adopted.set(true);
     busy.set(false);
@@ -193,6 +195,11 @@ export function ErrorsView({
     if (tab() === "open") {
       issues.set(panel.value.issues.filter((i) => i.status === "open"));
     }
+  }
+  if (!adopted() && panel.kind === "error" && error() === null) {
+    adopted.set(true);
+    busy.set(false);
+    error.set(panel.message);
   }
 
   // A "View issue" jump from Logs: fetch the issue wherever it lives,
@@ -639,7 +646,9 @@ export function ErrorsView({
                                           <span class={x(ui.shrink0)} aria-hidden="true">
                                             {line.stream === "stderr" ? "!" : ">"}
                                           </span>
-                                          <code>{line.mapped ?? line.line}</code>
+                                          <code class={x(ui.whitespacePreWrap)}>
+                                            {line.mapped ?? line.line}
+                                          </code>
                                         </li>
                                       ))}
                                     </ol>

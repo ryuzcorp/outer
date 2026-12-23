@@ -429,7 +429,10 @@ export function LogsView({
                   <span class={x(ui.shrink0)} aria-hidden="true">
                     {entry.stream === "stderr" ? "!" : ">"}
                   </span>
-                  <code class={x(s.logCode)} title={entry.mapped ? entry.line : undefined}>
+                  <code
+                    class={x(s.logCode, wrap() ? ui.whitespacePreWrap : ui.whitespacePre)}
+                    title={entry.mapped ? entry.line : undefined}
+                  >
                     {entry.mapped ?? entry.line}
                   </code>
                   <span class={x(ui.flex, ui.shrink0, ui.itemsStart, ui.gap1)}>

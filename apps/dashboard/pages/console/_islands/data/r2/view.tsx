@@ -8,6 +8,7 @@
 import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
 import { SegmentedControl, SegmentedControlItem } from "@ilha/ui-sdk/segmented-control";
+import { alert } from "coatx/alert";
 import { badge } from "coatx/badge";
 import { button } from "coatx/button";
 import { card, cardContent, cardTitle } from "coatx/card";
@@ -159,7 +160,18 @@ function R2Page({
   });
 
   if (loadError() && data() === null) {
-    return <p class={x(ui.textSm, ui.dangerText)}>{loadError()}</p>;
+    return (
+      <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+        <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+          <span class={x(ui.minW0)}>Couldn't load this view: {loadError()}</span>
+        </div>
+        <div class={x(ui.minW0)}>
+          <button type="button" class={button({ size: "sm" })} onclick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
   }
 
   if (data() === null) {
@@ -611,7 +623,18 @@ export function R2View({ slug }: { slug: string }) {
   });
 
   if (loadError() && buckets() === null) {
-    return <p class={x(ui.textSm, ui.dangerText)}>{loadError()}</p>;
+    return (
+      <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+        <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+          <span class={x(ui.minW0)}>Couldn't load this view: {loadError()}</span>
+        </div>
+        <div class={x(ui.minW0)}>
+          <button type="button" class={button({ size: "sm" })} onclick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
   }
 
   if (buckets() === null) {
