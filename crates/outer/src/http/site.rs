@@ -719,6 +719,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, "<h1>Missing</h1>");
     }
+
     /// `/console/*` pages carry the strict console headers; docs pages do
     /// not.
     #[tokio::test]
