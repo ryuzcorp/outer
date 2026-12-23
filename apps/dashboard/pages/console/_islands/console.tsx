@@ -150,7 +150,7 @@ function monogram(slug: string): string {
 // variants). Rail dots are file-local circles below. Both return raw styles
 // (never resolved strings): call sites merge them with the base style in
 // one `x()` call, so the tone deterministically wins over the base.
-function statusTone(status: string): stylex.StyleXStyles {
+function statusTone(status: string): stylex.CompiledStyles {
   if (status === "success" || status === "running" || status === "ok") {
     return ui.successText;
   }
@@ -172,7 +172,7 @@ function statusTone(status: string): stylex.StyleXStyles {
 }
 
 // Rail status dot tone (background twin of `statusTone` above).
-function dotTone(status: string): stylex.StyleXStyles {
+function dotTone(status: string): stylex.CompiledStyles {
   if (status === "success" || status === "running" || status === "ok") {
     return shell.dotOk;
   }

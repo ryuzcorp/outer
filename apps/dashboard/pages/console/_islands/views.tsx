@@ -52,6 +52,7 @@ import { colors } from "coatx/tokens.stylex";
 import { statusTokens } from "./theme.stylex.ts";
 import { ui, x } from "./ui.stylex.ts";
 import { atom } from "ilha";
+import type { View } from "ilha";
 import { Radio, RadioGroup, RadioIndicator } from "@ilha/ui-sdk/radio";
 import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
 import { ariaState } from "./popover.ts";
@@ -338,10 +339,10 @@ export function EmptyState({
   action,
   plain,
 }: {
-  icon?: unknown;
+  icon?: View;
   title: string;
-  children?: unknown;
-  action?: unknown;
+  children?: View;
+  action?: View;
   plain?: boolean;
 }) {
   const inner = (
@@ -462,7 +463,7 @@ function StatCard({
   pillTitle,
   sub,
 }: {
-  icon?: unknown;
+  icon?: View;
   label: string;
   value: string;
   pill?: string | null;
@@ -688,12 +689,11 @@ function Bars({ buckets, hours }: { buckets: MetricsBucket[]; hours: number }) {
           return (
             <g key={b.hour}>
               <rect
-                class={x(ui.chartink)}
+                class={x(ui.chartink, ui.chartBar)}
                 x={barX(i)}
                 y={padT + plotH - h}
                 width={bar}
                 height={h}
-                rx="1"
                 fill="currentColor"
               />
               <rect x={padL + i * step} y={padT} width={step} height={plotH} fill="transparent">
@@ -3064,7 +3064,13 @@ function VisibilityCard({
         </h2>
         <RadioGroup
           value={app.visibility}
-          onValueChange={(next) => void change(next)}
+          onValueChange={(next) => {
+            // The group only offers the two visibilities; anything else
+            // is not a selection and must not reach the API.
+            if (next === "unlisted" || next === "public") {
+              void change(next);
+            }
+          }}
           class={x(ui.minW0, ui.flexCol, ui.gap2)}
           aria-label="Visibility"
         >
@@ -3212,8 +3218,12 @@ function VisitorAccessCard({
         <RadioGroup
           value={picked()}
           onValueChange={(next) => {
-            picked.set(next);
-            error.set(null);
+            // Only a real gate selection lands; anything else leaves the
+            // picker and its error alone.
+            if (next === "open" || next === "pin" || next === "password") {
+              picked.set(next);
+              error.set(null);
+            }
           }}
           class={x(ui.minW0, ui.flexCol, ui.gap2)}
           aria-label="Visitor access"
@@ -3254,7 +3264,9 @@ function VisitorAccessCard({
                   id={`access-secret-${app.slug}`}
                   class={`${input()} ${x(ui.wFull, ui.minW0)}`}
                   type={picked() === "pin" ? "text" : "password"}
-                  inputmode={picked() === "pin" ? "numeric" : undefined}
+                  // ilha's input attributes omit `inputmode`; the PIN
+                  // field needs the numeric keyboard.
+                  {...(picked() === "pin" ? { inputmode: "numeric" } : {})}
                   autocomplete={picked() === "pin" ? "one-time-code" : "new-password"}
                   value={secret()}
                   disabled={pending() !== null}

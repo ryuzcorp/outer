@@ -24,6 +24,7 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["pages/**/*.test.{ts,tsx}"],
+    setupFiles: ["./test-setup.ts"],
   },
   run: {
     tasks: {

@@ -17,8 +17,13 @@ import { colors } from "coatx/tokens.stylex";
 
 import { statusTokens } from "./theme.stylex.ts";
 
-/** Resolve StyleX atoms to a class string. Never emits `style`. */
-export function x(...styles: Array<stylex.StyleXStyles | false | null | undefined>): string {
+/**
+ * Resolve StyleX atoms to a class string. Never emits `style`. Takes
+ * exactly what `stylex.props` takes (`CompiledStyles`, whose index
+ * signature covers standalone responsive atoms too) — not `StyleXStyles`,
+ * which only models user-authored blocks and rejects them.
+ */
+export function x(...styles: Array<stylex.CompiledStyles | boolean | null | undefined>): string {
   return stylex.props(...styles).className ?? "";
 }
 
@@ -161,4 +166,8 @@ export const ui = stylex.create({
   warningText: { color: statusTokens.warning },
   infoText: { color: statusTokens.info },
   chartink: { color: colors.primary },
+  // Bar rounding as a CSS property, not the `rx` attribute: ilha's
+  // `SVGAttributes` type omits `rx`/`ry`, while csstype models them as
+  // lengths. Renders the same single-pixel rounding.
+  chartBar: { rx: 1 },
 });

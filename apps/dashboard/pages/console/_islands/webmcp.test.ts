@@ -18,6 +18,7 @@ import {
   matchScore,
   searchEntries,
   type ItemGroup,
+  type PaletteProps,
 } from "./palette.tsx";
 import {
   applyDefaults,
@@ -525,7 +526,7 @@ describe("palette", () => {
     expect(actionView(findAction("moderation_queue")!)).toBe("admin");
     const adminNames = allActions.filter((a) => a.adminOnly).map((a) => a.name);
     expect(adminNames).toContain("admin_review");
-    const base = {
+    const base: Omit<PaletteProps, "isAdmin"> = {
       apps: [],
       slug: null,
       view: "overview",
@@ -533,7 +534,7 @@ describe("palette", () => {
       execCtx: { getSlug: () => null },
       onMutated: () => {},
       onClose: () => {},
-    } as const;
+    };
     const actionKeys = (isAdmin: boolean): string[] =>
       buildGroups({ ...base, isAdmin }).flatMap((g) =>
         g.items.filter((i) => i.kind === "action").map((i) => i.key),
@@ -545,7 +546,7 @@ describe("palette", () => {
     expect(actionKeys(false)).toContain("action:rollback");
   });
   test("the palette lists one Account entry per hub tab", () => {
-    const base = {
+    const base: Omit<PaletteProps, "isAdmin"> = {
       apps: [],
       slug: null,
       view: "overview",
@@ -553,7 +554,7 @@ describe("palette", () => {
       execCtx: { getSlug: () => null },
       onMutated: () => {},
       onClose: () => {},
-    } as const;
+    };
     const account = buildGroups({ ...base, isAdmin: false }).find((g) => g.title === "Account")!;
     const tabs = account.items.filter((i) => i.kind === "view");
     expect(tabs.map((i) => (i.kind === "view" ? [i.view, i.acctab] : null))).toEqual([

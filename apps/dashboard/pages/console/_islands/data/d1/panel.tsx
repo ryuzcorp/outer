@@ -119,13 +119,13 @@ const ViewSwitch = ({ onPick, view }: { onPick: (view: D1View) => void; view: D1
         onPick(next);
       }
     }}
-    class={segmentedControl({ size: "sm" })}
+    class={segmentedControl()}
   >
     {VIEWS.map((candidate) => (
       <SegmentedControlItem
         key={candidate}
         value={candidate}
-        class={(state) => segmentedControlItem({ checked: state.checked })}
+        class={(state) => segmentedControlItem({ checked: state.checked, size: "sm" })}
       >
         {VIEW_LABELS[candidate]}
       </SegmentedControlItem>

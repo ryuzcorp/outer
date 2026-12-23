@@ -9,6 +9,7 @@
 
 import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
+import type { View } from "ilha";
 
 import { SegmentedControl, SegmentedControlItem } from "@ilha/ui-sdk/segmented-control";
 import { badge } from "coatx/badge";
@@ -150,7 +151,7 @@ function summarizePreview(preview: string | null): string {
 function DoInstancePanel({ instance, preview }: { instance: DoInstance; preview: string | null }) {
   const entries = preview === null ? null : previewEntries(preview);
 
-  let body: unknown;
+  let body: View;
 
   if (preview === null) {
     body = (
@@ -311,7 +312,7 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
 
   const selectedInstance = all.find((instance) => instance.id === selected()) ?? null;
 
-  let body: unknown;
+  let body: View;
 
   if (all.length === 0) {
     body = (

@@ -9,6 +9,7 @@
 // pass `size` for pixel height/width.
 
 import { h } from "ilha";
+import type { JSX } from "ilha/jsx-runtime";
 import {
   Activity,
   ArrowLeft,
@@ -53,6 +54,9 @@ import {
   type IconNode,
 } from "lucide";
 
+/** The SVG geometry tags Lucide draws with. */
+type IconTag = "circle" | "line" | "path" | "polygon" | "polyline" | "rect";
+
 function Lucide({
   node,
   size = 18,
@@ -83,7 +87,13 @@ function Lucide({
       opacity={opacity}
       aria-hidden={label ? undefined : "true"}
     >
-      {node.map(([tag, attrs], i) => h(tag, { ...attrs, key: i }))}
+      {node.map(([tag, attrs], i) => {
+        // SAFETY: Lucide types tags as string, but only draws with these
+        // six SVG geometry tags (same pattern as apps/studio/editor/icon.tsx).
+        const name = tag as IconTag;
+        // SAFETY: Lucide's attributes are plain SVG geometry for that tag.
+        return h(name, { ...attrs, key: i } as JSX.IntrinsicElements[IconTag]);
+      })}
     </svg>
   );
 }

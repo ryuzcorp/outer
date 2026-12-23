@@ -6,7 +6,9 @@
 
 import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+import type { View } from "ilha";
 import { alert } from "coatx/alert";
+import { button } from "coatx/button";
 import {
   breadcrumbItem,
   breadcrumbLink,
@@ -148,7 +150,7 @@ export function DataBreadcrumb({ crumbs }: { crumbs: Crumb[] }) {
 /** The right-hand detail column shared by the R2 and DO views: a titled
  * panel that sits beside the list on wide screens and stacks below it on
  * narrow ones. */
-export function DetailPanel({ children, title }: { children?: unknown; title: string }) {
+export function DetailPanel({ children, title }: { children?: View; title: string }) {
   return (
     <aside aria-label="Details" class={x(s.detail)}>
       <h2 class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.fontSemibold)} title={title}>
@@ -165,7 +167,7 @@ export function DataEmptyState({
   hint,
   title,
 }: {
-  action?: unknown;
+  action?: View;
   hint: string;
   title: string;
 }) {

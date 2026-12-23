@@ -7,6 +7,7 @@
 // same-origin, inside the console CSP's `connect-src 'self'`.
 import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
+import type { View } from "ilha";
 
 import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
 import { button } from "coatx/button";
@@ -58,7 +59,7 @@ function FilterSelect({
   title?: string;
   value: string;
   onPick: (value: string) => void;
-  children: unknown;
+  children: View;
 }) {
   return (
     <label class={`${fieldLabel()} ${x(ui.minW0, ui.flex1)}`} for={id} title={title}>

@@ -11,6 +11,7 @@
 // server-rendered and the CSP intact.
 import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
+import type { View } from "ilha";
 
 import { alert } from "coatx/alert";
 import { badge } from "coatx/badge";
@@ -178,7 +179,7 @@ function Err({ message, onRetry }: { message: string; onRetry?: () => void }) {
   );
 }
 
-function Empty({ title, children }: { title: string; children?: unknown }) {
+function Empty({ title, children }: { title: string; children?: View }) {
   return (
     <section class={`${card()} ${x(ui.minW0)}`} role="status" aria-label={title}>
       <div class={x(ui.minW0, ui.flexCol, ui.itemsCenter, ui.gap2, ui.py8, ui.textCenter)}>

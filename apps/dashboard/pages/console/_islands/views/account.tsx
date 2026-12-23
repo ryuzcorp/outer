@@ -3,6 +3,7 @@
 // `actions/account.ts`; the views only call `run` and render.
 import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+import type { View } from "ilha";
 
 import { alert } from "coatx/alert";
 import { badge } from "coatx/badge";
@@ -121,7 +122,7 @@ function ShellModal({
 }: {
   label: string;
   onClose: () => void;
-  children?: unknown;
+  children?: View;
 }) {
   return (
     <Dialog
