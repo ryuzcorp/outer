@@ -112,7 +112,7 @@ test("sign-in from plain http serves the configured https origin", async () => {
 
   const set = answer.headers.getSetCookie().join("\n");
 
-  expect(set).toMatch(/__Host-studio_login=/u);
+  expect(set).toMatch(/^__Host-studio_login_[\w-]+=/u);
   expect(set).toMatch(/Secure/u);
 });
 

@@ -308,13 +308,14 @@ if grep -q "check-config" "$LOG/ssh.log"; then fail "check-config ran after a fa
 echo "case 7 ok: failed retag aborts before check-config (exit $code)"
 
 # --- case 8: compose and preflight agree on the outer service ---------------
-# The single-service file must keep its identity (a past edit dropped
+# The outer service must keep its identity (a past edit dropped
 # `restart`), and the preflight's `-v` set must equal the compose `outer`
 # volumes (modes ignored) with every mount read-only, so the two can't drift.
+outer_service="$(awk '/^  [a-z-]+:$/ { inside = ($1 == "outer:") } inside' "$SCRIPT_DIR/compose.yaml")"
 for key in "restart: unless-stopped" "pull_policy: never" "stop_grace_period:"; do
-    grep -q "$key" "$SCRIPT_DIR/compose.yaml" || fail "compose.yaml lost '$key'"
+    grep -q "$key" <<<"$outer_service" || fail "compose.yaml's outer service lost '$key'"
 done
-compose_vols="$(grep -o -- '- /srv/outer/[^ :]*:[^ :]*' "$SCRIPT_DIR/compose.yaml" | sed 's/^- //; s/:\(ro\|rw\)$//' | sort -u)"
+compose_vols="$(grep -o -- '- /srv/outer/[^ :]*:[^ :]*' <<<"$outer_service" | sed 's/^- //; s/:\(ro\|rw\)$//' | sort -u)"
 preflight_line="$(grep -- 'check-config' "$RELEASE_SH" || true)"
 preflight_vols="$(echo "$preflight_line" | grep -o -- '-v /srv/outer/[^ ]*' | sed 's/^-v //; s/:\(ro\|rw\)$//' | sort -u)"
 [[ -n "$preflight_vols" ]] || fail "no preflight -v mounts found in $RELEASE_SH"
