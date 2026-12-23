@@ -65,6 +65,12 @@ const ClientShot = Schema.Struct({
   type: Schema.Literal("shot.result"),
 });
 
+/**
+ * Base64 characters in one screenshot: a socket message holds a megabyte,
+ * so the tab makes its picture smaller until it is under this.
+ */
+export const MAX_SHOT_CHARS = 950_000;
+
 const ClientMessageSchema = Schema.Union([SyncVector, ClientUpdate, ClientPresence, ClientShot]);
 
 const Presence = Schema.Struct({

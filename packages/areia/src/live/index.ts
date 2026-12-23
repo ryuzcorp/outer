@@ -43,7 +43,14 @@ export { StudioClient, snapshotOf } from "./client.ts";
 
 export type { ClientEvents, ClientOptions, ClientStatus, PresenceView } from "./client.ts";
 
-export { cappedText, clientMessage, parseClient, parseServer, serverMessage } from "./protocol.ts";
+export {
+  MAX_SHOT_CHARS,
+  cappedText,
+  clientMessage,
+  parseClient,
+  parseServer,
+  serverMessage,
+} from "./protocol.ts";
 
 export type { ClientMessage, PresenceSelection, ServerMessage } from "./protocol.ts";
 

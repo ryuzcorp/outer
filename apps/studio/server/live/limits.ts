@@ -72,9 +72,6 @@ export const SHOT_TIMEOUT_MS = 15_000;
  */
 export const SHOT_TOKENS = 16;
 
-/** A screenshot answer holds at most this many base64 characters. */
-export const MAX_PNG_BYTES = 1_048_576;
-
 /** A screenshot is at most this many pixels on a side. */
 export const MAX_SHOT_DIMENSION = 4096;
 

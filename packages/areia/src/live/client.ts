@@ -40,7 +40,7 @@ import type { Selection, TextEdit } from "./types.ts";
  */
 import * as Y from "yjs";
 
-import { parseServer } from "./protocol.ts";
+import { MAX_SHOT_CHARS, parseServer } from "./protocol.ts";
 import type { ClientMessage, PresenceSelection, ServerMessage } from "./protocol.ts";
 
 export type ClientStatus = "connecting" | "open" | "retrying" | "closed";
@@ -151,7 +151,7 @@ export class StudioClient {
    * first welcome (local documents never get one), where nothing filters.
    */
   private ownConnection: string | null = null;
-  private provide: (() => Promise<string>) | null = null;
+  private provide: ((maxBytes: number) => Promise<string>) | null = null;
   private checker: ((file: string, text: string) => string | null) | null = null;
   private readonly hashes = new Map<string, number>();
   private readonly good = new Map<string, string>();
@@ -284,8 +284,8 @@ export class StudioClient {
     }
   }
 
-  /** Offer screenshots to MCP: `provide` renders the canvas as a PNG data URL. */
-  provideShots(provide: () => Promise<string>): void {
+  /** Offer screenshots to MCP: `provide` renders the canvas as a PNG data URL of at most `maxBytes`. */
+  provideShots(provide: (maxBytes: number) => Promise<string>): void {
     this.provide = provide;
     this.sendPresence();
   }
@@ -582,7 +582,7 @@ export class StudioClient {
       case "shot.request": {
         if (this.provide !== null) {
           try {
-            const png = await this.provide();
+            const png = await this.provide((MAX_SHOT_CHARS * 3) / 4);
             this.send({ id: message.id, png, type: "shot.result" });
           } catch (error) {
             reportLiveError(error instanceof Error ? error : new Error(String(error)));

@@ -109,7 +109,7 @@ export interface Studio {
   readonly redo: () => boolean;
   readonly undoAgent: () => boolean;
   /** Offer the picture pool to MCP screenshots. */
-  readonly provideShots: (provide: () => Promise<string>) => void;
+  readonly provideShots: (provide: (maxBytes: number) => Promise<string>) => void;
   /** Tell the room (and other tabs) where the person looks. */
   readonly select: (selection: LiveSelection) => void;
   /** This tab's own connection id, once the room welcomed it; null before. */
@@ -379,7 +379,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     },
     connectionId: () => client?.connectionId ?? null,
     presence: () => present(),
-    provideShots: (provide: () => Promise<string>) => {
+    provideShots: (provide: (maxBytes: number) => Promise<string>) => {
       current().provideShots(provide);
     },
     redo: (): boolean => {

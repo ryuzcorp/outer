@@ -188,7 +188,8 @@ export const onMessage = async (
   message: ClientMessage,
   sender: RoomSender,
 ): Promise<void> => {
-  if (JSON.stringify(message).length > MAX_MESSAGE_BYTES) {
+  // A screenshot has its own bound, checked where the asked tab answers.
+  if (message.type !== "shot.result" && JSON.stringify(message).length > MAX_MESSAGE_BYTES) {
     // The person keeps working: hand back the server's state and the
     // reason, on the still-open socket. Their own text stays in their
     // document; deleting the oversized part converges them again.

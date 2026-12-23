@@ -1526,7 +1526,7 @@ export const Studio = () => {
    * composed and encoded off the main thread. One picture per request,
    * through one worker, so concurrent calls share the encode.
    */
-  const shotCanvas = (): Promise<string> => {
+  const shotCanvas = (maxBytes: number): Promise<string> => {
     const run = box().shotQueue.then(() => {
       const state = studio.state();
       const boards = new Map(state.manifest.artboards.map((board) => [board.id, board]));
@@ -1619,7 +1619,7 @@ export const Studio = () => {
       worker.addEventListener("error", onError, { once: true });
       // A canvas that was drawn on cannot be handed over, its picture can.
       const picture = canvas.transferToImageBitmap();
-      worker.postMessage({ picture }, [picture]);
+      worker.postMessage({ maxBytes, picture }, [picture]);
 
       return answer.promise;
     });

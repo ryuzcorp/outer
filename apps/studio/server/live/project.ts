@@ -1,5 +1,6 @@
 import {
   AGENT_ORIGIN,
+  MAX_SHOT_CHARS,
   ARTBOARDS_KEY,
   CANVAS_MAP,
   CONNECTIONS_KEY,
@@ -52,7 +53,6 @@ import {
   MAX_FILE_SIZE,
   MAX_IDEMPOTENT_ANSWERS,
   MAX_MESSAGE_BYTES,
-  MAX_PNG_BYTES,
   MAX_PROJECT_SIZE,
   MAX_SHOT_DIMENSION,
   PRESENCE_TTL_MS,
@@ -806,7 +806,7 @@ export class LiveProject {
       ? png.slice("data:image/png;base64,".length)
       : png;
 
-    if (bare.length === 0 || bare.length > MAX_PNG_BYTES) {
+    if (bare.length === 0 || bare.length > MAX_SHOT_CHARS) {
       return null;
     }
 

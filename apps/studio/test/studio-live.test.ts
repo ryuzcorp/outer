@@ -937,8 +937,31 @@ test("an agent sees the canvas through an open tab", async () => {
   const id = await provision(pageA, `${PROJECT}-shot`);
   const token = await studioToken();
 
+  // Noise hardly compresses: this canvas is over the size of one message
+  // until the tab makes its picture smaller.
+  await tool(id, token, "edit_artboard", {
+    create: `export default function Noise() {
+  return (
+    <svg width="6000" height="6000">
+      <filter id="n"><feTurbulence baseFrequency="0.02" numOctaves="4" /></filter>
+      <rect width="6000" height="6000" filter="url(#n)" />
+    </svg>
+  );
+}`,
+    file: "pages/noise.tsx",
+  });
+  await tool(id, token, "update_canvas", {
+    ops: [
+      { file: "pages/noise.tsx", height: 6000, id: "noise", op: "add", width: 6000, x: 0, y: 8000 },
+    ],
+  });
+
   await openTab(pageA, id);
-  await pageA.waitForFunction(() => window.__studio.shots().size >= 10, null, { timeout: 60_000 });
+  await pageA.waitForFunction(
+    () => window.__studio.shots().has("noise") && window.__studio.shots().size >= 10,
+    null,
+    { timeout: 60_000 },
+  );
 
   const response = await fetch(`${base()}/mcp`, {
     body: JSON.stringify({
@@ -952,6 +975,7 @@ test("an agent sees the canvas through an open tab", async () => {
   });
 
   const { content } = decodeShot(await response.json()).result;
+  expect(content.map((item) => item.type)).toContain("image");
   const data = content.find((item) => item.type === "image")?.data ?? "";
 
   // A real picture of artboards, not one flat colour.
