@@ -8,12 +8,17 @@ use serde_json::Value;
 
 use super::registry::{Access, ToolDef};
 
-/// One section per non-admin tool (M1 has no admin tools, so this is the
-/// whole registry): name, access, description, the input JSON Schema as a
-/// compact table (fenced JSON when it isn't an object), the `outputSchema`
-/// property table where the tool advertises one, and the untrusted marker
-/// where the output can carry visitor text.
+/// One section per public tool: name, access, description, the input JSON
+/// Schema as a compact table (fenced JSON when it isn't an object), the
+/// `outputSchema` property table where the tool advertises one, and the
+/// untrusted marker where the output can carry visitor text.
+/// `studio_exec` stays out: no public page may mention a tool nobody else
+/// can use yet (its docs live behind the gated `docs` topic instead).
 pub fn render(tools: &[ToolDef]) -> String {
+    let tools: Vec<&ToolDef> = tools
+        .iter()
+        .filter(|tool| tool.name != "studio_exec")
+        .collect();
     let mut out = String::new();
     out.push_str("---\ntitle: Tool reference\ndescription: Every Outer MCP tool — access, input and output shapes, untrusted-output markers.\n---\n\n");
     out.push_str("# Tool reference\n\n");
@@ -200,7 +205,14 @@ mod tests {
     #[test]
     fn every_tool_gets_a_section() {
         let page = render(&registry());
-        for tool in registry() {
+        assert!(
+            !page.contains("studio_exec"),
+            "the allowlisted tool must not leak onto the public page"
+        );
+        for tool in registry()
+            .into_iter()
+            .filter(|tool| tool.name != "studio_exec")
+        {
             assert!(
                 page.contains(&format!("## `{}`", tool.name)),
                 "missing section for {}",
@@ -217,7 +229,10 @@ mod tests {
     #[test]
     fn untrusted_tools_carry_the_marker() {
         let page = render(&registry());
-        for tool in registry().into_iter().filter(|tool| tool.untrusted) {
+        for tool in registry()
+            .into_iter()
+            .filter(|tool| tool.untrusted && tool.name != "studio_exec")
+        {
             let section = page
                 .split(&format!("## `{}`", tool.name))
                 .nth(1)

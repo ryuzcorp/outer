@@ -1,9 +1,6 @@
----
-title: Drive Studio from code
-description: Run JavaScript against Outer Studio with studio_exec — artboards, canvas ops, files, edits and screenshots.
----
+# Drive Studio from code
 
-This guide is for the `studio_exec` tool. It runs your JavaScript in a walled-off runner and performs each `await studio.<name>(...)` against Studio. The tool is allowlisted: without access it is absent from `tools/list`, and `docs {topic: "studio"}` refuses like an unknown topic.
+Run JavaScript against Outer Studio with `studio_exec` — artboards, canvas ops, files, edits and screenshots. This guide is for the `studio_exec` tool: without access the tool is absent from `tools/list`, and this topic refuses like an unknown one.
 
 ## Artboards
 
