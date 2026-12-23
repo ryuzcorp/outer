@@ -4786,6 +4786,112 @@ async fn studio_revoke_ends_the_session() {
     );
 }
 
+/// Revoking a Studio token is scoped to that token and its session,
+/// however often it is sent: a retry, or a revoke after sign-out-others
+/// NULLed the binding, leaves the reused grant and every other session's
+/// token live.
+#[tokio::test]
+async fn studio_revoke_is_idempotent_and_session_scoped() {
+    let flow = studio_flow().await;
+    let raw_session = |cookie: &str| {
+        cookie
+            .strip_prefix("__Host-outer_sid=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let (_request_id, _csrf, cookie_a, params_a) =
+        fp_sign_in(&flow, "ana@example.com", "scope-a").await;
+    let (status, tokens_a) = fp_exchange(&flow, &params_a).await;
+    assert_eq!(status, StatusCode::OK, "{tokens_a}");
+    let token_a = tokens_a["access_token"].as_str().unwrap().to_string();
+    let (_request_id, _csrf, _cookie_b, params_b) =
+        fp_sign_in(&flow, "ana@example.com", "scope-b").await;
+    let (status, tokens_b) = fp_exchange(&flow, &params_b).await;
+    assert_eq!(status, StatusCode::OK, "{tokens_b}");
+    let token_b = tokens_b["access_token"].as_str().unwrap().to_string();
+    let raw_a = raw_session(&cookie_a);
+    // One grant serves both sessions.
+    let account_id: String =
+        sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    let (grants,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauthConsent WHERE userId = ?")
+        .bind(&account_id)
+        .fetch_one(&flow.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(grants, 1);
+
+    // Revoking A ends A and deletes A's token row; B keeps working.
+    let (status, _, _) = send(
+        &flow.app,
+        post_form("/oauth/revoke", &form(&[("token", &token_a)])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        auth::account_from_session(&flow.state.pool, &raw_a)
+            .await
+            .unwrap()
+            .is_none(),
+        "A's session is gone"
+    );
+    let (status, _, _) = get_account(&flow, Some(&token_a)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = get_account(&flow, Some(&token_b)).await;
+    assert_eq!(status, StatusCode::OK, "B's token survives A's revoke");
+
+    // A retry finds no token row and falls through to a harmless 200: the
+    // grant and B are untouched.
+    let (status, _, _) = send(
+        &flow.app,
+        post_form("/oauth/revoke", &form(&[("token", &token_a)])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = get_account(&flow, Some(&token_b)).await;
+    assert_eq!(status, StatusCode::OK, "a retry kills nothing");
+
+    // After sign-out-others NULLed B's binding, revoking B deletes B's
+    // token row and nothing else; the third session keeps working.
+    let (_request_id, _csrf, cookie_c, params_c) =
+        fp_sign_in(&flow, "ana@example.com", "scope-c").await;
+    let (status, tokens_c) = fp_exchange(&flow, &params_c).await;
+    assert_eq!(status, StatusCode::OK, "{tokens_c}");
+    let token_c = tokens_c["access_token"].as_str().unwrap().to_string();
+    let raw_c = raw_session(&cookie_c);
+    crate::accounts::sign_out_others(&flow.state.pool, &account_id, &auth::session_hash(&raw_c))
+        .await
+        .unwrap();
+    let (status, _, _) = get_account(&flow, Some(&token_b)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = send(
+        &flow.app,
+        post_form("/oauth/revoke", &form(&[("token", &token_b)])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauthAccessToken WHERE token = ?")
+        .bind(tokens::sha256_hex(&token_b))
+        .fetch_one(&flow.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "B's token row is gone");
+    let (status, _, _) = get_account(&flow, Some(&token_c)).await;
+    assert_eq!(status, StatusCode::OK, "C keeps working");
+    let (grants,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM oauthConsent WHERE userId = ? AND revokedAt IS NULL")
+            .bind(&account_id)
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(grants, 1, "the reused grant is never revoked");
+}
+
 #[tokio::test]
 async fn studio_and_apps_tokens_are_refused_cross_product() {
     let flow = studio_flow().await;

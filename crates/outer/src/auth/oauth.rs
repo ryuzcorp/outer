@@ -2554,13 +2554,16 @@ async fn revoke(
 ) -> Response {
     if let Some(token) = form.get("token") {
         let hash = tokens::sha256_hex(token.trim());
-        // A session-bound Studio token deletes its session row (Studio's
-        // sign-out is Outer's sign-out). The token rows' `sessionId` NULLs
-        // out (`ON DELETE SET NULL`) and fails closed from then on.
+        // Decided by the token's resource, however often it is sent: a
+        // Studio token deletes its own token row and, if still bound, its
+        // session — and nothing else. The grant row (reused across the
+        // account's sessions) and every other token on it stay live, so a
+        // retry, or a revoke after sign-out-others NULLed the binding,
+        // can never take down another session's token. A second revoke
+        // finds no token row and falls through to the harmless 200 below.
         if let Some(origin) = state.config.studio_origin() {
-            let session: Option<(String,)> = sqlx::query_as(
-                "SELECT sessionId FROM oauthAccessToken WHERE token = ? \
-                 AND sessionId IS NOT NULL AND resources = ?",
+            let session: Option<(Option<String>,)> = sqlx::query_as(
+                "SELECT sessionId FROM oauthAccessToken WHERE token = ? AND resources = ?",
             )
             .bind(&hash)
             .bind(origin)
@@ -2568,11 +2571,18 @@ async fn revoke(
             .await
             .unwrap_or(None);
             if let Some((session_row,)) = session {
-                sqlx::query("DELETE FROM session WHERE id = ?")
-                    .bind(&session_row)
+                sqlx::query("DELETE FROM oauthAccessToken WHERE token = ?")
+                    .bind(&hash)
                     .execute(&state.pool)
                     .await
                     .ok();
+                if let Some(session_row) = session_row {
+                    sqlx::query("DELETE FROM session WHERE id = ?")
+                        .bind(&session_row)
+                        .execute(&state.pool)
+                        .await
+                        .ok();
+                }
                 return (
                     StatusCode::OK,
                     [("cache-control", "no-store"), ("pragma", "no-cache")],
