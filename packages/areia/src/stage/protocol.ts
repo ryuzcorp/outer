@@ -20,6 +20,23 @@ export interface FrameBox {
   readonly y: number;
 }
 
+/**
+ * How a text element looks in the frame: the editor paints its in-place
+ * overlay with exactly these fields, through element style properties,
+ * never as raw CSS. Sizes are resolved pixels; `lineHeight` resolves the
+ * `normal` keyword against the font size the same way.
+ */
+export interface FrameStyle {
+  readonly fontFamily: string;
+  readonly fontSize: number;
+  readonly fontWeight: string;
+  readonly fontStyle: string;
+  readonly lineHeight: number;
+  readonly letterSpacing: number;
+  readonly color: string;
+  readonly textAlign: string;
+}
+
 export const MAX_TEXT = 1024;
 const MAX_MODULES = 2000;
 const MAX_MODULE_BYTES = 2_000_000;
@@ -113,6 +130,7 @@ export type FrameMessage =
       readonly token: string;
       readonly requestId: number;
       readonly box: FrameBox | null;
+      readonly style: FrameStyle | null;
     }
   | {
       readonly kind: "shot";
@@ -173,6 +191,30 @@ const isCoord = (value: unknown): value is number =>
  */
 const isBitmap = (value: unknown): value is ImageBitmap =>
   typeof ImageBitmap !== "undefined" && value instanceof ImageBitmap;
+
+/**
+ * True for a style the overlay can paint: short honest strings and finite
+ * pixel sizes inside a sane range. Anything else refuses the whole
+ * `measured` answer, and the editor falls back to its own text style.
+ */
+const isStyle = (value: unknown): value is FrameStyle => {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return (
+    isString(value.fontFamily) &&
+    isCoord(value.fontSize) &&
+    value.fontSize > 0 &&
+    isString(value.fontWeight, 64) &&
+    isString(value.fontStyle, 32) &&
+    isCoord(value.lineHeight) &&
+    value.lineHeight >= 0 &&
+    isCoord(value.letterSpacing) &&
+    isString(value.color, 128) &&
+    isString(value.textAlign, 32)
+  );
+};
 
 const isBox = (value: unknown): value is FrameBox => {
   if (!isRecord(value)) {
@@ -301,9 +343,20 @@ export const parseFrameMessage = (data: unknown): FrameMessage | null => {
 
         const box = data.box === null ? null : isBox(data.box) ? data.box : undefined;
 
-        return box === undefined
+        if (box === undefined) {
+          return null;
+        }
+
+        const style =
+          data.style === null || data.style === undefined
+            ? null
+            : isStyle(data.style)
+              ? data.style
+              : undefined;
+
+        return style === undefined
           ? null
-          : { box, kind: "measured", requestId: data.requestId, token };
+          : { box, kind: "measured", requestId: data.requestId, style, token };
       }
 
       case "shot": {

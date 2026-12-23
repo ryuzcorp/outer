@@ -16,7 +16,7 @@ import { SOURCE_ATTRIBUTE } from "../project.ts";
 import { createClock } from "./clock.ts";
 import type { Clock } from "./clock.ts";
 import { parseEditorMessage } from "./protocol.ts";
-import type { EditorMessage, FrameBox, FrameMessage } from "./protocol.ts";
+import type { EditorMessage, FrameBox, FrameMessage, FrameStyle } from "./protocol.ts";
 
 interface PaintCanvas extends HTMLCanvasElement {
   readonly requestPaint: () => void;
@@ -35,6 +35,44 @@ const boxOf = (element: Element | null): FrameBox | null => {
   const rect = element.getBoundingClientRect();
 
   return { height: rect.height, width: rect.width, x: rect.x, y: rect.y };
+};
+
+const pixelsOf = (value: string, fallback: number): number => {
+  // Computed lengths arrive as `px` (or the `normal` keyword, handled by
+  // the caller): match the number out instead of prefix-parsing the raw.
+  const match = /^(?<amount>-?\d+(?:\.\d+)?)px$/u.exec(value.trim());
+  const parsed = match?.groups?.amount === undefined ? Number.NaN : Number(match.groups.amount);
+
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+/**
+ * How the element looks, resolved to pixels. Keywords resolve the way the
+ * overlay paints them: `normal` line height tracks the font size, `normal`
+ * letter spacing is zero. Every number has a sane fallback, so the answer
+ * always validates and a refused `measured` never strands an overlay open.
+ */
+const styleOf = (element: Element | null): FrameStyle | null => {
+  if (!element) {
+    return null;
+  }
+
+  const css = getComputedStyle(element);
+  const fontSize = Math.max(1, pixelsOf(css.fontSize, 16));
+
+  const lineHeight =
+    css.lineHeight === "normal" ? fontSize * 1.2 : Math.max(0, pixelsOf(css.lineHeight, fontSize));
+
+  return {
+    color: css.color,
+    fontFamily: css.fontFamily,
+    fontSize,
+    fontStyle: css.fontStyle,
+    fontWeight: css.fontWeight,
+    letterSpacing: css.letterSpacing === "normal" ? 0 : pixelsOf(css.letterSpacing, 0),
+    lineHeight,
+    textAlign: css.textAlign,
+  };
 };
 
 const copiesOf = (mark: string): Element[] => {
@@ -525,10 +563,13 @@ const main = (): void => {
 
       case "measure": {
         if (loaded) {
+          const element = copiesOf(message.mark)[message.copy] ?? null;
+
           post({
-            box: boxOf(copiesOf(message.mark)[message.copy] ?? null),
+            box: boxOf(element),
             kind: "measured",
             requestId: message.requestId,
+            style: styleOf(element),
             token: loaded.token,
           });
         }

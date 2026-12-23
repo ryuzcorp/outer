@@ -32,6 +32,7 @@ export {
   type EditorMessage,
   type FrameBox,
   type FrameMessage,
+  type FrameStyle,
   dropKindOf,
   parseEditorMessage,
   parseFrameMessage,

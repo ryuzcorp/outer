@@ -35,7 +35,7 @@
 
 import type { CompiledProject } from "areia/compiler";
 import { dropKindOf, parseFrameMessage } from "areia/stage";
-import type { Artboard, EditorMessage, FrameBox, FrameMessage } from "areia/stage";
+import type { Artboard, EditorMessage, FrameBox, FrameMessage, FrameStyle } from "areia/stage";
 
 import { AttemptError } from "./attempt.ts";
 import { ArtboardShotError } from "./shot-error.ts";
@@ -789,7 +789,11 @@ export class FrameHost {
     return { box: message.box, copy: message.copy, mark: message.mark };
   }
 
-  async measure(mark: string, copy: number): Promise<FrameBox | null> {
+  /** The element's box and computed style, for overlays and the panel. */
+  async measure(
+    mark: string,
+    copy: number,
+  ): Promise<{ box: FrameBox | null; style: FrameStyle | null }> {
     const message = await this.request(
       {
         copy,
@@ -806,7 +810,7 @@ export class FrameHost {
       throw new Error("frame did not answer");
     }
 
-    return message.box;
+    return { box: message.box, style: message.style };
   }
 
   /**
