@@ -292,6 +292,20 @@ fn parse_oxlint_text(out: &mut Vec<Diagnostic>, log: &str) {
                     continue;
                 }
             }
+            // oxlint wraps a long message onto `│` rows before the frame. It
+            // breaks at a hyphen without a space, and at a space otherwise.
+            if let Some(rest) = trimmed
+                .strip_prefix('│')
+                .or_else(|| trimmed.strip_prefix('|'))
+            {
+                if let Some((_, _, message)) = pending.as_mut() {
+                    if !message.ends_with('-') {
+                        message.push(' ');
+                    }
+                    message.push_str(rest.trim());
+                }
+                continue;
+            }
             flush(out, &mut pending);
         }
     }
@@ -759,6 +773,20 @@ mod tests {
         assert_eq!(ds[0].line, Some(3));
         assert_eq!(ds[0].col, Some(7));
         assert!(ds[0].code.as_deref().unwrap().contains("no-unused-vars"));
+    }
+
+    #[test]
+    fn oxlint_wrapped_message_keeps_its_location() {
+        let log = "  × coatx(no-utility-classes): Classes \"flex\" look like Tailwind. See https://ryuzcorp.com/coatx/lint#no-utility-\n  │ classes\n   ╭─[lib/bad.tsx:3:14]\n 2 │ export const Bad = () => (\n";
+        let out = parse_diagnostics(log);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].file, "lib/bad.tsx");
+        assert_eq!(out[0].line, Some(3));
+        assert!(
+            out[0].message.ends_with("#no-utility-classes"),
+            "{}",
+            out[0].message
+        );
     }
 
     #[test]
