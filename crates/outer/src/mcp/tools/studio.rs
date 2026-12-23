@@ -62,11 +62,33 @@ pub const MAX_SCREENSHOTS: usize = 4;
 pub const MAX_CODE_BYTES: usize = 64 * 1024;
 /// What the result plus logs may weigh together, in bytes.
 pub const MAX_RESULT_BYTES: usize = 256 * 1024;
-/// One runner message past this is hostile, never a program.
+/// One runner message or frame past this is hostile, never a program: the
+/// runner's own answers stay far below it. Enforced by the socket config
+/// while reading, so oversize input fails the connection itself.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Studio's HTTP answer is cut off past this many bytes while reading it,
+/// not after: PNGs ride in that body.
+pub const MAX_STUDIO_BYTES: usize = 16 * 1024 * 1024;
 /// The most studio calls answered-but-open at once; past it the runner is
 /// misbehaving and the run fails.
 pub const MAX_IN_FLIGHT: usize = 32;
+
+/// The program's shape, parsed by Outer before dialing and sent to the
+/// runner, which builds exactly this module for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Expression,
+    Statements,
+}
+
+impl Form {
+    fn wire(self) -> &'static str {
+        match self {
+            Form::Expression => "expression",
+            Form::Statements => "statements",
+        }
+    }
+}
 
 /// Positional arity of each studio call. A mismatch is the program's bug:
 /// the call is refused to the program, and the run continues.
@@ -81,11 +103,12 @@ fn arity(name: &str) -> usize {
     }
 }
 
-/// Whether the runner's program parses, and in which shape the runner will
-/// run it (expressions first, like the runner). Anything else is the
-/// program's bug, refused before any socket opens, with the real parser
-/// error: the runner's loader reports only `No such module`.
-fn check_program(code: &str) -> Result<(), ToolError> {
+/// Which shape the runner will run: expressions first (a bare value or a
+/// whole-program arrow), else statements. Anything else is the program's
+/// bug, refused before any socket opens, with the real parser error: the
+/// runner's loader reports only a flat refusal. Both wraps keep the
+/// agent's first line on file line 1, so loader line numbers match.
+fn check_program(code: &str) -> Result<Form, ToolError> {
     use oxc_allocator::Allocator;
     use oxc_span::SourceType;
     let source_type = SourceType::mjs();
@@ -93,19 +116,19 @@ fn check_program(code: &str) -> Result<(), ToolError> {
     let allocator = Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, &wrapped_expr, source_type).parse();
     if parsed.diagnostics.is_empty() {
-        return Ok(());
+        return Ok(Form::Expression);
     }
-    let wrapped_body = format!("async (studio) => {{\n{code}\n}}");
+    // The statements wrapper sits on the agent's first line, exactly as
+    // the runner builds it.
+    let wrapped_body = format!("export default async (studio) => {{{code}\n}}");
     let allocator = Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, &wrapped_body, source_type).parse();
     if parsed.diagnostics.is_empty() {
-        return Ok(());
+        return Ok(Form::Statements);
     }
     let (line, message) = first_diagnostic(&wrapped_body, &parsed.diagnostics);
-    // The body wrap adds one line above the agent's code.
     Err(ToolError::invalid_argument(format!(
-        "the program does not parse (line {}): {message}",
-        line.saturating_sub(1).max(1),
+        "the program does not parse (line {line}): {message}",
     )))
 }
 
@@ -183,7 +206,7 @@ pub async fn studio_exec(input: StudioExecInput, ctx: &Ctx<'_>) -> Result<Value,
             "studio_exec `code` is over the 64 KiB cap; send a smaller program",
         ));
     }
-    check_program(&input.code)?;
+    let form = check_program(&input.code)?;
     // One run at a time per account, four overall: anything busier is the
     // caller's retry, answered retryably.
     let _permits = ctx
@@ -195,6 +218,7 @@ pub async fn studio_exec(input: StudioExecInput, ctx: &Ctx<'_>) -> Result<Value,
         &ctx.state.studio.config,
         &account_id,
         &input.code,
+        form,
     ))
     .await
     .map_err(|_| {
@@ -212,8 +236,10 @@ async fn run(
     config: &crate::config::StudioExecConfig,
     account_id: &str,
     code: &str,
+    form: Form,
 ) -> Result<Value, ToolError> {
     use tokio_tungstenite::tungstenite::Message;
+    let started = std::time::Instant::now();
     // Only reachable through `studio_exec`, which refuses hidden callers
     // first: every piece below is set.
     let endpoint = config
@@ -224,9 +250,14 @@ async fn run(
         .runner
         .clone()
         .expect("studio_exec runs only when configured (see studio_visible)");
+    // One message or frame past this is hostile, never a program: the
+    // runner's own answers stay far below it.
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
     let (socket, _) = timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(&runner_url),
+        tokio_tungstenite::connect_async_with_config(&runner_url, Some(ws_config), false),
     )
     .await
     .map_err(|_| {
@@ -241,7 +272,7 @@ async fn run(
     })?;
     let (mut sink, mut stream) = socket.split();
     sink.send(Message::text(
-        serde_json::json!({"code": code, "cpuMs": RUN_CPU_MS}).to_string(),
+        serde_json::json!({"code": code, "cpuMs": RUN_CPU_MS, "form": form.wire()}).to_string(),
     ))
     .await
     .map_err(|_| {
@@ -293,8 +324,17 @@ async fn run(
                         .collect();
                     return Err(abort(&calls, &pending_names, "the code runner died mid-run"));
                 };
-                let message = message.map_err(|_| {
-                    abort(&calls, &[], "the code runner died mid-run")
+                let message = message.map_err(|err| {
+                    // An oversize frame is hostile, never a program; any
+                    // other socket failure means the runner died.
+                    if matches!(
+                        err,
+                        tokio_tungstenite::tungstenite::Error::Capacity(_)
+                    ) {
+                        abort(&calls, &[], "the code runner answered garbage")
+                    } else {
+                        abort(&calls, &[], "the code runner died mid-run")
+                    }
                 })?;
                 let text = match message {
                     Message::Text(text) => text,
@@ -305,9 +345,6 @@ async fn run(
                     }
                     _ => return Err(abort(&calls, &[], "the code runner answered garbage")),
                 };
-                if text.len() > MAX_MESSAGE_BYTES {
-                    return Err(abort(&calls, &[], "the code runner answered garbage"));
-                }
                 let value: Value = serde_json::from_str(&text).map_err(|_| {
                     abort(&calls, &[], "the code runner answered garbage")
                 })?;
@@ -364,12 +401,16 @@ async fn run(
                 }
                 call_seq += 1;
                 let key = format!("{run_id}/{call_seq}");
+                // A retry must never start after the run's own wall clock
+                // is up: past this point the timeout owns the outcome.
+                let retry = started.elapsed() < Duration::from_secs(RUN_WALL_SECS - 5);
                 let target = StudioTarget {
                     http: &http,
                     endpoint: &endpoint,
                     secret: config.secret.as_deref().unwrap_or_default(),
                     origin: config.origin.as_deref().unwrap_or_default(),
                     account_id,
+                    retry,
                 };
                 let arg_values = args.clone();
                 let method = name.clone();
@@ -540,10 +581,14 @@ struct StudioTarget<'a> {
     secret: &'a str,
     origin: &'a str,
     account_id: &'a str,
+    /// A repeat may still start: false once the run's wall clock is up.
+    retry: bool,
 }
 
-/// One `POST <endpoint>/agent`, with one retry on a connection failure
-/// under the same idempotency key.
+/// One `POST <endpoint>/agent`, with one retry under the same idempotency
+/// key: on any transport failure (including a reset mid-answer) and on
+/// 502/503, after a beat for a blip to clear. The key makes the repeat
+/// safe; anything else fails the run outright.
 async fn perform_call(
     target: &StudioTarget<'_>,
     name: &str,
@@ -555,6 +600,7 @@ async fn perform_call(
         .ok_or_else(|| StudioFault::Misconfigured("bad studio origin".to_string()))?;
     let body = json!({"account_id": target.account_id, "name": name, "args": args, "key": key});
     for attempt in 0..2 {
+        let retry = target.retry && attempt == 0;
         let sent = target
             .http
             .post(&url)
@@ -566,9 +612,7 @@ async fn perform_call(
             .await;
         let response = match sent {
             Ok(response) => response,
-            // One retry on a connection failure, under the same
-            // idempotency key, after a beat for a blip to clear.
-            Err(err) if err.is_connect() && attempt == 0 => {
+            Err(_) if retry => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
@@ -585,6 +629,15 @@ async fn perform_call(
                 .clamp(1, 3600);
             return Err(StudioFault::RateLimited(retry_after));
         }
+        if status == reqwest::StatusCode::BAD_GATEWAY
+            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        {
+            if retry {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            return Err(StudioFault::Unreachable);
+        }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(StudioFault::Misconfigured("wrong secret (401)".to_string()));
         }
@@ -597,10 +650,21 @@ async fn perform_call(
         if !status.is_success() {
             return Err(StudioFault::Misconfigured(format!("status {status}")));
         }
-        let value: Value = response
-            .json()
-            .await
-            .map_err(|_| StudioFault::Unreachable)?;
+        // Cap Studio's answer while reading it, not after: PNGs ride in
+        // this body and a runaway must not balloon the run.
+        let mut raw: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| StudioFault::Unreachable)?;
+            if raw.len() + chunk.len() > MAX_STUDIO_BYTES {
+                return Err(StudioFault::Misconfigured(format!(
+                    "Studio's answer is over the {} byte cap",
+                    MAX_STUDIO_BYTES
+                )));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&raw).map_err(|_| StudioFault::Unreachable)?;
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             return Ok(StudioAnswer::Program(error.to_string()));
         }
@@ -708,6 +772,8 @@ mod tests {
     enum RunnerStep {
         /// Send one studio call to Outer, in order.
         Call { name: &'static str, args: Value },
+        /// Send one raw binary frame (never valid here).
+        Binary(Vec<u8>),
         /// Send the final answer and close.
         Done(Value),
         /// Close without answering.
@@ -742,6 +808,10 @@ mod tests {
             let mut replies = Vec::new();
             for step in script {
                 match step {
+                    RunnerStep::Binary(bytes) => {
+                        use tokio_tungstenite::tungstenite::Message;
+                        sink.send(Message::Binary(bytes.into())).await.unwrap();
+                    }
                     RunnerStep::Call { name, args } => {
                         id += 1;
                         use tokio_tungstenite::tungstenite::Message;
@@ -935,15 +1005,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_program_accepts_both_shapes() {
+    async fn check_program_names_the_form() {
         for code in [
             "return await studio.projects();",
+            "const x = 1;",
+            "throw new Error('boom');",
+        ] {
+            assert_eq!(check_program(code).unwrap(), Form::Statements, "{code}");
+        }
+        for code in [
             "async () => { return await studio.projects(); }",
             "async (studio) => { return 1; }",
             "1 + 2",
             "await studio.projects()",
         ] {
-            assert!(check_program(code).is_ok(), "refused valid program: {code}");
+            assert_eq!(check_program(code).unwrap(), Form::Expression, "{code}");
         }
         let err = check_program("const x = (;").unwrap_err();
         assert_eq!(err.code, "invalid_argument");
@@ -990,10 +1066,12 @@ mod tests {
         );
         let text = &out["content"][1]["text"].as_str().unwrap();
         assert!(text.contains("\"n\": 2"), "no pretty result: {text}");
-        // The runner opening carries the program and the CPU budget.
+        // The runner opening carries the program, the CPU budget and the
+        // parsed form.
         let log = runner.await.unwrap();
         assert_eq!(log.first["code"], json!("return 1;"));
         assert_eq!(log.first["cpuMs"], json!(RUN_CPU_MS));
+        assert_eq!(log.first["form"], json!("statements"));
         assert_eq!(log.replies.len(), 2);
         // Every studio call carries the caller's account, and a key unique
         // per call so a retry lands once.
@@ -1195,7 +1273,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn studio_call_retries_once_with_same_key() {
+    async fn binary_frame_from_runner_is_garbage() {
+        let (runner_url, _) = fake_runner(vec![RunnerStep::Binary(vec![1, 2, 3])]).await;
+        let (studio_url, _) = fake_studio(vec![]).await;
+        let (state, token, _) = state_with(&studio_url, &runner_url, true).await;
+        let out = run_tool(&state, &token, "return 1;").await;
+        assert_eq!(out.get("isError"), Some(&json!(true)));
+        assert!(
+            out["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("garbage"),
+            "unclear: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expression_form_reaches_the_runner() {
+        let (runner_url, runner) =
+            fake_runner(vec![RunnerStep::Done(json!({"value": 3, "logs": []}))]).await;
+        let (studio_url, _) = fake_studio(vec![]).await;
+        let (state, token, _) = state_with(&studio_url, &runner_url, true).await;
+        let out = run_tool(&state, &token, "1 + 2").await;
+        assert!(out.get("isError").is_none(), "failed: {out}");
+        assert_eq!(out["structuredContent"]["result"], json!(3));
+        let log = runner.await.unwrap();
+        assert_eq!(log.first["form"], json!("expression"));
+    }
+
+    #[tokio::test]
+    async fn studio_502_retries_once_with_same_key() {
+        let (runner_url, _) = fake_runner(vec![
+            RunnerStep::Call {
+                name: "projects",
+                args: json!([]),
+            },
+            RunnerStep::Done(json!({"value": "ok", "logs": []})),
+        ])
+        .await;
+        let (studio_url, seen) = fake_studio(vec![
+            StudioReply::Status(502),
+            StudioReply::Value(json!([{"id": "p1"}])),
+        ])
+        .await;
+        let (state, token, _) = state_with(&studio_url, &runner_url, true).await;
+        let out = run_tool(&state, &token, "return 1;").await;
+        assert!(out.get("isError").is_none(), "failed: {out}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the 502 must be retried: {seen:?}");
+        assert_eq!(seen[0].key, seen[1].key, "the retry must reuse the key");
+    }
+
+    #[tokio::test]
+    async fn studio_call_retries_a_refused_connection() {
         // A port with nothing behind it: the first attempt refuses the
         // connection, the retry (after a beat) finds the server up.
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
