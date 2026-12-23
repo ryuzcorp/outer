@@ -40,20 +40,17 @@ export const RATE_BURST = 100;
 export const MAX_PENDING_EVENTS = 500;
 
 /**
- * One MCP or setup request body holds at most this many bytes: an old/new
- * pair at the file bound plus envelope fits, a dump does not. The route
- * refuses past it before parsing.
+ * One agent or setup request body holds at most this many bytes: an
+ * old/new pair at the file bound plus envelope fits, a dump does not.
+ * The route refuses past it before parsing.
  */
-export const MAX_MCP_BODY_BYTES = 1_048_576;
+export const MAX_AGENT_BODY_BYTES = 1_048_576;
 
 /** One project setup or rotation body holds at most this many bytes. */
 export const MAX_PROJECT_BODY_BYTES = 4096;
 
-/** MCP calls per minute and account. */
-export const MAX_MCP_CALLS_PER_MINUTE = 600;
-
-/** Bad bearer tokens per minute per client address, before the address is refused without asking Outer. */
-export const MAX_MCP_BAD_PER_MINUTE = 30;
+/** Agent calls per minute and account. */
+export const MAX_AGENT_CALLS_PER_MINUTE = 600;
 
 /**
  * One WebSocket frame holds at most this many characters: base64 inflates a

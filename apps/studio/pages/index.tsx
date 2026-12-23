@@ -1,9 +1,9 @@
 /**
- * `/`: signed out, a page with one button; signed in, the project list
- * with new, open, rename and delete, plus the account and sign-out.
- * The editor's look (coatx recipes and tokens, on the theme class the
- * first-paint script sets from `?theme=`, the stored choice, the system),
- * down to phone widths.
+ * `/`: the project list with new, open, rename and delete, plus the
+ * account and sign-out. A signed-out browser never renders this: the
+ * loader sends it into the sign-in trip first. The editor's look (coatx
+ * recipes and tokens, on the theme class the first-paint script sets
+ * from `?theme=`, the stored choice, the system), down to phone widths.
  */
 import { Schema } from "effect";
 import * as stylex from "@stylexjs/stylex";
@@ -139,20 +139,6 @@ const ProjectAnswer = Schema.Struct({
 
 const decodeProject = Schema.decodeUnknownSync(ProjectAnswer);
 
-const SignedOut = () => (
-  <main {...stylex.attrs(styles.page)}>
-    <div {...stylex.attrs(styles.column)}>
-      <h1 {...stylex.attrs(styles.title)}>Outer Studio</h1>
-      <p {...stylex.attrs(styles.lede)}>
-        Design with real components, together with people and agents on one live canvas.
-      </p>
-      <a class={button()} href="/auth/sign-in">
-        Sign in with Outer
-      </a>
-    </div>
-  </main>
-);
-
 interface ProjectRow {
   readonly id: string;
   readonly name: string;
@@ -276,7 +262,7 @@ const ProjectList = ({ account, initial }: { account: string; initial: readonly 
             <span {...stylex.attrs(styles.account)}>{account}</span>
             <form action="/auth/sign-out" method="post">
               <button {...stylex.attrs(styles.quiet)} type="submit">
-                Sign out
+                Sign out of Outer
               </button>
             </form>
           </div>
@@ -388,11 +374,8 @@ const ProjectList = ({ account, initial }: { account: string; initial: readonly 
   );
 };
 
-const Home = (props: HomeProps) =>
-  props.account === null ? (
-    <SignedOut />
-  ) : (
-    <ProjectList account={props.account.displayName} initial={props.projects} />
-  );
+const Home = (props: HomeProps) => (
+  <ProjectList account={props.account.displayName} initial={props.projects} />
+);
 
 export default Home;

@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { connect, createServer } from "node:net";
 import type { Server, Socket } from "node:net";
 import { writeFileSync } from "node:fs";
@@ -13,26 +13,25 @@ import type { Browser, BrowserContext, Page } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { createTestApp } from "void/testing";
 
-import { readProjectContent } from "../server/live/mcp.ts";
 import { buildApp } from "./serve.ts";
 import { startFakeOuter } from "./fake-outer.ts";
 import type { FakeOuter } from "./fake-outer.ts";
 import "./studio-probe.ts";
 
 /**
- * Two tabs and one MCP agent against a built worker with live projects:
+ * Two tabs and one agent against a built worker with live projects:
  * person edits, drags, agent edits, an agent-added artboard, a kill and
  * restart in between, a broken file and its repair, undo per person and
  * undo-the-agent, presence, the reconnecting line and an open text editor
  * that survives an agent edit of the same file. At the end both tabs, the
  * server and the exported files are identical.
  *
- * The worker runs in a Void test app with OUTER_URL and STUDIO_ACCOUNTS
+ * The worker runs in a Void test app with OUTER_URL and STUDIO_SECRET
  * as vars; both tabs sign in through the fake Outer like a person would,
- * and the agent uses an Outer token danced straight from the fake. A
- * fixed-port TCP proxy stands between the tabs and the worker so the
- * kill test can restart the worker (the test app moves to a new URL on
- * reset) while the tabs keep their origin and reconnect.
+ * and the agent calls POST /agent with the secret. A fixed-port TCP
+ * proxy stands between the tabs and the worker so the kill test can
+ * restart the worker (the test app moves to a new URL on reset) while
+ * the tabs keep their origin and reconnect.
  */
 
 const root = path.join(import.meta.dirname, "..");
@@ -43,6 +42,9 @@ const PROXY_PORT = 5341;
 const RUN = Date.now().toString(36);
 const PROJECT = `studio-live-${RUN}`;
 const LATENCY_EDITS = 30;
+
+/** The agent secret the worker and this suite share. */
+const SECRET = "test-agent-secret-32-chars-minimum-ok";
 
 let browser: Browser;
 let outer: FakeOuter;
@@ -65,7 +67,7 @@ beforeAll(async () => {
   await buildApp(root);
   app = await createTestApp({
     root,
-    vars: { OUTER_URL: outer.url, STUDIO_ACCOUNTS: "acct-test-1" },
+    vars: { OUTER_URL: outer.url, STUDIO_SECRET: SECRET },
   });
   upstream = new URL(app.url.href);
   await listenProxy();
@@ -160,110 +162,98 @@ const provision = async (page: Page, name: string): Promise<string> => {
   return decodeProvisioned(await response.json()).id;
 };
 
-const Granted = Schema.Struct({ access_token: Schema.String });
+/** The agent credential: the secret this suite shares with the worker. */
+const studioToken = (): Promise<string> => Promise.resolve(SECRET);
 
-const decodeGranted = Schema.decodeUnknownSync(Granted);
+const AgentAnswer = Schema.Union([
+  Schema.Struct({ error: Schema.String }),
+  Schema.Struct({ value: Schema.Unknown }),
+]);
 
-/** An Outer token for the MCP resource, danced straight from the fake. */
-const studioToken = async (): Promise<string> => {
-  const verifier = randomBytes(32).toString("base64url");
-  const challenge = createHash("sha256").update(verifier).digest("base64url");
-  const redirectUri = "http://127.0.0.1:9/unused";
+const decodeAgent = Schema.decodeUnknownSync(AgentAnswer);
 
-  const approval = await fetch(
-    `${outer.url}/oauth/authorize?${new URLSearchParams({
-      client_id: `${base()}/oauth/client.json`,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      redirect_uri: redirectUri,
-      resource: `${base()}/mcp`,
-      response_type: "code",
-      scope: "studio",
-      state: "livetest",
-    })}`,
-    { redirect: "manual" },
-  );
-
-  const code = new URL(approval.headers.get("location") ?? "").searchParams.get("code");
-
-  if (code === null) {
-    throw new Error("the fake Outer approved nothing");
-  }
-
-  const traded = await fetch(`${outer.url}/oauth/token`, {
-    body: new URLSearchParams({
-      client_id: `${base()}/oauth/client.json`,
-      code,
-      code_verifier: verifier,
-      grant_type: "authorization_code",
-      redirect_uri: redirectUri,
+const agentCall = async (token: string, name: string, args: JsonValue): Promise<JsonValue> => {
+  const response = await fetch(`${base()}/agent`, {
+    body: JSON.stringify({
+      account_id: "acct-test-1",
+      args,
+      key: randomBytes(16).toString("hex"),
+      name,
     }),
-    headers: { "content-type": "application/x-www-form-urlencoded" },
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     method: "POST",
   });
 
-  if (!traded.ok) {
-    throw new Error(`the token trade answered ${traded.status}`);
+  expect(response.status).toBe(200);
+
+  const decoded = decodeAgent(await response.json());
+
+  if ("error" in decoded) {
+    throw new Error(`agent ${name} refused: ${decoded.error}`);
   }
 
-  const granted: unknown = await traded.json();
-
-  return decodeGranted(granted).access_token;
+  // SAFETY: the agent endpoint answers JSON values; decodeAgent proved the shape.
+  return decoded.value as JsonValue;
 };
 
-let rpcId = 0;
-
-const McpText = Schema.Struct({
-  result: Schema.Struct({
-    content: Schema.Array(
-      Schema.Struct({
-        text: Schema.optional(Schema.String),
-        type: Schema.String,
-      }),
-    ),
-    isError: Schema.optional(Schema.Boolean),
-  }),
-});
-
-const decodeMcp = Schema.decodeUnknownSync(McpText);
-
-const McpShot = Schema.Struct({
-  result: Schema.Struct({
-    content: Schema.Array(
-      Schema.Struct({
-        data: Schema.optional(Schema.String),
-        text: Schema.optional(Schema.String),
-        type: Schema.String,
-      }),
-    ),
-  }),
-});
-
-const decodeShot = Schema.decodeUnknownSync(McpShot);
-
+/**
+ * One agent call with the old tool names the suite speaks: translated to
+ * the agent endpoint's positional calls. `read_artboard` names an
+ * artboard, so it reads the canvas first to find the artboard's file.
+ */
 const tool = async (
   project: string,
   token: string,
   name: string,
   toolArgs: Record<string, JsonValue>,
 ): Promise<string> => {
-  const response = await fetch(`${base()}/mcp`, {
-    body: JSON.stringify({
-      id: (rpcId += 1),
-      jsonrpc: "2.0",
-      method: "tools/call",
-      params: { arguments: { ...toolArgs, project }, name },
-    }),
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    method: "POST",
-  });
+  switch (name) {
+    case "get_canvas": {
+      return JSON.stringify(await agentCall(token, "canvas", [project]));
+    }
 
-  const decoded = decodeMcp(await response.json());
-  const [first] = decoded.result.content;
+    case "read_artboard": {
+      const canvasAnswer = await agentCall(token, "canvas", [project]);
 
-  expect(decoded.result.isError ?? false).toBe(false);
+      // SAFETY: the canvas call answers artboards with their files.
+      const canvas = canvasAnswer as {
+        artboards: { file: string; id: string }[];
+      };
 
-  return first?.text ?? "";
+      const file = canvas.artboards.find((artboard) => artboard.id === toolArgs["artboard"])?.file;
+
+      if (file === undefined) {
+        throw new Error(`no artboard ${String(toolArgs["artboard"])} on the canvas`);
+      }
+
+      return JSON.stringify(await agentCall(token, "read", [project, file]));
+    }
+
+    case "edit_artboard": {
+      if ("create" in toolArgs) {
+        return JSON.stringify(
+          await agentCall(token, "write", [project, toolArgs["file"], toolArgs["create"]]),
+        );
+      }
+
+      return JSON.stringify(
+        await agentCall(token, "edit", [
+          project,
+          toolArgs["file"],
+          toolArgs["old"],
+          toolArgs["new"],
+        ]),
+      );
+    }
+
+    case "update_canvas": {
+      return JSON.stringify(await agentCall(token, "update", [project, toolArgs["ops"]]));
+    }
+
+    default: {
+      throw new Error(`unknown tool ${name}`);
+    }
+  }
 };
 
 const openTab = async (page: Page, id: string): Promise<void> => {
@@ -860,18 +850,8 @@ test("both tabs, the server and the exported files are identical", async () => {
     // eslint-disable-next-line no-await-in-loop -- reads walk every artboard once; order is irrelevant.
     const answer = await tool(id, token, "read_artboard", { artboard: board.id });
 
-    // SAFETY: read_artboard answers project content carrying JSON.
-    const parsed = JSON.parse(readProjectContent(answer)) as {
-      file: string;
-      shared: { file: string; source: string }[];
-      source: string;
-    };
-
-    seen.set(parsed.file, parsed.source);
-
-    for (const entry of parsed.shared) {
-      seen.set(entry.file, entry.source);
-    }
+    // SAFETY: the agent answers each file's source as a JSON string.
+    seen.set(board.file, JSON.parse(answer) as string);
   }
 
   const tabFiles = new Map(fileTexts(filesA));
@@ -937,22 +917,17 @@ const raceOnce = async (run: number): Promise<void> => {
   expect(fileTexts(filesB)).toEqual(fileTexts(filesA));
 };
 
-/** One screenshot call: what it says, and the pixel in the middle of each artboard asked for. */
+/** One screenshot call: its PNG, the pixel in the middle of each artboard, and the missing list. */
 const seenBy = async (page: Page, id: string, token: string, ids: readonly string[]) => {
-  const response = await fetch(`${base()}/mcp`, {
-    body: JSON.stringify({
-      id: (rpcId += 1),
-      jsonrpc: "2.0",
-      method: "tools/call",
-      params: { arguments: { project: id }, name: "screenshot" },
-    }),
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    method: "POST",
-  });
+  const shotAnswer = await agentCall(token, "screenshot", [id]);
 
-  const { content } = decodeShot(await response.json()).result;
+  // SAFETY: the screenshot call answers the PNG with its missing list.
+  const shot = shotAnswer as {
+    missing: string[];
+    png: string;
+  };
 
-  expect(content.map((item) => item.type)).toEqual(["text", "image"]);
+  expect(shot.png.length).toBeGreaterThan(0);
 
   const pixels = await page.evaluate(
     async ({ png, wanted }) => {
@@ -976,10 +951,10 @@ const seenBy = async (page: Page, id: string, token: string, ids: readonly strin
         return [...(context?.getImageData(x, y, 1, 1).data ?? [])].slice(0, 3).join(" ");
       });
     },
-    { png: content[1]?.data ?? "", wanted: ids },
+    { png: shot.png, wanted: ids },
   );
 
-  return { pixels, text: content[0]?.text ?? "" };
+  return { missing: shot.missing, pixels };
 };
 
 test("an agent sees every artboard as it is now, or is told which it does not", async () => {
@@ -1019,7 +994,7 @@ test("an agent sees every artboard as it is now, or is told which it does not", 
   const now = await seenBy(pageA, id, token, ["picked", "late"]);
 
   expect(now.pixels).toEqual(["255 0 0", "0 255 0"]);
-  expect(now.text).not.toContain("out of date");
+  expect(now.missing).toEqual([]);
 
   // A tab in the background cannot photograph the change, and says so.
   await pageA.evaluate(() => {
@@ -1033,8 +1008,7 @@ test("an agent sees every artboard as it is now, or is told which it does not", 
 
   const hidden = await seenBy(pageA, id, token, []);
 
-  expect(hidden.text).toContain("out of date");
-  expect(hidden.text).toContain("late");
+  expect(hidden.missing).toContain("late");
 }, 240_000);
 
 test("two tabs opening a fresh project at once see one version", async () => {

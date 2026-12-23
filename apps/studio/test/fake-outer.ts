@@ -11,6 +11,8 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 export interface FakeOuterSwitches {
   /** Tokens in this set answer 401, like revoked or unknown ones. */
   readonly revoked: Set<string>;
+  /** When false, `/oauth/authorize` answers 403: the account may not use Studio. */
+  accountAllowed: boolean;
   /** When true, `/oauth/account` answers 500 instead. */
   accountError: boolean;
   /** When set, `/oauth/account` answers 429 with this Retry-After instead. */
@@ -106,8 +108,43 @@ interface FakeState {
   lastGrant: Grant | null;
 }
 
-/** The authorize page approves at once, binding the code to the request. */
-const handleAuthorize = (state: FakeState, query: URLSearchParams, res: ServerResponse): void => {
+/**
+ * A first-party Studio client (scope exactly `studio`) held to contract
+ * C1: the resource is the redirect URI's origin, the redirect is
+ * `<origin>/auth/callback`, and the client id names that origin's
+ * document. Other clients (the publish connection) pass unchecked.
+ */
+const studioClientOk = (get: (name: string) => string | null): boolean => {
+  if (get("scope") !== "studio") {
+    return true;
+  }
+
+  let redirect: URL;
+
+  try {
+    redirect = new URL(get("redirect_uri") ?? "");
+  } catch {
+    return false;
+  }
+
+  return (
+    get("resource") === redirect.origin &&
+    redirect.pathname === "/auth/callback" &&
+    get("client_id") === `${redirect.origin}/oauth/client.json`
+  );
+};
+
+/**
+ * The authorize page approves at once, binding the code to the request.
+ * A malformed request or a first-party client off contract is a 400; a
+ * disallowed account is a 403.
+ */
+const handleAuthorize = (
+  state: FakeState,
+  switches: FakeOuterSwitches,
+  query: URLSearchParams,
+  res: ServerResponse,
+): void => {
   const single = (name: string): string | null => query.get(name);
 
   if (
@@ -118,10 +155,18 @@ const handleAuthorize = (state: FakeState, query: URLSearchParams, res: ServerRe
     single("code_challenge_method") !== "S256" ||
     single("scope") === null ||
     single("resource") === null ||
-    single("state") === null
+    single("state") === null ||
+    !studioClientOk(single)
   ) {
     res.writeHead(400, { "Content-Type": "text/plain" });
     res.end("bad authorize request");
+
+    return;
+  }
+
+  if (!switches.accountAllowed) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Studio is not open yet.");
 
     return;
   }
@@ -285,6 +330,16 @@ const handleAccount = async (
     return;
   }
 
+  if (!switches.accountAllowed) {
+    res.writeHead(401, {
+      "Content-Type": "application/json",
+      "WWW-Authenticate": 'Bearer error="invalid_token", scope="studio"',
+    });
+    res.end(JSON.stringify({ error: "invalid_token" }));
+
+    return;
+  }
+
   if (switches.accountThrottleSec !== null) {
     res.writeHead(429, {
       "Content-Type": "application/json",
@@ -357,6 +412,7 @@ export const startFakeOuter = async (options?: {
   const accountRequests: { authorization: string | null }[] = [];
 
   const switches: FakeOuterSwitches = {
+    accountAllowed: true,
     accountDelayMs: 0,
     accountError: false,
     accountThrottleSec: null,
@@ -370,7 +426,7 @@ export const startFakeOuter = async (options?: {
 
       if (req.method === "GET" && url.pathname === "/oauth/authorize") {
         authorizeRequests.push(Object.fromEntries(url.searchParams.entries()));
-        handleAuthorize(state, url.searchParams, res);
+        handleAuthorize(state, switches, url.searchParams, res);
 
         return;
       }

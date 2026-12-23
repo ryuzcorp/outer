@@ -1,20 +1,22 @@
 /**
  * One authorization for the upgrade and every recheck: the socket's
- * Origin must be exactly our own, its session valid and allowed, and the
- * project its owner's. Every refusal looks the same — the id, the reason
- * and the account never leak into the status — and a D1 failure is a
- * 503, never a sign-out.
+ * Origin must be exactly our own, its token proved again at Outer, and
+ * the project its owner's. Every refusal looks the same — the token, the
+ * reason and the account never leak into the status — and Outer or D1
+ * trouble is a 503, never a sign-out.
  */
-import { authorizeSessionHash, isProjectId } from "./accounts.ts";
+import { isProjectId, presenceName } from "./accounts.ts";
 import type { StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
-import { hashId, readSessionId } from "./auth.ts";
+import { readToken } from "./auth.ts";
+import { outerUrl } from "./oauth-client.ts";
 import { studioOrigin } from "./origin.ts";
+import { verifyStudioToken } from "./studio-token.ts";
 
 export interface RoomGrant {
   readonly accountId: string;
   readonly displayName: string;
-  readonly idHash: string;
+  readonly token: string;
 }
 
 export type RoomRefusal =
@@ -25,30 +27,33 @@ export type RoomRefusal =
 
 /**
  * The one read the upgrade and the once-a-minute recheck share: the
- * session and the project from D1. Null when the session is gone,
- * expired, disallowed or the project is not its owner's; throws only
- * when D1 itself is unreachable.
+ * token proved at Outer (a good answer is remembered for a minute) and
+ * the project from D1. Null when the token is gone, revoked or the
+ * project is not its owner's; throws when Outer or D1 is unreachable.
  */
 export const proveRoomSession = async (
   store: StudioStore,
   env: StudioEnv,
-  idHash: string,
+  token: string,
   projectId: string,
-  now: number = Date.now(),
 ): Promise<RoomGrant | null> => {
-  const authed = await authorizeSessionHash(store, env, idHash, now);
+  const caller = await verifyStudioToken(outerUrl(env), token);
 
-  if (authed === null) {
+  if (caller === null) {
     return null;
   }
 
   const project = await store.projectById(projectId);
 
-  if (project === null || project.accountId !== authed.accountId) {
+  if (project === null || project.accountId !== caller.accountId) {
     return null;
   }
 
-  return { accountId: authed.accountId, displayName: authed.displayName, idHash };
+  return {
+    accountId: caller.accountId,
+    displayName: presenceName(caller.accountId, caller.displayName),
+    token,
+  };
 };
 
 export const authorizeRoom = async (
@@ -71,9 +76,9 @@ export const authorizeRoom = async (
   }
 
   try {
-    const id = readSessionId(origin, req);
+    const token = readToken(origin, req);
 
-    if (id === null) {
+    if (token === null) {
       return { refusal: { status: 401 } };
     }
 
@@ -83,7 +88,7 @@ export const authorizeRoom = async (
       return { refusal: { status: 404 } };
     }
 
-    const grant = await proveRoomSession(store, env, await hashId(id), projectId);
+    const grant = await proveRoomSession(store, env, token, projectId);
 
     if (grant === null) {
       return { refusal: { status: 401 } };
@@ -91,6 +96,8 @@ export const authorizeRoom = async (
 
     return { grant };
   } catch {
+    // Outer or D1 trouble: 503, never a sign-out. Open sockets keep the
+    // last good answer for a bounded grace (see the room's recheck).
     return { refusal: { status: 503 } };
   }
 };

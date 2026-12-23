@@ -3,7 +3,7 @@ import { defineHandler } from "void";
 import type { StudioEnv } from "../../server/auth.ts";
 import { store } from "../../server/db.ts";
 import { studioOrigin, unconfigured } from "../../server/origin.ts";
-import { projectPageAllowed } from "../../server/projects.ts";
+import { projectPageResponse } from "../../server/projects.ts";
 
 export const loader = defineHandler(async (context) => {
   // SAFETY: Void types the env as its own bindings object; the two vars
@@ -16,7 +16,10 @@ export const loader = defineHandler(async (context) => {
     return unconfigured(context.req.raw);
   }
 
-  const allowed = await projectPageAllowed(
+  // Null opens the editor; a 302 sends a signed-out browser into the
+  // sign-in trip, and anything else (unknown id, another's project,
+  // Outer trouble) answers without opening.
+  const refused = await projectPageResponse(
     context.req.raw,
     env,
     store,
@@ -24,8 +27,8 @@ export const loader = defineHandler(async (context) => {
     origin,
   );
 
-  if (!allowed) {
-    return context.notFound();
+  if (refused !== null) {
+    return refused;
   }
 
   return {};

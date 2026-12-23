@@ -4,7 +4,7 @@ import type { CanvasOp } from "areia/live";
 import { ProjectGates } from "./budgets.ts";
 import { buryProject, keyStoreOf } from "./durable.ts";
 import type { DurableStorage } from "./durable.ts";
-import { MAX_MCP_BAD_PER_MINUTE, MAX_MCP_CALLS_PER_MINUTE, SHOT_TOKENS } from "./limits.ts";
+import { MAX_AGENT_CALLS_PER_MINUTE, SHOT_TOKENS } from "./limits.ts";
 import type { LivePool } from "./pool.ts";
 import type { Presence, ShotAnswer } from "./project.ts";
 import { announce, hears } from "./room.ts";
@@ -48,13 +48,53 @@ export const gates = new ProjectGates();
 export const budgeted = (storage: DurableStorage): LivePool =>
   poolFor(storage, (name, tokens) => gates.take(name, tokens));
 
+/**
+ * A refused agent write: the room checked and said no. `exists` and
+ * `missing-text` want the closest current text alongside; `invalid`
+ * stands on the message alone.
+ */
+export interface AgentRefusal {
+  readonly refused: string;
+  readonly kind: "exists" | "missing-text" | "invalid";
+}
+
+/**
+ * A domain refusal from the room, or null for anything unexpected.
+ * The project layer marks the two closest-text cases on the error's
+ * `cause`; every other change refusal is invalid. Only change refusals
+ * convert — a gone project or a broken store still throws.
+ */
+export const refusalOf = (error: LiveError): AgentRefusal | null => {
+  if (error.code !== "LIVE_CHANGE") {
+    return null;
+  }
+
+  const kind = error.cause === "exists" || error.cause === "missing-text" ? error.cause : "invalid";
+
+  return { kind, refused: error.message };
+};
+
 /** An exact agent replacement against the current text. */
 export const agentText = async (
   ctx: RoomActionContext,
   name: string,
   call: { key: string; file: string; old: string; next: string },
-): Promise<{ text: string; version: number }> => {
-  const adopted = await budgeted(ctx.storage).agentText(name, call);
+): Promise<{ text: string; version: number } | AgentRefusal> => {
+  let adopted;
+
+  try {
+    adopted = await budgeted(ctx.storage).agentText(name, call);
+  } catch (error) {
+    if (error instanceof LiveError) {
+      const refused = refusalOf(error);
+
+      if (refused !== null) {
+        return refused;
+      }
+    }
+
+    throw error;
+  }
 
   if (adopted.update !== null) {
     await announce(ctx.room.getConnections(), {
@@ -73,8 +113,22 @@ export const agentCreate = async (
   ctx: RoomActionContext,
   name: string,
   call: { key: string; file: string; text: string },
-): Promise<{ text: string; version: number }> => {
-  const adopted = await budgeted(ctx.storage).agentCreate(name, call);
+): Promise<{ text: string; version: number } | AgentRefusal> => {
+  let adopted;
+
+  try {
+    adopted = await budgeted(ctx.storage).agentCreate(name, call);
+  } catch (error) {
+    if (error instanceof LiveError) {
+      const refused = refusalOf(error);
+
+      if (refused !== null) {
+        return refused;
+      }
+    }
+
+    throw error;
+  }
 
   if (adopted.update !== null) {
     await announce(ctx.room.getConnections(), {
@@ -88,13 +142,32 @@ export const agentCreate = async (
   return { text: adopted.text, version: adopted.version };
 };
 
-/** Agent canvas ops as one transaction. */
+/**
+ * Agent canvas ops as one transaction. The count comes out of the same
+ * call: the action holds the project, so no second read can fail under
+ * a landed change. Replays count the current canvas, which a replayed
+ * key left exactly as its first call did.
+ */
 export const agentCanvas = async (
   ctx: RoomActionContext,
   name: string,
   call: { key: string; ops: readonly CanvasOp[] },
-): Promise<{ text: string; version: number }> => {
-  const adopted = await budgeted(ctx.storage).agentCanvas(name, call);
+): Promise<{ artboards: number; text: string; version: number } | AgentRefusal> => {
+  let adopted;
+
+  try {
+    adopted = await budgeted(ctx.storage).agentCanvas(name, call);
+  } catch (error) {
+    if (error instanceof LiveError) {
+      const refused = refusalOf(error);
+
+      if (refused !== null) {
+        return refused;
+      }
+    }
+
+    throw error;
+  }
 
   if (adopted.update !== null) {
     await announce(ctx.room.getConnections(), {
@@ -105,7 +178,11 @@ export const agentCanvas = async (
     });
   }
 
-  return { text: adopted.text, version: adopted.version };
+  return {
+    artboards: adopted.project.manifest().artboards.length,
+    text: adopted.text,
+    version: adopted.version,
+  };
 };
 
 /**
@@ -163,9 +240,9 @@ export const destroy = async (ctx: RoomActionContext): Promise<{ destroyed: bool
 };
 
 /**
- * Calls and bad tokens of the current minute, in the memory of the one
- * limits room: written to storage, every agent call would wait for the
- * bucket. An idle room forgets them, which an idle minute does anyway.
+ * Agent calls of the current minute, in the memory of the one limits
+ * room: written to storage, every agent call would wait for the bucket.
+ * An idle room forgets them, which an idle minute does anyway.
  */
 const minute = { counts: new Map<string, number>(), window: 0 };
 
@@ -180,33 +257,18 @@ const countOf = (key: string): number => {
   return minute.counts.get(key) ?? 0;
 };
 
-/** Count one MCP call of an account, unless its minute is spent. */
-export const mcpTake = (_ctx: RoomActionContext, account: string): Promise<{ ok: boolean }> => {
+/** Count one agent call of an account, unless its minute is spent. */
+export const agentTake = (_ctx: RoomActionContext, account: string): Promise<{ ok: boolean }> => {
   const key = `call:${account}`;
   const count = countOf(key);
 
-  if (count >= MAX_MCP_CALLS_PER_MINUTE) {
+  if (count >= MAX_AGENT_CALLS_PER_MINUTE) {
     return Promise.resolve({ ok: false });
   }
 
   minute.counts.set(key, count + 1);
 
   return Promise.resolve({ ok: true });
-};
-
-/** Whether an address already spent its bad-token minute. */
-export const mcpBadCheck = (
-  _ctx: RoomActionContext,
-  addressHash: string,
-): Promise<{ refused: boolean }> =>
-  Promise.resolve({ refused: countOf(`bad:${addressHash}`) >= MAX_MCP_BAD_PER_MINUTE });
-
-/** Count one token Outer refused against its address. */
-export const mcpBadAdd = (_ctx: RoomActionContext, addressHash: string): Promise<void> => {
-  const key = `bad:${addressHash}`;
-  minute.counts.set(key, countOf(key) + 1);
-
-  return Promise.resolve();
 };
 
 /**

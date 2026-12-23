@@ -16,13 +16,11 @@ import { authorizeRoom, proveRoomSession } from "../../../server/room-auth.ts";
 import {
   agentCanvas,
   agentCreate,
+  agentTake,
   agentText,
   budgeted,
   destroy,
   gates,
-  mcpBadAdd,
-  mcpBadCheck,
-  mcpTake,
   provision,
   requestShot,
   state,
@@ -47,9 +45,9 @@ const logSendError = (error: Error): void => {
 /**
  * The native live room: one Durable Object per project holds the document,
  * broadcasts every acknowledged change, and tracks who is connected.
- * The upgrade is authorized before it is accepted — Origin, session and
+ * The upgrade is authorized before it is accepted — Origin, token and
  * project ownership, all from D1 inside this object — and every used
- * connection reproves its session at most once a minute.
+ * connection reproves its token at most once a minute.
  */
 
 const rates = new ConnectionRates();
@@ -61,7 +59,7 @@ const projectOf = (params: Record<string, string>): string => params["project"] 
 // before use.
 const envOf = (ctx: { env: unknown }): StudioEnv => ctx.env as StudioEnv;
 
-/** The room's D1 binding: sessions and projects live beside the document. */
+/** The room's D1 binding: projects live beside the document. */
 const dbOf = (ctx: { env: unknown }): D1Database => {
   // SAFETY: Void provides the D1 binding under the declared `DB` name in
   // every worker and room context; nothing else reads this field.
@@ -84,17 +82,13 @@ interface RoomHook {
 }
 
 /** Mark a connection from a fresh grant: alive, checked now. */
-const markOf = (grant: {
-  accountId: string;
-  displayName: string;
-  idHash: string;
-}): SessionMark => ({
+const markOf = (grant: { accountId: string; displayName: string; token: string }): SessionMark => ({
   accountId: grant.accountId,
   alive: true,
   downSince: null,
-  idHash: grant.idHash,
   lastCheck: Date.now(),
   name: grant.displayName,
+  token: grant.token,
 });
 
 /**
@@ -109,17 +103,17 @@ const cutOff = (peer: AudiencePeer & { setState: (data: SessionMark) => void }):
     peer.setState({ ...mark, alive: false });
   }
 
-  // 4001 tells the client not to reconnect: its session is gone, and
+  // 4001 tells the client not to reconnect: its token is gone, and
   // knocking again would only fail the upgrade.
-  peer.close(4001, "the session is no longer valid for this project");
+  peer.close(4001, "the token is no longer valid for this project");
 };
 
 /**
  * Reprove a live connection, at most once a minute while it is used. A
- * dead mark stays dead; D1 trouble keeps the connection with a note of
- * when it began, and past five minutes without a successful recheck the
- * connection stops hearing and telling instead of riding a stale session
- * forever.
+ * dead mark stays dead; Outer or D1 trouble keeps the connection with a
+ * note of when it began, and past five minutes without a successful
+ * recheck the connection stops hearing and telling instead of riding a
+ * stale token forever.
  */
 const recheck = async (
   ctx: RoomHook,
@@ -141,7 +135,7 @@ const recheck = async (
   let grant;
 
   try {
-    grant = await proveRoomSession(storeForDatabase(dbOf(ctx)), envOf(ctx), mark.idHash, project);
+    grant = await proveRoomSession(storeForDatabase(dbOf(ctx)), envOf(ctx), mark.token, project);
   } catch {
     const downSince = mark.downSince ?? now;
 
@@ -172,11 +166,9 @@ export default defineRoom({
   actions: {
     agentCanvas,
     agentCreate,
+    agentTake,
     agentText,
     destroy,
-    mcpBadAdd,
-    mcpBadCheck,
-    mcpTake,
     provision,
     requestShot,
     state,
@@ -216,9 +208,9 @@ export default defineRoom({
     );
 
     if (!("grant" in verdict)) {
-      // The session died between the upgrade check and this hook: close
+      // The token died between the upgrade check and this hook: close
       // without a mark, so nothing here ever hears or tells.
-      ctx.connection.close(4001, "the session is no longer valid for this project");
+      ctx.connection.close(4001, "the token is no longer valid for this project");
 
       return;
     }
@@ -267,7 +259,7 @@ export default defineRoom({
 
     // Whatever wakes the object reproves whoever speaks: at most once a
     // minute per connection while it is used, at once when D1 answers
-    // that the session is gone.
+    // that the token is gone.
     const mark = await recheck(ctx, ctx.connection, project);
 
     if (mark === null) {
@@ -327,7 +319,7 @@ interface AuthContext {
 }
 
 // The mark is read at send time, not at entry: a recheck between
-// checking a message and answering it still cuts the old session.
+// checking a message and answering it still cuts the old token.
 const deliverTo = (target: AudiencePeer, message: Parameters<RoomSender["send"]>[0]): void => {
   void (async (): Promise<void> => {
     if (hears(target.state)) {

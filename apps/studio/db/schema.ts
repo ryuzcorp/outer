@@ -1,9 +1,10 @@
 import { index, integer, sqliteTable, text } from "void/schema-d1";
 
 /**
- * Studio accounts and projects. Sessions hold only the session id's
- * SHA-256 (never the id itself); projects are addressed by random ids and
- * carry their owner's account id, so every authorization is one lookup.
+ * Studio projects, and the sessions table the token cookie replaced.
+ * Sessions is unused: the cookie holds Outer's token itself now, proved
+ * again on every use. Migrations are additive, so the table stays until
+ * a later release drops it; nothing reads or writes it anymore.
  */
 export const sessions = sqliteTable(
   "sessions",

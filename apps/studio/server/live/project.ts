@@ -586,7 +586,9 @@ export class LiveProject {
     }
 
     if (readText(this.doc, file) !== null) {
-      throw new LiveError("LIVE_CHANGE", `${file} already exists`);
+      // The room action reads `cause` to answer the closest current
+      // text; anything else a write refuses stays a plain invalid.
+      throw new LiveError("LIVE_CHANGE", `${file} already exists`, { cause: "exists" });
     }
 
     const problem = LiveProject.checkAgent(file, text, readFiles(this.doc));
@@ -904,7 +906,9 @@ export class LiveProject {
     const at = old === "" ? current.length : current.indexOf(old);
 
     if (at === -1) {
-      throw new LiveError("LIVE_CHANGE", `that text is not in ${file}`);
+      // The room action reads `cause` to answer the closest current
+      // text; anything else an edit refuses stays a plain invalid.
+      throw new LiveError("LIVE_CHANGE", `that text is not in ${file}`, { cause: "missing-text" });
     }
 
     if (old !== "" && current.includes(old, at + 1)) {

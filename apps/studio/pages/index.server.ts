@@ -22,5 +22,7 @@ export const loader = defineHandler((context) => {
     return unconfigured(context.req.raw);
   }
 
+  // A 302 or 503 passes straight through: without a valid token the home
+  // page is the sign-in trip, never a landing page.
   return homeProps(context.req.raw, env, store, origin);
 });

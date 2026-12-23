@@ -1,17 +1,19 @@
 /**
  * Studio projects: the API routes and the page loaders share this. Every
- * call proves the session again; the room seed and wipe run through the
- * `rooms` seam, which the routes wire to the live room and the tests fake.
+ * call proves the token again at Outer; the room seed and wipe run
+ * through the `rooms` seam, which the routes wire to the live room and
+ * the tests fake.
  */
 import type { JsonValue } from "areia/live";
 import { checkName } from "areia/live";
 import { Schema } from "effect";
 
-import { authorizeSession, isProjectId, newProjectId } from "./accounts.ts";
-import type { Authorized, StudioStore } from "./accounts.ts";
+import { isProjectId, newProjectId, projectIdForKey } from "./accounts.ts";
+import type { StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
-import { readSessionId } from "./auth.ts";
+import { OuterFetchError } from "./oauth-client.ts";
 import { studioOrigin, unconfigured } from "./origin.ts";
+import { currentAccount } from "./signin.ts";
 import { BodyError, readJsonBody } from "./live/body.ts";
 import { MAX_PROJECT_BODY_BYTES } from "./live/limits.ts";
 
@@ -36,6 +38,9 @@ export interface ProjectSummary {
 const unauthorized = (): Response =>
   Response.json({ error: "Sign in with Outer first." }, { status: 401 });
 
+const unavailable = (): Response =>
+  Response.json({ error: "Outer is not reachable right now." }, { status: 503 });
+
 const notFound = (): Response => Response.json({ error: "not found" }, { status: 404 });
 
 const badBody = (error: BodyError): Response =>
@@ -44,20 +49,35 @@ const badBody = (error: BodyError): Response =>
     { status: error.status },
   );
 
-/** The session behind the request, proved again. Null when signed out. */
+/**
+ * The token behind the request, proved again at Outer. Null when signed
+ * out; throws when Outer is unreachable, which callers answer as 503.
+ */
 const caller = (
   origin: string,
   req: Request,
   env: StudioEnv,
-  store: StudioStore,
-): Promise<Authorized | null> => {
-  const id = readSessionId(origin, req);
+): Promise<{ readonly accountId: string; readonly displayName: string } | null> =>
+  currentAccount(req, env, origin);
 
-  if (id === null) {
-    return Promise.resolve(null);
+/**
+ * Prove the caller, or the answer its failure earns: 401 signed out,
+ * 503 when Outer is unreachable. Anything else throws, loudly.
+ */
+const callerOr = async (
+  origin: string,
+  req: Request,
+  env: StudioEnv,
+): Promise<{ readonly accountId: string; readonly displayName: string } | Response> => {
+  try {
+    return (await caller(origin, req, env)) ?? unauthorized();
+  } catch (error) {
+    if (error instanceof OuterFetchError) {
+      return unavailable();
+    }
+
+    throw error;
   }
-
-  return authorizeSession(store, env, id);
 };
 
 const NameBody = Schema.Struct({ name: Schema.String });
@@ -107,18 +127,68 @@ export class ProjectCreateError extends Error {
 /**
  * Create a project row and seed its room once. Throws ProjectCreateError
  * past 100 projects (403) and when the seed fails (503, the row
- * is removed again); the HTTP and MCP routes answer those.
+ * is removed again); the HTTP and agent routes answer those.
+ *
+ * With a key the call is safe to retry: the key derives the id, so a
+ * repeated key meets the existing row instead of creating another — the
+ * same safety as the room's attempt keys, with no table to prune. The
+ * cap still holds atomically: concurrent creates share the one capped
+ * insert, and a lost primary-key race re-reads the winner.
  */
 export const createProjectRow = async (
   store: StudioStore,
   rooms: ProjectSeed,
   accountId: string,
   name: string,
+  key: string | null = null,
   now: number = Date.now(),
 ): Promise<ProjectSummary> => {
-  const project = { accountId, createdAt: now, id: newProjectId(), name, updatedAt: now };
+  const project = {
+    accountId,
+    createdAt: now,
+    id: key === null ? newProjectId() : await projectIdForKey(accountId, key),
+    name,
+    updatedAt: now,
+  };
 
-  if (!(await store.insertProjectCapped(project))) {
+  // A retry meets its own row: the first call's answer, verbatim.
+  const existing = await store.projectById(project.id);
+
+  if (existing !== null) {
+    if (existing.accountId !== accountId) {
+      // A different account's row under a derived id: only a SHA-256
+      // collision names it, so this fails loudly instead of answering
+      // across accounts.
+      throw new Error(`project id ${project.id} belongs to another account`);
+    }
+
+    return { id: existing.id, name: existing.name, updatedAt: existing.updatedAt };
+  }
+
+  let inserted: boolean;
+
+  try {
+    inserted = await store.insertProjectCapped(project);
+  } catch (error) {
+    // A concurrent same-key create landed first: answer its row.
+    const raced = await store.projectById(project.id);
+
+    if (raced !== null && raced.accountId === accountId) {
+      return { id: raced.id, name: raced.name, updatedAt: raced.updatedAt };
+    }
+
+    throw error;
+  }
+
+  if (!inserted) {
+    // Past the cap — or a same-key create landed between the read and
+    // the insert. The row decides which.
+    const raced = await store.projectById(project.id);
+
+    if (raced !== null && raced.accountId === accountId) {
+      return { id: raced.id, name: raced.name, updatedAt: raced.updatedAt };
+    }
+
     throw new ProjectCreateError(403);
   }
 
@@ -146,11 +216,13 @@ export const createProject = async (
     return unconfigured(req);
   }
 
-  const account = await caller(origin, req, env, store);
+  const proven = await callerOr(origin, req, env);
 
-  if (account === null) {
-    return unauthorized();
+  if (proven instanceof Response) {
+    return proven;
   }
+
+  const account = proven;
 
   let body: JsonValue;
 
@@ -194,11 +266,13 @@ export const renameProject = async (
     return unconfigured(req);
   }
 
-  const account = await caller(origin, req, env, store);
+  const proven = await callerOr(origin, req, env);
 
-  if (account === null) {
-    return unauthorized();
+  if (proven instanceof Response) {
+    return proven;
   }
+
+  const account = proven;
 
   // Not a generated id, not an address: 404 before the room is touched.
   if (!isProjectId(id)) {
@@ -249,11 +323,13 @@ export const deleteProject = async (
     return unconfigured(req);
   }
 
-  const account = await caller(origin, req, env, store);
+  const proven = await callerOr(origin, req, env);
 
-  if (account === null) {
-    return unauthorized();
+  if (proven instanceof Response) {
+    return proven;
   }
+
+  const account = proven;
 
   // Not a generated id, not an address: 404 before the room is touched,
   // so an interrupted deletion is only ever finished for a real id.
@@ -295,22 +371,44 @@ export const deleteProject = async (
   return Response.json({ id });
 };
 
-/** What `/` renders: nobody, or the account with its projects. */
+/** What `/` renders when the token proves: the account with its projects. */
 export interface HomeProps {
-  readonly account: { readonly displayName: string } | null;
+  readonly account: { readonly displayName: string };
   readonly projects: readonly ProjectSummary[];
 }
 
+/** Where `/` sends a signed-out browser: back here after the trip. */
+export const homeSignIn = (req: Request): string =>
+  `/auth/sign-in?next=${encodeURIComponent(new URL(req.url).pathname + new URL(req.url).search)}`;
+
+/**
+ * What `/` renders, or the answer its failure earns: without a valid
+ * token straight to sign-in (the loader answers the 302 itself), Outer
+ * trouble as a 503.
+ */
 export const homeProps = async (
   req: Request,
   env: StudioEnv,
   store: StudioStore,
   origin: string,
-): Promise<HomeProps> => {
-  const account = await caller(origin, req, env, store);
+): Promise<HomeProps | Response> => {
+  let account;
+
+  try {
+    account = await caller(origin, req, env);
+  } catch (error) {
+    if (error instanceof OuterFetchError) {
+      return unavailable();
+    }
+
+    throw error;
+  }
 
   if (account === null) {
-    return { account: null, projects: [] };
+    return new Response(null, {
+      headers: { Location: homeSignIn(req) },
+      status: 302,
+    });
   }
 
   return {
@@ -319,26 +417,47 @@ export const homeProps = async (
   };
 };
 
-/** Whether `/p/<id>` may open: owned, or the same false for unknown, another's and signed-out. */
-export const projectPageAllowed = async (
+/**
+ * What `/p/<id>` answers before it opens: null to open, a 302 to
+ * sign-in without a valid token, a 404 for unknown ids and other
+ * accounts' projects (never telling those apart).
+ */
+export const projectPageResponse = async (
   req: Request,
   env: StudioEnv,
   store: StudioStore,
   id: string,
   origin: string,
-): Promise<boolean> => {
+): Promise<Response | null> => {
   // Not a generated id, not an address: closed without proving anyone.
   if (!isProjectId(id)) {
-    return false;
+    return notFound();
   }
 
-  const account = await caller(origin, req, env, store);
+  let account;
+
+  try {
+    account = await caller(origin, req, env);
+  } catch (error) {
+    if (error instanceof OuterFetchError) {
+      return unavailable();
+    }
+
+    throw error;
+  }
 
   if (account === null) {
-    return false;
+    return new Response(null, {
+      headers: { Location: homeSignIn(req) },
+      status: 302,
+    });
   }
 
   const project = await store.projectById(id);
 
-  return project !== null && project.accountId === account.accountId;
+  if (project === null || project.accountId !== account.accountId) {
+    return notFound();
+  }
+
+  return null;
 };

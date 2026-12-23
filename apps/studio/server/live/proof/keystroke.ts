@@ -8,7 +8,7 @@ import type { JsonValue } from "areia/live";
 import { chromium } from "playwright";
 import type { Page } from "playwright";
 
-import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
+import { authedSocket, backendFlags, makeAgentCall, resolveBackend } from "./backend.ts";
 
 /**
  * The keystroke proof: 2,000 characters typed at 20 per second at one
@@ -111,11 +111,11 @@ const main = async (): Promise<void> => {
     };
 
     const { id } = provisioned;
-    const token = await backend.outerToken();
+    const call = makeAgentCall(base, await backend.agentSecret(), backend.accountId);
 
     // The proof watches the room like a tab: every state read below
-    // comes through this socket, never through /mcp. Only the agent's
-    // own edits go through the MCP endpoint.
+    // comes through this socket, never through /agent. Only the agent's
+    // own edits go through the agent endpoint.
     const watcher = new StudioClient(
       `ws://${backend.wsHost}/studio/live`,
       id,
@@ -142,29 +142,35 @@ const main = async (): Promise<void> => {
 
     await syncedWatcher();
 
-    let rpcId = 0;
+    let agentKeys = 0;
 
     const tool = async (name: string, toolArgs: Record<string, JsonValue>): Promise<string> => {
-      const response = await fetch(`${base}/mcp`, {
-        body: JSON.stringify({
-          id: (rpcId += 1),
-          jsonrpc: "2.0",
-          method: "tools/call",
-          params: { arguments: { ...toolArgs, project: id }, name },
-        }),
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      });
+      const key = `keystroke-${(agentKeys += 1)}`;
 
-      // SAFETY: the MCP route answers {result.content[0].text} on success.
-      const json = (await response.json()) as {
-        result: { content: { text: string }[] };
-      };
+      let named = "update";
+      let callArgs: JsonValue = [id, toolArgs["ops"]];
 
-      return json.result.content[0]?.text ?? "";
+      if (name === "edit_artboard") {
+        if ("create" in toolArgs) {
+          named = "write";
+          callArgs = [id, toolArgs["file"], toolArgs["create"]];
+        } else {
+          named = "edit";
+          callArgs = [id, toolArgs["file"], toolArgs["old"], toolArgs["new"]];
+        }
+      }
+
+      const { answer, status } = await call(named, callArgs, key);
+
+      if (status !== 200) {
+        throw new Error(`agent ${named} answered ${status}`);
+      }
+
+      if ("error" in answer) {
+        throw new Error(`agent ${named} refused: ${answer.error}`);
+      }
+
+      return JSON.stringify(answer.value);
     };
 
     // A reused name would resync against a previous run's storage and the

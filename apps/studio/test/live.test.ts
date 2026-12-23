@@ -2,8 +2,7 @@ import { readFile } from "node:fs/promises";
 
 import { LiveError, decodeUpdate, encodeUpdate, parseClient, parseServer } from "areia/live";
 import type { JsonValue, ServerMessage, TransactionOrigin } from "areia/live";
-import { Schema } from "effect";
-import { expect, test } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
 import { readJsonBody } from "../server/live/body.ts";
@@ -11,14 +10,16 @@ import { updateCost, ProjectGates } from "../server/live/budgets.ts";
 import { StudioClient } from "areia/live";
 import { authorizeRoom, proveRoomSession } from "../server/room-auth.ts";
 import type { StudioEnv } from "../server/auth.ts";
-import { hashId } from "../server/auth.ts";
 import { fakeStore } from "./fake-store.ts";
 import type { FakeStore } from "./fake-store.ts";
 import { DurableStore } from "../server/live/durable.ts";
 import type { KeyStore, StoredValue } from "../server/live/durable.ts";
 import { RateLimiter } from "../server/live/limits.ts";
-import { handleMcp, readProjectContent } from "../server/live/mcp.ts";
-import type { McpNet } from "../server/live/mcp.ts";
+import { handleAgent } from "../server/agent.ts";
+import type { AgentAnswer, AgentNet } from "../server/agent.ts";
+import type { AgentRefusal } from "../server/live/room-actions.ts";
+import { refusalOf } from "../server/live/room-actions.ts";
+import { clearTokenCache } from "../server/studio-token.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
 import {
@@ -45,13 +46,13 @@ const mark = (over?: Partial<SessionMark>): SessionMark => ({
   accountId: "a1",
   alive: true,
   downSince: null,
-  idHash: "h1",
   lastCheck: 1,
   name: "Ada",
+  token: "token-a1",
   ...over,
 });
 
-test("only live session sockets hear, and marks carry the session", () => {
+test("only live token sockets hear, and marks carry the token", () => {
   // A live mark hears; a cut-off one, a half-shaped object and the
   // mark-less do not.
   expect(hears(mark())).toBe(true);
@@ -64,12 +65,72 @@ test("only live session sockets hear, and marks carry the session", () => {
   expect(isSessionMark(undefined)).toBe(false);
 });
 
-/** One upgrade request: the session rides a cookie, the Origin must match. */
-const roomReq = (session: string | null, origin: string | null): Request => {
+/**
+ * Outer as this file's tests see it: two tokens the account endpoint
+ * proves, everything else 401. Revocations and outages flip per test;
+ * the verifier cache is cleared between tests so each starts unproved.
+ */
+/** Outer's answers by token: the stub proves these two, nothing else. */
+interface TokenAccount {
+  readonly accountId: string;
+  readonly displayName: string;
+}
+
+const tokenAccounts = new Map<string, TokenAccount>([
+  ["token-a1", { accountId: "a1", displayName: "Ada" }],
+  ["token-b9", { accountId: "b9", displayName: "Bo" }],
+]);
+
+let outerDown = false;
+const revokedTokens = new Set<string>();
+const realFetch = globalThis.fetch;
+
+beforeEach(() => {
+  clearTokenCache();
+  outerDown = false;
+  revokedTokens.clear();
+  // SAFETY: the stub only answers the account endpoint; every other
+  // request rides the real fetch untouched.
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+
+    if (url.endsWith("/oauth/account")) {
+      if (outerDown) {
+        return Response.json({ error: "down" }, { status: 500 });
+      }
+
+      const authorization = new Headers(init?.headers).get("authorization") ?? "";
+      const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+      const account = tokenAccounts.get(token);
+
+      if (account === undefined || revokedTokens.has(token)) {
+        return Response.json({ error: "invalid_token" }, { status: 401 });
+      }
+
+      return Response.json({
+        account_id: account.accountId,
+        display_name: account.displayName,
+        expires_at: Date.now() + 3_600_000,
+        plan: "test",
+      });
+    }
+
+    const passthrough = await realFetch(input, init);
+
+    return passthrough;
+  }) as typeof fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+/** One upgrade request: the token rides a cookie, the Origin must match. */
+const roomReq = (token: string | null, origin: string | null): Request => {
   const headers = new Headers();
 
-  if (session !== null) {
-    headers.set("cookie", `studio_session=${JSON.stringify(session)}`);
+  if (token !== null) {
+    headers.set("cookie", `studio_session=${JSON.stringify(token)}`);
   }
 
   if (origin !== null) {
@@ -81,25 +142,11 @@ const roomReq = (session: string | null, origin: string | null): Request => {
 
 const studioOrigin = "http://localhost:5250";
 
-/** Two accounts, two projects, one allowlist: Ada's room and Bo's. */
-const seedRoom = async (accounts: string): Promise<{ env: StudioEnv; store: FakeStore }> => {
+/** Two accounts, two projects: Ada's room and Bo's. Tokens prove at Outer. */
+const seedRoom = async (): Promise<{ env: StudioEnv; store: FakeStore }> => {
   const store = fakeStore();
   const now = Date.now();
 
-  await store.insertSession({
-    accountId: "a1",
-    createdAt: now,
-    displayName: "Ada",
-    expiresAt: now + 3_600_000,
-    idHash: await hashId("s1"),
-  });
-  await store.insertSession({
-    accountId: "b9",
-    createdAt: now,
-    displayName: "Bo",
-    expiresAt: now + 3_600_000,
-    idHash: await hashId("s2"),
-  });
   await store.insertProjectCapped({
     accountId: "a1",
     createdAt: now,
@@ -115,36 +162,40 @@ const seedRoom = async (accounts: string): Promise<{ env: StudioEnv; store: Fake
     updatedAt: now,
   });
 
-  return { env: { STUDIO_ACCOUNTS: accounts }, store };
+  return { env: { OUTER_URL: "https://outer.test" }, store };
 };
 
 test("the upgrade admits only the project's own signed-in owner", async () => {
-  const { env, store } = await seedRoom("a1");
+  const { env, store } = await seedRoom();
 
   // Browsers always send an Origin; its absence on a socket open refuses.
-  const noOrigin = await authorizeRoom(store, env, roomReq("s1", null), "aaa0000000000001");
+  const noOrigin = await authorizeRoom(store, env, roomReq("token-a1", null), "aaa0000000000001");
 
   expect("refusal" in noOrigin).toBe(true);
 
   const foreignOrigin = await authorizeRoom(
     store,
     env,
-    roomReq("s1", "https://evil.test"),
+    roomReq("token-a1", "https://evil.test"),
     "aaa0000000000001",
   );
 
   expect("refusal" in foreignOrigin).toBe(true);
 
-  const noSession = await authorizeRoom(
+  const noToken = await authorizeRoom(store, env, roomReq(null, studioOrigin), "aaa0000000000001");
+
+  expect("refusal" in noToken).toBe(true);
+
+  if ("refusal" in noToken) {
+    expect(noToken.refusal.status).toBe(401);
+  }
+
+  const allowed = await authorizeRoom(
     store,
     env,
-    roomReq(null, studioOrigin),
+    roomReq("token-a1", studioOrigin),
     "aaa0000000000001",
   );
-
-  expect("refusal" in noSession).toBe(true);
-
-  const allowed = await authorizeRoom(store, env, roomReq("s1", studioOrigin), "aaa0000000000001");
 
   expect("grant" in allowed).toBe(true);
 
@@ -152,52 +203,51 @@ test("the upgrade admits only the project's own signed-in owner", async () => {
     expect(allowed.grant.accountId).toBe("a1");
     expect(allowed.grant.displayName).toBe("Ada");
 
-    // The room trusts only the upgrade's stamp: the proof re-reads the
-    // session while the socket is used, and another account's project
+    // The room trusts only the upgrade's stamp: the proof re-proves the
+    // token while the socket is used, and another account's project
     // answers exactly like an unknown one.
-    const reproved = await proveRoomSession(store, env, allowed.grant.idHash, "aaa0000000000001");
+    const reproved = await proveRoomSession(store, env, allowed.grant.token, "aaa0000000000001");
 
     expect(reproved?.accountId).toBe("a1");
-    expect(await proveRoomSession(store, env, allowed.grant.idHash, "aaa0000000000002")).toBe(null);
-    expect(await proveRoomSession(store, env, allowed.grant.idHash, "nope000000000000")).toBe(null);
+    expect(await proveRoomSession(store, env, allowed.grant.token, "aaa0000000000002")).toBe(null);
+    expect(await proveRoomSession(store, env, allowed.grant.token, "nope000000000000")).toBe(null);
   }
 
-  // Bo's session is valid but not allowed: his own room refuses too.
-  const stranger = await authorizeRoom(store, env, roomReq("s2", studioOrigin), "aaa0000000000002");
+  // Bo's token is valid but the project is Ada's: her room refuses him.
+  const stranger = await authorizeRoom(
+    store,
+    env,
+    roomReq("token-b9", studioOrigin),
+    "aaa0000000000001",
+  );
 
   expect("refusal" in stranger).toBe(true);
 
-  // An expired session is gone: the proof answers null.
-  const idHash = await hashId("s1");
-  const session = store.sessions.get(idHash);
-
-  if (session !== undefined) {
-    store.sessions.set(idHash, { ...session, expiresAt: Date.now() - 1 });
-  }
-
-  expect(await proveRoomSession(store, env, idHash, "aaa0000000000001")).toBe(null);
+  // A forged token proves nothing: the proof answers null.
+  expect(await proveRoomSession(store, env, "token-forged", "aaa0000000000001")).toBe(null);
 });
 
-test("a removed account loses the room with its next heartbeat", async () => {
-  const seeded = await seedRoom("a1");
+test("a revoked token loses the room with its next heartbeat", async () => {
+  const { env, store } = await seedRoom();
 
   const first = await authorizeRoom(
-    seeded.store,
-    seeded.env,
-    roomReq("s1", studioOrigin),
+    store,
+    env,
+    roomReq("token-a1", studioOrigin),
     "aaa0000000000001",
   );
 
   expect("grant" in first).toBe(true);
 
-  // STUDIO_ACCOUNTS changes without a new sign-in: the check runs on
-  // every authorization, so removing the id locks the room at once.
-  const locked: StudioEnv = { STUDIO_ACCOUNTS: "" };
+  // Outer revoked the token after the upgrade: the recheck proves again,
+  // so the next heartbeat finds the 401 and the room refuses.
+  revokedTokens.add("token-a1");
+  clearTokenCache();
 
   const second = await authorizeRoom(
-    seeded.store,
-    locked,
-    roomReq("s1", studioOrigin),
+    store,
+    env,
+    roomReq("token-a1", studioOrigin),
     "aaa0000000000001",
   );
 
@@ -208,20 +258,44 @@ test("a removed account loses the room with its next heartbeat", async () => {
   }
 });
 
-test("a dead database is a 503, never a sign-out", async () => {
-  const { env, store } = await seedRoom("a1");
+test("Outer or database trouble is a 503, never a sign-out", async () => {
+  const { env, store } = await seedRoom();
 
   const down: FakeStore = {
     ...store,
     projectById: () => Promise.reject(new Error("d1 down")),
   };
 
-  const answered = await authorizeRoom(down, env, roomReq("s1", studioOrigin), "aaa0000000000001");
+  const answered = await authorizeRoom(
+    down,
+    env,
+    roomReq("token-a1", studioOrigin),
+    "aaa0000000000001",
+  );
 
   expect("refusal" in answered).toBe(true);
 
   if ("refusal" in answered) {
     expect(answered.refusal.status).toBe(503);
+  }
+
+  // Outer unreachable: 503 too. Open sockets keep the last good answer
+  // for a bounded grace instead (see the room's recheck); the upgrade,
+  // with nothing to keep, refuses at once.
+  outerDown = true;
+  clearTokenCache();
+
+  const unreachable = await authorizeRoom(
+    store,
+    env,
+    roomReq("token-a1", studioOrigin),
+    "aaa0000000000001",
+  );
+
+  expect("refusal" in unreachable).toBe(true);
+
+  if ("refusal" in unreachable) {
+    expect(unreachable.refusal.status).toBe(503);
   }
 });
 
@@ -562,9 +636,9 @@ const liveMark = (name: string): SessionMark => ({
   accountId: "a1",
   alive: true,
   downSince: null,
-  idHash: "h1",
   lastCheck: 1,
   name,
+  token: "token-a1",
 });
 
 test("only live session sockets hear the audience", async () => {
@@ -1026,10 +1100,45 @@ test("the protocol rejects garbage with a reason", () => {
   expect(() => decodeUpdate("!!!")).toThrow();
 });
 
-const mcpNet = (pool: LivePool): McpNet => ({
-  createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
-  editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
-  editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
+/**
+ * The pool throws domain refusals; the room actions return them. Shape
+ * pool results like the actions do, so the operations run the same path
+ * as over the route.
+ */
+const asAction = <T>(result: Promise<T>): Promise<T | AgentRefusal> =>
+  result.then(
+    (value) => value,
+    (error) => {
+      if (error instanceof LiveError) {
+        const refused = refusalOf(error);
+
+        if (refused !== null) {
+          return refused;
+        }
+      }
+
+      throw error;
+    },
+  );
+
+const agentNet = (pool: LivePool): AgentNet => ({
+  createFile: (name, call) =>
+    asAction(pool.agentCreate(name, call)).then((out) =>
+      "refused" in out ? out : stripUpdate(out),
+    ),
+  editCanvas: (name, call) =>
+    asAction(pool.agentCanvas(name, call)).then((out) =>
+      "refused" in out
+        ? out
+        : {
+            artboards: out.project.manifest().artboards.length,
+            text: out.text,
+            version: out.version,
+          },
+    ),
+  editText: (name, call) =>
+    asAction(pool.agentText(name, call)).then((out) => ("refused" in out ? out : stripUpdate(out))),
+  owns: () => Promise.resolve(true),
   shot: () => Promise.resolve({ missing: [], png: null, provider: "" }),
   state: async (name) => {
     const project = await pool.project(name);
@@ -1042,8 +1151,8 @@ const mcpNet = (pool: LivePool): McpNet => ({
       version,
     };
   },
-  listProjects: () => Promise.resolve([{ id: "mcp", name: "MCP", updatedAt: 0 }]),
-  createProject: (name) => Promise.resolve({ id: "mcp", name, updatedAt: 0 }),
+  listProjects: () => Promise.resolve([{ id: "agent", name: "Agent", updatedAt: 0 }]),
+  createProject: (name) => Promise.resolve({ id: "agent", name, updatedAt: 0 }),
 });
 
 const stripUpdate = <T extends { update: string | null }>(result: T): Omit<T, "update"> => {
@@ -1052,220 +1161,213 @@ const stripUpdate = <T extends { update: string | null }>(result: T): Omit<T, "u
   return rest;
 };
 
-const rpc = (name: string, toolArgs: JsonValue): JsonValue => ({
-  id: 1,
-  jsonrpc: "2.0",
-  method: "tools/call",
-  params: { arguments: toolArgs, name },
-});
-
-const McpText = Schema.Struct({
-  result: Schema.Struct({
-    content: Schema.Array(
-      Schema.Struct({
-        text: Schema.optional(Schema.String),
-        type: Schema.String,
-      }),
-    ),
-    isError: Schema.optional(Schema.Boolean),
-  }),
-});
-
-const decodeMcp = Schema.decodeUnknownSync(McpText);
-
-const callTool = async (
-  net: McpNet,
+const callAgent = (
+  net: AgentNet,
   name: string,
-  toolArgs: JsonValue,
-): Promise<{ status: number; text: string; error: boolean }> => {
-  const { json, status } = await handleMcp(net, rpc(name, toolArgs));
+  args: JsonValue,
+  key = "key-1",
+): Promise<AgentAnswer> => handleAgent(net, name, args, key);
 
-  const decoded = decodeMcp(json);
-  const [first] = decoded.result.content;
+const valueOf = (answer: AgentAnswer): JsonValue => {
+  if (!("value" in answer)) {
+    throw new Error(`expected a value, got error: ${answer.error}`);
+  }
 
-  return {
-    error: decoded.result.isError ?? false,
-    status,
-    text: first?.text ?? "",
-  };
+  return answer.value;
 };
 
-test("the MCP endpoint edits exactly, refuses safely, and retries idempotently", async () => {
+const errorOf = (answer: AgentAnswer): string => {
+  if (!("error" in answer)) {
+    throw new Error(`expected an error, got value: ${JSON.stringify(answer.value)}`);
+  }
+
+  return answer.error;
+};
+
+test("the agent endpoint edits exactly, refuses safely, and retries idempotently", async () => {
   const pool = poolOn(new MemoryStore());
-  const net = mcpNet(pool);
+  const net = agentNet(pool);
 
-  const created = await callTool(net, "edit_artboard", {
-    create: "export default function A() { return <main><h1>Hi</h1></main>; }",
-    file: "a.tsx",
-    project: "mcp",
-  });
+  const created = await callAgent(net, "write", [
+    "mcp",
+    "a.tsx",
+    "export default function A() { return <main><h1>Hi</h1></main>; }",
+  ]);
 
-  expect(created.error).toBe(false);
-  expect(created.text).toContain("created a.tsx");
+  expect(valueOf(created)).toEqual({ file: "a.tsx" });
 
-  const added = await callTool(net, "update_canvas", {
-    ops: [{ file: "a.tsx", height: 400, id: "a", name: "A", op: "add", width: 600 }],
-    project: "mcp",
-  });
+  const added = await callAgent(net, "update", [
+    "mcp",
+    [{ file: "a.tsx", height: 400, id: "a", name: "A", op: "add", width: 600 }],
+  ]);
 
-  expect(added.error).toBe(false);
+  expect(valueOf(added)).toEqual({ artboards: 1 });
 
-  const canvas = await callTool(net, "get_canvas", { project: "mcp" });
-  expect(canvas.text).toContain('"a"');
+  const seenAnswer = await callAgent(net, "canvas", ["mcp"]);
+
+  // SAFETY: the canvas call answers artboards with ids and the open list.
+  const seen = valueOf(seenAnswer) as {
+    artboards: { id: string }[];
+    open: unknown[];
+  };
+
+  expect(seen.artboards.map((artboard) => artboard.id)).toEqual(["a"]);
+  expect(seen.open).toEqual([]);
 
   // Display names hold any printable characters: the room shares the
   // client's validator, so colons pass here and are sanitized only where
   // a name becomes a file name.
-  const renamed = await callTool(net, "update_canvas", {
-    ops: [{ id: "a", name: "Poster: launch/day one", op: "rename" }],
-    project: "mcp",
-  });
+  const renamed = await callAgent(net, "update", [
+    "mcp",
+    [{ id: "a", name: "Poster: launch/day one", op: "rename" }],
+  ]);
 
-  expect(renamed.error).toBe(false);
+  expect(valueOf(renamed)).toEqual({ artboards: 1 });
 
-  const renamedCanvas = await callTool(net, "get_canvas", { project: "mcp" });
-  expect(renamedCanvas.text).toContain("Poster: launch/day one");
+  const renamedAnswer = await callAgent(net, "canvas", ["mcp"]);
 
-  const pricingRead = await callTool(net, "read_artboard", {
-    artboard: "a",
-    project: "mcp",
-  });
-
-  // SAFETY: read_artboard answers {source, version} by its tool contract.
-  const read = JSON.parse(readProjectContent(pricingRead.text)) as {
-    source: string;
-    version: number;
+  // SAFETY: the canvas call answers artboards with names.
+  const renamedCanvas = valueOf(renamedAnswer) as {
+    artboards: { name: string }[];
   };
 
-  expect(read.source).toContain("<h1>Hi</h1>");
+  expect(renamedCanvas.artboards.map((artboard) => artboard.name)).toEqual([
+    "Poster: launch/day one",
+  ]);
+
+  const source = valueOf(await callAgent(net, "read", ["mcp", "a.tsx"]));
+
+  expect(String(source)).toContain("<h1>Hi</h1>");
 
   // A mismatch refuses with the closest current text.
-  const miss = await callTool(net, "edit_artboard", {
-    artboard: "a",
-    new: "Bye",
-    old: "no such headline anywhere",
-    project: "mcp",
-  });
+  const miss = await callAgent(net, "edit", ["mcp", "a.tsx", "no such headline anywhere", "Bye"]);
 
-  expect(miss.error).toBe(true);
-  expect(miss.text).toContain("closest");
+  expect(errorOf(miss)).toContain("closest");
 
   // An edit that stops parsing refuses and the project stays as it was.
-  const broken = await callTool(net, "edit_artboard", {
-    artboard: "a",
-    new: "export default ((",
-    old: "export default function A() { return <main><h1>Hi</h1></main>; }",
-    project: "mcp",
-  });
+  const broken = await callAgent(net, "edit", [
+    "mcp",
+    "a.tsx",
+    "export default function A() { return <main><h1>Hi</h1></main>; }",
+    "export default ((",
+  ]);
 
-  expect(broken.error).toBe(true);
-  const mcpProject = await pool.project("mcp");
-  expect(mcpProject.file("a.tsx")).toContain("<h1>Hi</h1>");
+  expect(errorOf(broken)).toContain("a.tsx");
+  const agentProject = await pool.project("mcp");
+  expect(agentProject.file("a.tsx")).toContain("<h1>Hi</h1>");
 
-  // The same attempt answers from memory instead of applying twice.
+  // The same key answers the first result instead of applying twice.
   const attempt = "retry-1";
 
-  const first = await callTool(net, "edit_artboard", {
-    artboard: "a",
+  const first = await callAgent(
+    net,
+    "edit",
+    ["mcp", "a.tsx", "<h1>Hi</h1>", "<h1>Hey</h1>"],
     attempt,
-    new: "<h1>Hey</h1>",
-    old: "<h1>Hi</h1>",
-    project: "mcp",
-  });
+  );
 
-  const second = await callTool(net, "edit_artboard", {
-    artboard: "a",
+  const second = await callAgent(
+    net,
+    "edit",
+    ["mcp", "a.tsx", "<h1>Hi</h1>", "<h1>Hey</h1>"],
     attempt,
-    new: "<h1>Hey</h1>",
-    old: "<h1>Hi</h1>",
-    project: "mcp",
-  });
+  );
 
-  // The retry replays instead of applying twice: same version, empty update
-  // wording, and the file holds exactly one copy of the edit.
-  expect(second.text).toContain("already applied as update");
-  expect(mcpProject.file("a.tsx")).not.toContain("<h1>Hey</h1><h1>Hey</h1>");
+  expect(valueOf(second)).toEqual(valueOf(first));
+  expect(agentProject.file("a.tsx")).not.toContain("<h1>Hey</h1><h1>Hey</h1>");
 
-  // The same attempt with different arguments is a different call: both
+  // The same key with different arguments is a different call: both
   // apply instead of the second wearing the first call's answer.
-  const other = await callTool(net, "edit_artboard", {
-    artboard: "a",
+  const other = await callAgent(
+    net,
+    "edit",
+    ["mcp", "a.tsx", "<h1>Hey</h1>", "<h1>Hey again</h1>"],
     attempt,
-    new: "<h1>Hey again</h1>",
-    old: "<h1>Hey</h1>",
-    project: "mcp",
-  });
+  );
 
-  expect(other.error).toBe(false);
-  expect(other.text).not.toBe(first.text);
+  expect("value" in other).toBe(true);
+  expect(agentProject.file("a.tsx")).toContain("<h1>Hey again</h1>");
 
   // Canvas ops are atomic: the bad op refuses the whole batch.
-  const badBatch = await callTool(net, "update_canvas", {
-    ops: [
+  const badBatch = await callAgent(net, "update", [
+    "mcp",
+    [
       { id: "a", op: "move", x: 5, y: 5 },
       { id: "ghost", op: "move", x: 1, y: 1 },
     ],
-    project: "mcp",
-  });
+  ]);
 
-  expect(badBatch.error).toBe(true);
+  expect("error" in badBatch).toBe(true);
 
-  const moved = await callTool(net, "update_canvas", {
-    ops: [{ id: "a", op: "move", x: 50, y: 60 }],
-    project: "mcp",
-  });
+  const moved = await callAgent(net, "update", ["mcp", [{ id: "a", op: "move", x: 50, y: 60 }]]);
 
-  expect(moved.error).toBe(false);
-  expect(moved.text).toContain("update");
+  expect(valueOf(moved)).toEqual({ artboards: 1 });
 
   // No tab open: the screenshot says so instead of failing.
-  const shot = await callTool(net, "screenshot", { project: "mcp" });
-  expect(shot.text).toContain("No editor tab");
+  const shot = await callAgent(net, "screenshot", ["mcp"]);
 
-  // A call without its project is refused: the name is required.
-  const denied = await callTool(net, "get_canvas", {});
+  expect(errorOf(shot)).toContain("No editor tab");
 
-  expect(denied.error).toBe(true);
-  expect(denied.text).toContain("project");
+  // Another account's project and a missing one answer unknown at the
+  // route, where ownership is proved; this layer only names the project.
+  // A call without its project answers 200 with the signature; only an
+  // unknown name throws, which the route answers 400. Unknown names throw
+  // synchronously, so the refusal below rides a promise either way.
+  const refused = (name: string, args: JsonValue): Promise<AgentAnswer> =>
+    Promise.resolve().then(() => callAgent(net, name, args));
+
+  expect(errorOf(await refused("canvas", []))).toContain("studio.canvas takes (project)");
+  await expect(refused("teleport", ["mcp"])).rejects.toThrow("malformed");
 });
 
-test("the MCP endpoint caps its string arguments at decode", async () => {
+test("the agent endpoint caps its string arguments at decode", async () => {
   const pool = poolOn(new MemoryStore());
-  const net = mcpNet(pool);
+  const net = agentNet(pool);
 
   // A replacement past the file bound refuses at the schema, before the
-  // room ever sees it: the answer names the tool contract, not the room.
-  const huge = await callTool(net, "edit_artboard", {
-    create: "x".repeat(300_000),
-    file: "big.tsx",
-    project: "mcp",
-  });
+  // room ever sees it, with the signature and the reason.
+  expect(errorOf(await callAgent(net, "write", ["mcp", "big.tsx", "x".repeat(300_000)]))).toContain(
+    "studio.write takes (project, file, text)",
+  );
 
-  expect(huge.error).toBe(true);
-  expect(huge.text).toContain("edit_artboard needs");
-
-  const longId = await callTool(net, "read_artboard", {
-    artboard: "a".repeat(200),
-    project: "mcp",
-  });
-
-  expect(longId.error).toBe(true);
-  expect(longId.text).toContain("artboard is required");
+  expect(errorOf(await callAgent(net, "read", ["mcp", `a${"a".repeat(300)}.tsx`]))).toContain(
+    "studio.read takes (project, file)",
+  );
 });
 
-test("the screenshot names whose tab it looked through", async () => {
+test("the screenshot answers PNG and missing artboards, the canvas its open tabs", async () => {
   const pool = poolOn(new MemoryStore());
   const seen = await pool.project("shot-attr");
-  seen.setPresence("c1", "Ada", { at: Date.now(), selection: null, shots: true });
+  seen.setPresence("c1", "Ada", {
+    at: Date.now(),
+    selection: { artboard: "a", element: undefined },
+    shots: true,
+  });
 
   const png1x1 =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
 
-  const named: McpNet = {
-    createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
-    editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
-    editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
-    shot: () => Promise.resolve({ missing: [], png: png1x1, provider: "c1" }),
+  const named: AgentNet = {
+    createFile: (name, call) =>
+      asAction(pool.agentCreate(name, call)).then((out) =>
+        "refused" in out ? out : stripUpdate(out),
+      ),
+    editCanvas: (name, call) =>
+      asAction(pool.agentCanvas(name, call)).then((out) =>
+        "refused" in out
+          ? out
+          : {
+              artboards: out.project.manifest().artboards.length,
+              text: out.text,
+              version: out.version,
+            },
+      ),
+    editText: (name, call) =>
+      asAction(pool.agentText(name, call)).then((out) =>
+        "refused" in out ? out : stripUpdate(out),
+      ),
+    owns: () => Promise.resolve(true),
+    shot: () => Promise.resolve({ missing: ["ghost"], png: png1x1, provider: "c1" }),
     state: () => {
       const { canvas, files, version } = seen.snapshot();
 
@@ -1280,13 +1382,25 @@ test("the screenshot names whose tab it looked through", async () => {
     createProject: (name) => Promise.resolve({ id: "shot-attr", name, updatedAt: 0 }),
   };
 
-  const { json, status } = await handleMcp(named, rpc("screenshot", { project: "shot-attr" }));
+  const shotAnswer = await callAgent(named, "screenshot", ["shot-attr"]);
 
-  expect(status).toBe(200);
+  // SAFETY: the screenshot call answers the PNG with its missing list.
+  const shot = valueOf(shotAnswer) as {
+    missing: string[];
+    png: string;
+  };
 
-  const decoded = decodeMcp(json);
-  const [first] = decoded.result.content;
-  expect(first?.text).toContain("Ada");
+  expect(shot.png).toBe(png1x1);
+  expect(shot.missing).toEqual(["ghost"]);
+
+  const openAnswer = await callAgent(named, "canvas", ["shot-attr"]);
+
+  // SAFETY: the canvas call answers the open tabs with author and artboard.
+  const open = valueOf(openAnswer) as {
+    open: { artboard: string; author: string }[];
+  };
+
+  expect(open.open).toEqual([{ artboard: "a", author: "Ada" }]);
 });
 
 test("snapshots keep the document and survive an interrupted rewrite", async () => {

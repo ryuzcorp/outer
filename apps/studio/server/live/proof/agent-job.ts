@@ -4,47 +4,142 @@ import type { JsonValue } from "areia/live";
 import { Schema } from "effect";
 
 import { StudioClient } from "areia/live";
-import { readProjectContent } from "../mcp.ts";
-import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
+import type { AgentAnswer } from "./backend.ts";
+import { authedSocket, backendFlags, makeAgentCall, resolveBackend } from "./backend.ts";
 
 /**
  * The agent job against the session world: sign in through the fake
- * Outer, seed a canvas, list the seven tools, read, edit, move and look.
- * Every canvas call names its project; the tab's screenshot answers.
+ * Outer, seed a canvas, and run all nine agent calls. Every canvas call
+ * names its project; the tab's screenshot answers.
  */
 
-const McpText = Schema.Struct({
-  result: Schema.Struct({
-    // Screenshot answers carry a second item with image data and no text.
-    content: Schema.Array(
-      Schema.Struct({
-        text: Schema.optional(Schema.String),
-        type: Schema.String,
-      }),
-    ),
-  }),
+const AgentValue = Schema.Struct({ value: Schema.Unknown });
+const AgentError = Schema.Struct({ error: Schema.String });
+
+const decodeValue = Schema.decodeUnknownSync(AgentValue);
+const decodeError = Schema.decodeUnknownSync(AgentError);
+
+const CanvasValue = Schema.Struct({
+  artboards: Schema.Array(Schema.Struct({ file: Schema.String, id: Schema.String })),
 });
 
-const McpTools = Schema.Struct({
-  result: Schema.Struct({
-    tools: Schema.Array(
-      Schema.Struct({
-        description: Schema.String,
-        inputSchema: Schema.Unknown,
-        name: Schema.String,
-      }),
-    ),
-  }),
-});
+const ProjectList = Schema.Array(
+  Schema.Struct({ id: Schema.String, name: Schema.String, updatedAt: Schema.Number }),
+);
 
-const decodeText = Schema.decodeUnknownSync(McpText);
-const decodeTools = Schema.decodeUnknownSync(McpTools);
+const decodeCanvas = Schema.decodeUnknownSync(CanvasValue);
+const decodeProjects = Schema.decodeUnknownSync(ProjectList);
+const decodeFiles = Schema.decodeUnknownSync(Schema.Array(Schema.String));
+const decodeSource = Schema.decodeUnknownSync(Schema.String);
+const decodeFileRef = Schema.decodeUnknownSync(Schema.Struct({ file: Schema.String }));
+const decodeMove = Schema.decodeUnknownSync(Schema.Struct({ artboards: Schema.Number }));
+
+const decodeShot = Schema.decodeUnknownSync(
+  Schema.Struct({ missing: Schema.Array(Schema.String), png: Schema.String }),
+);
+
+const decodeCreated = Schema.decodeUnknownSync(
+  Schema.Struct({ id: Schema.String, name: Schema.String }),
+);
 
 const decodeProvisioned = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String }));
 
-const decodeRead = Schema.decodeUnknownSync(
-  Schema.Struct({ source: Schema.String, version: Schema.Number }),
-);
+interface JobCalls {
+  readonly error: (name: string, args: JsonValue, key?: string) => Promise<string>;
+  readonly value: (name: string, args: JsonValue, key?: string) => Promise<JsonValue>;
+}
+
+interface JobLog {
+  readonly args: JsonValue;
+  readonly error?: string;
+  readonly name: string;
+  readonly value?: JsonValue;
+}
+
+/** The catalog reads: projects, files, canvas, one read and one miss. */
+const checkCatalog = async (calls: JobCalls, id: string): Promise<string> => {
+  const listed = decodeProjects(await calls.value("projects", []));
+
+  if (!listed.some((entry) => entry.id === id)) {
+    throw new Error("the project list does not name the fresh project");
+  }
+
+  const names = decodeFiles(await calls.value("files", [id]));
+
+  if (!names.includes("pages/pricing.tsx")) {
+    throw new Error("the file list does not name the pricing file");
+  }
+
+  const seeded = decodeCanvas(await calls.value("canvas", [id]));
+
+  if (!seeded.artboards.some((artboard) => artboard.id === "pricing")) {
+    throw new Error("the seed did not land a pricing artboard");
+  }
+
+  const pricingFile = seeded.artboards.find((artboard) => artboard.id === "pricing")?.file;
+
+  if (pricingFile === undefined) {
+    throw new Error("the canvas does not list the pricing artboard");
+  }
+
+  const read = decodeSource(await calls.value("read", [id, pricingFile]));
+
+  if (!read.includes("900 kr")) {
+    throw new Error("the pricing file does not hold the price");
+  }
+
+  const attempt = `agent-${Date.now() % 100_000}`;
+  const miss = await calls.error("edit", [id, pricingFile, "cheapest prices", "901 kr"], attempt);
+
+  if (!miss.includes("closest")) {
+    throw new Error(`the mismatch did not refuse with context: ${miss}`);
+  }
+
+  return pricingFile;
+};
+
+/** The writes: fix, reread, move and screenshot. */
+const checkWrites = async (
+  calls: JobCalls,
+  id: string,
+  pricingFile: string,
+  tab: StudioClient,
+): Promise<void> => {
+  const before = tab.currentVersion;
+
+  const fixed = decodeFileRef(
+    await calls.value("edit", [id, pricingFile, "900 kr", "901 kr"], "agent-fix"),
+  );
+
+  if (fixed.file !== pricingFile) {
+    throw new Error("the price replacement answered the wrong file");
+  }
+
+  // The job is only done when a fresh read shows the new price.
+  const reread = decodeSource(await calls.value("read", [id, pricingFile]));
+
+  if (!reread.includes("901 kr")) {
+    throw new Error("the price replacement did not stick");
+  }
+
+  if (tab.currentVersion <= before) {
+    throw new Error("the version did not advance");
+  }
+
+  const moved = decodeMove(
+    await calls.value("update", [id, [{ id: "pricing", op: "move", x: 100, y: 50 }]]),
+  );
+
+  if (moved.artboards === 0) {
+    throw new Error("the move emptied the canvas");
+  }
+
+  const shot = decodeShot(await calls.value("screenshot", [id]));
+
+  if (shot.png.length === 0) {
+    throw new Error("screenshot did not come back");
+  }
+};
 
 const main = async (): Promise<void> => {
   const live = await resolveBackend(backendFlags(5295));
@@ -52,7 +147,7 @@ const main = async (): Promise<void> => {
   const project = `agent-${Date.now() % 100_000}`;
   await live.boot();
   const { base } = live;
-  const calls: { args: JsonValue; name: string; text: string }[] = [];
+  const calls: JobLog[] = [];
 
   try {
     const provisionResponse = await fetch(`${base}/studio/projects`, {
@@ -69,67 +164,47 @@ const main = async (): Promise<void> => {
     }
 
     const { id } = decodeProvisioned(await provisionResponse.json());
-    const token = await live.outerToken();
+    const call = makeAgentCall(base, await live.agentSecret(), live.accountId);
 
-    let rpcId = 0;
+    const named = async (
+      name: string,
+      args: JsonValue,
+      key?: string,
+    ): Promise<{ status: number; answer: AgentAnswer }> => {
+      const { answer, status } = await call(name, args, key);
 
-    const rpc = async (
-      method: string,
-      params: JsonValue,
-    ): Promise<{ json: unknown; status: number }> => {
-      const response = await fetch(`${base}/mcp`, {
-        body: JSON.stringify({
-          id: (rpcId += 1),
-          jsonrpc: "2.0",
-          method,
-          params,
-        }),
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
+      calls.push({
+        args,
+        error: "error" in answer ? answer.error : undefined,
+        name,
+        value: "value" in answer ? answer.value : undefined,
       });
 
-      const json: unknown = await response.json();
-
-      return { json, status: response.status };
+      return { answer, status };
     };
 
-    const tool = async (name: string, toolArgs: Record<string, JsonValue>): Promise<string> => {
-      const answer = await rpc("tools/call", {
-        arguments: { ...toolArgs, project: id },
-        name,
-      });
+    const value = async (name: string, args: JsonValue, key?: string): Promise<JsonValue> => {
+      const { answer, status } = await named(name, args, key);
 
-      const [first] = decodeText(answer.json).result.content;
-
-      if (first?.text === undefined) {
-        throw new Error(`tool ${name} answered without text`);
+      if (status !== 200) {
+        throw new Error(`agent ${name} answered ${status}`);
       }
 
-      calls.push({ args: toolArgs, name, text: first.text });
-
-      return first.text;
+      // SAFETY: the agent endpoint answers JSON values; the shape is decoded above.
+      return decodeValue(answer).value as JsonValue;
     };
 
-    const named = async (name: string, toolArgs: Record<string, JsonValue>): Promise<string> => {
-      const text = await tool(name, toolArgs);
-      console.log(`--- ${name} ${JSON.stringify(toolArgs).slice(0, 80)}`);
-      console.log(text.slice(0, 300));
+    const error = async (name: string, args: JsonValue, key?: string): Promise<string> => {
+      const { answer, status } = await named(name, args, key);
 
-      return text;
+      if (status !== 200) {
+        throw new Error(`agent ${name} answered ${status}`);
+      }
+
+      return decodeError(answer).error;
     };
 
-    // The project arrives seeded, like a previous session left it: the
-    // pricing artboard is already on the canvas.
-    const seeded = await tool("get_canvas", {});
-
-    if (!seeded.includes("pricing")) {
-      throw new Error("the seed did not land a pricing artboard");
-    }
-
-    calls.length = 0;
+    const job: JobCalls = { error, value };
 
     // An editor tab that answers screenshots with a blank PNG.
     const tab = new StudioClient(
@@ -158,122 +233,40 @@ const main = async (): Promise<void> => {
 
     await awaitSynced();
 
-    // 1. What can I do here?
-    const listedRpc = await rpc("tools/list", {});
-    const listed = decodeTools(listedRpc.json).result.tools;
-    const names = listed.map((entry) => entry.name);
-    console.log(`--- tools/list: ${names.join(", ")}`);
+    const pricingFile = await checkCatalog(job, id);
+    await checkWrites(job, id, pricingFile, tab);
 
-    const expected = [
-      "list_projects",
-      "create_project",
-      "get_canvas",
-      "read_artboard",
-      "edit_artboard",
-      "update_canvas",
-      "screenshot",
-    ];
-
-    if (names.length !== expected.length || !expected.every((name) => names.includes(name))) {
-      throw new Error(`expected the 7 studio tools, saw ${names.join(", ")}`);
-    }
-
-    // The caller's own project answers, and nothing else is listed.
-    const projects = await rpc("tools/call", {
-      arguments: {},
-      name: "list_projects",
-    });
-
-    const [projectsFirst] = decodeText(projects.json).result.content;
-
-    if (!(projectsFirst?.text ?? "").includes(id)) {
-      throw new Error("the project list does not name the fresh project");
-    }
-
-    // 2-3. Read the canvas, then the pricing artboard.
-    const canvas = await named("get_canvas", {});
-
-    if (!canvas.includes("pricing")) {
-      throw new Error("the canvas does not list the pricing artboard");
-    }
-
-    const read = decodeRead(
-      JSON.parse(readProjectContent(await named("read_artboard", { artboard: "pricing" }))),
-    );
-
-    // 4-5. Change the price; first with text that is not there, then fixed.
-    // The miss must really miss: a substring of the price would apply.
-    const attempt = `agent-${Date.now() % 100_000}`;
-    await named("edit_artboard", {
-      artboard: "pricing",
-      attempt,
-      new: "901 kr",
-      old: "cheapest prices",
-    });
-
-    const fixed = await named("edit_artboard", {
-      artboard: "pricing",
-      attempt: `${attempt}-fix`,
-      new: "901 kr",
-      old: "900 kr",
-    });
-
-    if (!fixed.includes("applied as update")) {
-      throw new Error(`the price replacement did not apply: ${fixed}`);
-    }
-
-    // The job is only done when a fresh read shows the new price.
-    const reread = decodeRead(
-      JSON.parse(readProjectContent(await named("read_artboard", { artboard: "pricing" }))),
-    );
-
-    if (!reread.source.includes("901 kr")) {
-      throw new Error("the price replacement did not stick");
-    }
-
-    if (reread.version <= read.version) {
-      throw new Error("the version did not advance");
-    }
-
-    // 6-7. Move the artboard, then look at the result.
-    const moved = await named("update_canvas", {
-      ops: [{ id: "pricing", op: "move", x: 100, y: 50 }],
-    });
-
-    if (!moved.includes("at update")) {
-      throw new Error(`the move did not apply: ${moved}`);
-    }
-
-    const shot = await named("screenshot", {});
-
-    const applied = calls.filter((call) => call.text.includes("update"));
-    console.log(`\n${calls.length} agent calls, ${applied.length} applied`);
-
-    if (calls.length > 9) {
-      throw new Error(`over budget: ${calls.length} calls`);
-    }
-
-    if (!shot.includes("canvas")) {
-      throw new Error("screenshot did not come back");
-    }
-
-    // The mismatch call must have refused with the closest current text.
-    const mismatch = calls.find((call) => call.text.includes("closest"));
+    // The mismatch call refused with the closest current text.
+    const mismatch = calls.find((entry) => entry.error?.includes("closest") === true);
 
     if (mismatch === undefined) {
       throw new Error("no mismatch recovery happened");
     }
 
     // Another account's project answers exactly like an unknown one.
-    const foreign = await rpc("tools/call", {
-      arguments: { artboard: "pricing", project: "no-such-project" },
-      name: "read_artboard",
-    });
+    const foreign = await named("canvas", ["no-such-project"]);
 
-    const [foreignFirst] = decodeText(foreign.json).result.content;
-
-    if (!(foreignFirst?.text ?? "").includes("unknown project")) {
+    if (foreign.status !== 200 || !("error" in foreign.answer)) {
       throw new Error("a foreign project did not answer unknown");
+    }
+
+    if (!foreign.answer.error.includes("unknown project")) {
+      throw new Error(`a foreign project answered: ${foreign.answer.error}`);
+    }
+
+    // A repeated key creates the same project instead of another.
+    const created = decodeCreated(await value("createProject", ["keyed"], "agent-job-key"));
+    const replayed = decodeCreated(await value("createProject", ["other"], "agent-job-key"));
+
+    if (replayed.id !== created.id || replayed.name !== created.name) {
+      throw new Error("a repeated key did not answer the first project");
+    }
+
+    const applied = calls.filter((entry) => entry.error === undefined);
+    console.log(`\n${calls.length} agent calls, ${applied.length} applied`);
+
+    if (calls.length > 14) {
+      throw new Error(`over budget: ${calls.length} calls`);
     }
 
     tab.close();

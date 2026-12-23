@@ -8,29 +8,29 @@ import { Schema } from "effect";
 import * as Y from "yjs";
 
 import { StudioClient } from "areia/live";
-import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
+import { authedSocket, backendFlags, makeAgentCall, resolveBackend } from "./backend.ts";
 import type { Backend } from "./backend.ts";
 
 /**
  * Adversarial checks against the real worker: a Void test app with a
  * fake Outer for sign-in. Every check drives public surfaces only: the
- * WebSocket room and the MCP endpoint. Run:
+ * WebSocket room and the agent endpoint. Run:
  * `bun apps/studio/server/live/proof/adversarial.ts`
  *
  * The backend signs in through the fake Outer, so sockets carry the
- * session cookie and a real Origin. A refused browser update gets the
+ * token cookie and a real Origin. A refused browser update gets the
  * room's state and a reason on the still-open socket; floods and
  * transport-level oversize frames still close. New Yjs-specific checks:
  * a malformed update and a huge (but receivable) update are refused that
  * way and change nothing; a bad state vector still closes; a replayed
  * update merges harmlessly and never closes; a syntax-breaking update is
- * adopted (persons are never refused for syntax) and echoed back; an MCP
- * retry answers from memory instead of applying twice. Forged origins are
- * stripped at decode, so claiming `origin: "agent"` lands as an ordinary
- * person edit, and a forged Yjs client id merges as a duplicate.
- * Every check that must land builds its update on the room's checkpoint,
- * like a synced tab would: foreign full-state updates race the files map
- * with undefined results and prove nothing.
+ * adopted (persons are never refused for syntax) and echoed back; an
+ * agent retry answers the first result instead of applying twice. Forged
+ * origins are stripped at decode, so claiming `origin: "agent"` lands as
+ * an ordinary person edit, and a forged Yjs client id merges as a
+ * duplicate. Every check that must land builds its update on the room's
+ * checkpoint, like a synced tab would: foreign full-state updates race
+ * the files map with undefined results and prove nothing.
  */
 
 let live: Backend;
@@ -133,7 +133,7 @@ const captureCheckpoint = async (project: string): Promise<string> => {
 /**
  * Read a file through a throwaway tab socket, waiting until `want`
  * holds: every state read below goes through the room like a tab,
- * never through /mcp. Only the agent's own edits use the MCP endpoint.
+ * never through /agent. Only the agent's own edits use the endpoint.
  */
 const watchText = async (
   project: string,
@@ -194,13 +194,6 @@ const diffInsert = (checkpoint: string, file: string, at: number, insert: string
   return encodeUpdate(Y.encodeStateAsUpdate(doc, before));
 };
 
-const McpContent = Schema.Struct({ text: Schema.optional(Schema.String) });
-
-const McpAnswer = Schema.Struct({
-  result: Schema.optional(Schema.Struct({ content: Schema.optional(Schema.Array(McpContent)) })),
-});
-
-const decodeMcp = Schema.decodeUnknownSync(McpAnswer);
 const decodeMessageText = Schema.decodeUnknownSync(Schema.String);
 
 /** The shapes a socket message arrives in; text is what the proof reads. */
@@ -300,11 +293,11 @@ const openSocketRetry = async (project: string, left = 5): Promise<WebSocket> =>
   }
 };
 
-type McpCall = (
+type AgentCall = (
   target: string,
   key: string,
-  tool: string,
-  toolArgs: Record<string, JsonValue>,
+  name: string,
+  ...args: JsonValue[]
 ) => Promise<{ status: number; text: string }>;
 
 /**
@@ -313,7 +306,11 @@ type McpCall = (
  * document with it. Both read through the synced document, never by
  * grepping the base64 checkpoint for plaintext.
  */
-const checkIdleHibernation = async (project: string, key: string, mcp: McpCall): Promise<void> => {
+const checkIdleHibernation = async (
+  project: string,
+  key: string,
+  agent: AgentCall,
+): Promise<void> => {
   const idle = new StudioClient(
     `ws://${live.wsHost}/studio/live`,
     project,
@@ -337,11 +334,7 @@ const checkIdleHibernation = async (project: string, key: string, mcp: McpCall):
   await waitIdle();
   await sleep(45_000);
 
-  await mcp(project, key, "edit_artboard", {
-    create: "idle-poke",
-    file: "poke.txt",
-    old: "",
-  });
+  await agent(project, key, "write", "poke.txt", "idle-poke");
   await sleep(3000);
 
   if ((idle.view.get("poke.txt") ?? "").includes("idle-poke")) {
@@ -401,22 +394,18 @@ const waitClosed = (socket: WebSocket, ms = 5000): Promise<boolean> => {
 };
 
 interface RawChecks {
-  readonly mcp: McpCall;
+  readonly agent: AgentCall;
   readonly project: string;
   readonly token: string;
 }
 
-/** Checks 12-14: syntax-breaking and oversize raw updates, MCP retry memory. */
+/** Checks 12-14: syntax-breaking and oversize raw updates, agent retry memory. */
 const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token: key } = checks;
+  const { agent, project, token: key } = checks;
 
   // 12. Persons are never refused for syntax: a raw update that stops
   // parsing is adopted as an ordinary edit and echoed back with a version.
-  await mcp(project, key, "edit_artboard", {
-    create: "export default 1\n",
-    file: "parse.tsx",
-    old: "",
-  });
+  await agent(project, key, "write", "parse.tsx", "export default 1\n");
   const tsxProbe = await openSocket(project);
   await sleep(1500);
 
@@ -485,34 +474,34 @@ const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
   );
   hugeProbe.close();
 
-  // 14. An MCP retry answers from memory instead of applying twice.
-  const first = await mcp(project, key, "edit_artboard", {
-    attempt: "attack-retry-1",
-    file: "doc.txt",
-    new: "abcdef RETRIED",
-    old: "abcdef",
-  });
+  // 14. An agent retry answers the first result instead of applying twice.
+  const first = await agent(
+    project,
+    "attack-retry-1",
+    "edit",
+    "doc.txt",
+    "abcdef",
+    "abcdef RETRIED",
+  );
 
-  const second = await mcp(project, key, "edit_artboard", {
-    attempt: "attack-retry-1",
-    file: "doc.txt",
-    new: "abcdef RETRIED",
-    old: "abcdef",
-  });
+  const second = await agent(
+    project,
+    "attack-retry-1",
+    "edit",
+    "doc.txt",
+    "abcdef",
+    "abcdef RETRIED",
+  );
 
-  // A replay keeps the version, says so, and applies nothing twice: the
-  // file holds exactly one copy of the retried edit.
-  const firstN = /applied as update (?<version>\d+)/u.exec(first.text)?.groups?.version;
-
-  const secondN = /already applied as update (?<version>\d+)/u.exec(second.text)?.groups?.version;
-
+  // The retry answers the same value and applies nothing twice: the file
+  // holds exactly one copy of the retried edit.
   const reread = await watchText(project, "doc.txt");
 
   const copies = reread.split("RETRIED").length - 1;
 
   record(
-    "MCP retry answers from memory",
-    firstN !== undefined && firstN === secondN && copies === 1,
+    "agent retry answers from memory",
+    first.text === second.text && copies === 1,
     second.text.slice(0, 80),
   );
 };
@@ -753,14 +742,14 @@ const sessionGateChecks = async (authProject: string): Promise<void> => {
 /**
  * Check 22: signing out cuts a live socket. The room reproves a used
  * connection at most once a minute: the next beat after the sign-out
- * finds no session, stops the socket hearing and telling, and closes it
- * with 4001, while the Outer token keeps answering the MCP endpoint.
+ * finds no token, stops the socket hearing and telling, and closes it
+ * with 4001, while the agent secret keeps answering the endpoint.
  */
 const signOutCheck = async (
   base: string,
   project: string,
   key: string,
-  mcp: McpCall,
+  agent: AgentCall,
 ): Promise<void> => {
   let heardAfter = 0;
   let watching = false;
@@ -796,11 +785,7 @@ const signOutCheck = async (
   // hearing after the sign-out.
   const proved = watched.currentVersion;
 
-  await mcp(project, key, "edit_artboard", {
-    create: "revocation base\n",
-    file: "revocation.txt",
-    old: "",
-  });
+  await agent(project, key, "write", "revocation.txt", "revocation base\n");
 
   const waitProved = async (left = 150): Promise<void> => {
     if (watched.currentVersion > proved) {
@@ -822,7 +807,7 @@ const signOutCheck = async (
     method: "POST",
   });
 
-  record("sign-out deletes the session", gone.status === 204, String(gone.status));
+  record("sign-out revokes and leads to Outer", gone.status === 302, String(gone.status));
   watching = true;
 
   // The room reproves a used connection at most once a minute; the next
@@ -838,12 +823,12 @@ const signOutCheck = async (
     `${heardAfter} versions after sign-out`,
   );
 
-  // The Outer token is a different credential: the MCP endpoint keeps
-  // answering while the session socket hears nothing.
-  const canvas = await mcp(project, key, "get_canvas", {});
+  // The agent secret is a different credential: the endpoint keeps
+  // answering while the browser socket hears nothing.
+  const canvas = await agent(project, key, "canvas");
 
   record(
-    "the MCP token survives the sign-out",
+    "the agent secret survives the sign-out",
     canvas.text.includes("doc"),
     canvas.text.slice(0, 60),
   );
@@ -966,7 +951,20 @@ const main = async (): Promise<void> => {
     const decodeId = Schema.decodeUnknownSync(IdBody);
 
     cookie = await live.cookie();
-    const key = await live.outerToken();
+    const key = await live.agentSecret();
+    const call = makeAgentCall(base, key, live.accountId);
+
+    // The agent endpoint with positional calls: values JSON-stringified,
+    // refusals as the error text the proof asserts on.
+    const agent: AgentCall = async (target, attempt, callName, ...callArgs) => {
+      const { answer, status } = await call(callName, [target, ...callArgs], attempt);
+
+      if ("error" in answer) {
+        return { status, text: answer.error };
+      }
+
+      return { status, text: JSON.stringify(answer.value) };
+    };
 
     const provision = async (projectName: string): Promise<string> => {
       const response = await fetch(`${base}/studio/projects`, {
@@ -985,40 +983,6 @@ const main = async (): Promise<void> => {
       return decodeId(await response.json()).id;
     };
 
-    const mcp: McpCall = async (
-      target: string,
-      bearer: string,
-      tool: string,
-      toolArgs: Record<string, JsonValue>,
-    ): Promise<{ status: number; text: string }> => {
-      const response = await fetch(`${base}/mcp`, {
-        body: JSON.stringify({
-          id: 1,
-          jsonrpc: "2.0",
-          method: "tools/call",
-          params: { arguments: { ...toolArgs, project: target }, name: tool },
-        }),
-        headers: {
-          authorization: `Bearer ${bearer}`,
-          "content-type": "application/json",
-        },
-        method: "POST",
-      });
-
-      const answer: unknown = await response.json();
-
-      let text = "";
-
-      try {
-        const [first] = decodeMcp(answer)?.result?.content ?? [];
-        text = first?.text ?? "";
-      } catch {
-        text = "";
-      }
-
-      return { status: response.status, text };
-    };
-
     // 0. Without a session there is no provisioning, as in production.
     const anonymous = await fetch(`${base}/studio/projects`, {
       body: JSON.stringify({ name: "stranger" }),
@@ -1034,15 +998,23 @@ const main = async (): Promise<void> => {
 
     // 1. Wrong or missing credentials are refused on both surfaces. The
     // upgrade itself proves the session: no socket without an account
-    // ever exists, and a bad bearer answers 401 with the resource it
-    // takes the token for, never the document.
+    // ever exists, and a bad secret answers 401, never the document.
     const project = await provision(name);
 
     await sessionGateChecks(project);
 
-    const wrongMcp = await mcp(project, "wrong", "get_canvas", {});
+    const wrongAgent = await fetch(`${base}/agent`, {
+      body: JSON.stringify({
+        account_id: "someone",
+        args: [project],
+        key: "k",
+        name: "canvas",
+      }),
+      headers: { authorization: "Bearer wrong", "content-type": "application/json" },
+      method: "POST",
+    });
 
-    record("wrong MCP token refused", wrongMcp.status === 401, String(wrongMcp.status));
+    record("wrong agent secret refused", wrongAgent.status === 401, String(wrongAgent.status));
 
     // 2. A foreign Origin is refused on the WebSocket, even with a valid
     // session: only our own pages open sockets.
@@ -1057,28 +1029,22 @@ const main = async (): Promise<void> => {
     // 3. An oversize message is refused with the room's state and a reason,
     // on the still-open socket. (A bare raw socket may die here instead:
     // it never answers pings. A real tab answers, so the check uses one.)
-    await oversizeMessageCheck({ mcp, project, token: key });
+    await oversizeMessageCheck({ agent, project, token: key });
 
-    // 4. Seed through the MCP, then check convergence basics.
-    await mcp(project, key, "edit_artboard", {
-      create: "abcdef",
-      file: "doc.txt",
-      old: "",
-    });
-    await mcp(project, key, "update_canvas", {
-      ops: [
-        {
-          file: "doc.txt",
-          height: 100,
-          id: "doc",
-          name: "Doc",
-          op: "add",
-          width: 100,
-          x: 0,
-          y: 0,
-        },
-      ],
-    });
+    // 4. Seed through the agent, then check convergence basics.
+    await agent(project, key, "write", "doc.txt", "abcdef");
+    await agent(project, key, "update", [
+      {
+        file: "doc.txt",
+        height: 100,
+        id: "doc",
+        name: "Doc",
+        op: "add",
+        width: 100,
+        x: 0,
+        y: 0,
+      },
+    ]);
 
     // 5. Two inserts at the same offset both land: the known merge limit
     // says both inserts survive, and every copy converges on one text.
@@ -1206,23 +1172,15 @@ const main = async (): Promise<void> => {
 
     await sleep(1000);
 
-    // 8. Size bounds refuse with a reason. Past the file bound the tool
+    // 8. Size bounds refuse with a reason. Past the file bound the agent
     // contract refuses at decode, before the room ever sees the call.
-    const tooBig = await mcp(project, key, "edit_artboard", {
-      create: "z".repeat(300_000),
-      file: "big.bin",
-      old: "",
-    });
+    const tooBig = await agent(project, key, "write", "big.bin", "z".repeat(300_000));
 
-    record(
-      "oversize file refused",
-      tooBig.text.includes("edit_artboard needs"),
-      tooBig.text.slice(0, 100),
-    );
+    record("oversize file refused", tooBig.status === 400, tooBig.text.slice(0, 100));
 
     // 9. A malformed update is refused with the room's state and a reason,
     // on the still-open socket; the document stands.
-    await malformedUpdateCheck({ mcp, project, token: key });
+    await malformedUpdateCheck({ agent, project, token: key });
 
     // 10. A bad state vector closes only its socket.
     const svProbe = await openSocket(project);
@@ -1233,15 +1191,15 @@ const main = async (): Promise<void> => {
     svProbe.close();
 
     // 11. A replayed update merges harmlessly and never closes.
-    await replayCheck({ mcp, project, token: key });
+    await replayCheck({ agent, project, token: key });
 
-    await rawUpdateChecks({ mcp, project, token: key });
+    await rawUpdateChecks({ agent, project, token: key });
 
     // 15. An idle connection may not survive hibernation: the room drops
     // sockets it cannot hold, and the client resyncs on reconnect. After
     // 45 s idle, either the socket still hears the poke, or a fresh socket
     // gets the full document with it.
-    await checkIdleHibernation(project, key, mcp);
+    await checkIdleHibernation(project, key, agent);
 
     // 16. A client that never reads must not wedge the room for the rest.
     // The deaf socket authenticates, then stays connected and unread for
@@ -1284,11 +1242,7 @@ const main = async (): Promise<void> => {
         return;
       }
 
-      await mcp(project, key, "edit_artboard", {
-        create: "x",
-        file: `deaf-${left}.txt`,
-        old: "",
-      });
+      await agent(project, key, "write", `deaf-${left}.txt`, "x");
 
       if (left % 10 === 0) {
         // The whole server process tree, not the supervisor CLI: measuring
@@ -1346,14 +1300,14 @@ const main = async (): Promise<void> => {
     deaf.socket.destroy();
 
     // 17. An update that claims `origin: "agent"` gains nothing.
-    await originClaimCheck({ mcp, project, token: key });
+    await originClaimCheck({ agent, project, token: key });
 
     // 18. A client that keeps resending a refused update is answered, not
     // looped and not disconnected; everyone else keeps editing.
-    await resendRefusalCheck({ mcp, project, token: key });
+    await resendRefusalCheck({ agent, project, token: key });
 
     // 19. Forging another Yjs client id gains nothing.
-    await forgeClientIdCheck({ mcp, project, token: key });
+    await forgeClientIdCheck({ agent, project, token: key });
 
     // 20. A project at the size limit refuses with a reason, not a crash.
     // A creation answers "created ...", a replacement "applied as update":
@@ -1365,21 +1319,17 @@ const main = async (): Promise<void> => {
         return "";
       }
 
-      const answer = await mcp(project, key, "edit_artboard", {
-        create: "z".repeat(250_000),
-        file: `bulk-${i}.txt`,
-        old: "",
-      });
+      const answer = await agent(project, key, "write", `bulk-${i}.txt`, "z".repeat(250_000));
 
       // The update budget speaks first when the fill is this fast: a real
       // agent waits and retries.
-      if (answer.text.includes("retry shortly")) {
+      if (answer.text.includes("too many calls")) {
         await sleep(1000);
 
         return fillOnce(i);
       }
 
-      if (!answer.text.includes("applied as update") && !answer.text.includes("created ")) {
+      if (answer.status !== 200) {
         return answer.text;
       }
 
@@ -1482,9 +1432,9 @@ const main = async (): Promise<void> => {
     }
 
     // 22. Signing out cuts a live socket: the next recheck finds no
-    // session and the socket hears nothing more, while the Outer token
-    // keeps answering the MCP endpoint.
-    await signOutCheck(base, project, key, mcp);
+    // token and the socket hears nothing more, while the agent secret
+    // keeps answering the agent endpoint.
+    await signOutCheck(base, project, key, agent);
 
     const failed = results.filter((entry) => !entry.ok);
     console.log(`\n${results.length - failed.length}/${results.length} adversarial checks passed`);

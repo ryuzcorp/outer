@@ -1,5 +1,5 @@
 import { execFileSync, execSync, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createTestApp } from "void/testing";
@@ -7,24 +7,28 @@ import Ws from "ws";
 
 import { startFakeOuter } from "../../../test/fake-outer.ts";
 
+import type { JsonValue } from "areia/live";
+
 /**
  * Where the proof runs: a Void test app with a fake Outer, or an
  * external server (Cello, Noite, workerd) named by `--target <url>`.
  * Restarting the test app recreates its storage, like a fleet reschedule
- * onto an empty disk: the worker is back at once, but sessions, projects
- * and documents are gone, so the proofs sign in again and reseed.
+ * onto an empty disk: the worker is back at once, but projects and
+ * documents are gone, so the proofs sign in again and reseed.
  *
  * Run flags, shared by run.ts, adversarial.ts, keystroke.ts and
- * agent-job.ts: `--target <url>` with the session cookie and Outer token
- * to run as (`--session-cookie`, `--outer-token`), or nothing for the
- * local fake-Outer run. `--kill-cmd`, `--start-cmd` and `--rss-cmd` shape
- * the external restarts; `--deploy-cmd` redeploys mid-run.
+ * agent-job.ts: `--target <url>` with the session cookie, the agent
+ * secret and the account id to run as (`--session-cookie`,
+ * `--agent-secret`, `--account-id`), or nothing for the local
+ * fake-Outer run. `--kill-cmd`, `--start-cmd` and `--rss-cmd` shape the
+ * external restarts; `--deploy-cmd` redeploys mid-run.
  */
 
 export interface BackendFlags {
+  readonly accountId?: string;
+  readonly agentSecret?: string;
   readonly deployCmd?: string;
   readonly killCmd?: string;
-  readonly outerToken?: string;
   readonly port: number;
   readonly rssCmd?: string;
   readonly sessionCookie?: string;
@@ -43,9 +47,10 @@ export const backendFlags = (port: number): BackendFlags => {
   };
 
   return {
+    accountId: valueOf("--account-id"),
+    agentSecret: valueOf("--agent-secret"),
     deployCmd: valueOf("--deploy-cmd"),
     killCmd: valueOf("--kill-cmd"),
-    outerToken: valueOf("--outer-token"),
     port,
     rssCmd: valueOf("--rss-cmd"),
     sessionCookie: valueOf("--session-cookie"),
@@ -59,13 +64,15 @@ export interface Backend {
   readonly base: string;
   /** `host:port` for `ws://` URLs and raw TCP. */
   readonly wsHost: string;
+  /** The account the agent calls run as. */
+  readonly accountId: string;
   readonly tcpHost: string;
   readonly tcpPort: number;
   readonly remote: boolean;
   /** A session cookie header value for HTTP and socket upgrades. */
   cookie: () => Promise<string>;
-  /** An Outer bearer token for the MCP endpoint. */
-  outerToken: () => Promise<string>;
+  /** The agent secret for POST /agent. */
+  agentSecret: () => Promise<string>;
   /** SIGKILL-equivalent: the process is dead when this resolves. */
   kill: () => Promise<void>;
   /** Start (again) and wait until the server answers. */
@@ -77,6 +84,41 @@ export interface Backend {
   /** Final cleanup. */
   done: () => Promise<void>;
 }
+
+/** One agent call's answer: the value, or the refusing error. */
+export type AgentAnswer = { value: JsonValue } | { error: string };
+
+/** One agent call against a backend: POST /agent with the secret. */
+export type AgentCall = (
+  name: string,
+  args: JsonValue,
+  key?: string,
+) => Promise<{ status: number; answer: AgentAnswer }>;
+
+/** The agent endpoint as a proof sees it: secret auth, structured answers. */
+export const makeAgentCall =
+  (base: string, secret: string, accountId: string): AgentCall =>
+  async (name: string, args: JsonValue, key?: string) => {
+    const response = await fetch(`${base}/agent`, {
+      body: JSON.stringify({
+        account_id: accountId,
+        args,
+        key: key ?? `proof-${randomBytes(8).toString("hex")}`,
+        name,
+      }),
+      headers: {
+        authorization: `Bearer ${secret}`,
+        "content-type": "application/json",
+      },
+      method: "POST",
+    });
+
+    // SAFETY: POST /agent answers `{ value }` or `{ error }` JSON on every
+    // status; the shape is asserted where each check reads it.
+    const answer = (await response.json()) as AgentAnswer;
+
+    return { answer, status: response.status };
+  };
 
 /** Wait until `GET base/` answers, so a restarted server is really back. */
 const waitReady = async (base: string, deadline: number = Date.now() + 60_000): Promise<void> => {
@@ -268,8 +310,8 @@ const jarOf = (response: Response, jar: string[]): string[] => {
   return [...names.values()].filter((cookie) => cookie !== "");
 };
 
-const b64url = (bytes: Buffer): string =>
-  bytes.toString("base64").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+/** The agent secret the local backend and the proofs share. */
+const LOCAL_SECRET = "test-agent-secret-32-chars-minimum-ok";
 
 /** The signed-in session a backend reuses until the worker restarts. */
 interface SessionJar {
@@ -277,7 +319,7 @@ interface SessionJar {
   url: string;
 }
 
-/** The local backend: a Void test app with OUTER_URL and STUDIO_ACCOUNTS. */
+/** The local backend: a Void test app with a fake Outer. */
 const testingBackend = async (): Promise<Backend> => {
   const outer = await startFakeOuter();
   const editorDir = path.join(import.meta.dirname, "..", "..", "..");
@@ -295,12 +337,12 @@ const testingBackend = async (): Promise<Backend> => {
 
   const app = await createTestApp({
     root: editorDir,
-    vars: { OUTER_URL: outer.url, STUDIO_ACCOUNTS: "*" },
+    vars: { OUTER_URL: outer.url, STUDIO_SECRET: LOCAL_SECRET },
   });
 
   let jar: SessionJar = { cookie: "", url: "" };
 
-  /** Sign the fake account in through the worker: the session cookie. */
+  /** Sign the fake account in through the worker: the token cookie. */
   const cookie = async (): Promise<string> => {
     if (jar.url === app.url.href && jar.cookie !== "") {
       return jar.cookie;
@@ -327,55 +369,11 @@ const testingBackend = async (): Promise<Backend> => {
     return session;
   };
 
-  /** Dance an Outer token for the MCP resource, straight from the fake. */
-  const outerToken = async (): Promise<string> => {
-    const verifier = b64url(randomBytes(32));
-    const challenge = b64url(createHash("sha256").update(verifier).digest());
-    const base = app.url.href.replace(/\/+$/u, "");
-    const redirectUri = "http://127.0.0.1:9/unused";
-
-    const approval = await fetch(
-      `${outer.url}/oauth/authorize?${new URLSearchParams({
-        client_id: `${base}/oauth/client.json`,
-        code_challenge: challenge,
-        code_challenge_method: "S256",
-        redirect_uri: redirectUri,
-        resource: `${base}/mcp`,
-        response_type: "code",
-        scope: "studio",
-        state: "proof",
-      })}`,
-      { redirect: "manual" },
-    );
-
-    const code = new URL(approval.headers.get("location") ?? "").searchParams.get("code");
-
-    if (code === null) {
-      throw new Error("the fake Outer approved nothing");
-    }
-
-    const traded = await fetch(`${outer.url}/oauth/token`, {
-      body: new URLSearchParams({
-        code,
-        code_verifier: verifier,
-        grant_type: "authorization_code",
-        redirect_uri: redirectUri,
-      }),
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      method: "POST",
-    });
-
-    if (!traded.ok) {
-      throw new Error(`the token trade answered ${traded.status}`);
-    }
-
-    // SAFETY: non-2xx trades throw above, and both token endpoints answer `{ access_token }` on success.
-    return ((await traded.json()) as { access_token: string }).access_token;
-  };
-
   const urlOf = (): URL => new URL(app.url.href);
 
   return {
+    accountId: "acct-test-1",
+    agentSecret: () => Promise.resolve(LOCAL_SECRET),
     get base(): string {
       return app.url.href.replace(/\/+$/u, "");
     },
@@ -387,7 +385,7 @@ const testingBackend = async (): Promise<Backend> => {
     },
     kill: async (): Promise<void> => {
       // A restart recreates storage, like a fleet reschedule onto an
-      // empty disk: sessions and projects die with the old worker.
+      // empty disk: projects and documents die with the old worker.
       jar = { cookie: "", url: "" };
       await app.reset();
     },
@@ -397,7 +395,6 @@ const testingBackend = async (): Promise<Backend> => {
     get tcpPort(): number {
       return Number(urlOf().port);
     },
-    outerToken,
     remote: false,
     restart: async (): Promise<number> => {
       const down = Date.now();
@@ -433,7 +430,8 @@ const defaultPortOf = (parsed: URL): number => {
 const remoteBackend = (
   target: string,
   sessionCookie: string,
-  token: string,
+  secret: string,
+  accountId: string,
   killCmd: string | undefined,
   startCmd: string | undefined,
   rssCmd: string | undefined,
@@ -495,12 +493,13 @@ const remoteBackend = (
   };
 
   return {
+    accountId,
+    agentSecret: () => Promise.resolve(secret),
     base,
     boot,
     cookie: () => Promise.resolve(sessionCookie),
     done: (): Promise<void> => Promise.resolve(),
     kill,
-    outerToken: () => Promise.resolve(token),
     remote: true,
     restart,
     rssKb,
@@ -513,21 +512,26 @@ const remoteBackend = (
 /**
  * Build the backend from the shared flags. Local runs the Void test app
  * with a fake Outer (no flags needed); --target drives a deployed worker
- * with the session cookie and Outer token to run as.
+ * with the session cookie, agent secret and account id to run as.
  */
 export const resolveBackend = async (flags: BackendFlags): Promise<Backend> => {
   if (flags.target === undefined) {
     return await testingBackend();
   }
 
-  if (flags.sessionCookie === undefined || flags.outerToken === undefined) {
-    throw new Error("--target needs --session-cookie and --outer-token to run as");
+  if (
+    flags.sessionCookie === undefined ||
+    flags.agentSecret === undefined ||
+    flags.accountId === undefined
+  ) {
+    throw new Error("--target needs --session-cookie, --agent-secret and --account-id to run as");
   }
 
   return remoteBackend(
     flags.target,
     flags.sessionCookie,
-    flags.outerToken,
+    flags.agentSecret,
+    flags.accountId,
     flags.killCmd,
     flags.startCmd,
     flags.rssCmd,

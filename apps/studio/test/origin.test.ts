@@ -99,7 +99,6 @@ test("sign-in without an origin fails closed", async () => {
 test("sign-in from plain http serves the configured https origin", async () => {
   const answer = await startSignIn(req("http://localhost:8787/auth/sign-in?next=/"), {
     OUTER_URL: "https://outer.now",
-    STUDIO_ACCOUNTS: "*",
     STUDIO_ORIGIN: "https://studio.outer.now",
   });
 
@@ -109,7 +108,7 @@ test("sign-in from plain http serves the configured https origin", async () => {
 
   expect(location.origin).toBe("https://outer.now");
   expect(location.searchParams.get("redirect_uri")).toBe("https://studio.outer.now/auth/callback");
-  expect(location.searchParams.get("resource")).toBe("https://studio.outer.now/mcp");
+  expect(location.searchParams.get("resource")).toBe("https://studio.outer.now");
 
   const set = answer.headers.getSetCookie().join("\n");
 
