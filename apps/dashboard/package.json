@@ -6,7 +6,6 @@
   "type": "module",
   "scripts": {
     "dev": "vp dev",
-    "build": "vp build",
     "preview": "vp preview",
     "typecheck": "void prepare && tsc --noEmit",
     "lint": "vp lint",
@@ -26,6 +25,7 @@
     "lucide": "catalog:"
   },
   "devDependencies": {
+    "@hono/node-server": "^2.0.0",
     "@ilha/void": "^0.1.10",
     "@stylexjs/unplugin": "0.19.2",
     "typescript": "7.1.2",

@@ -18,7 +18,12 @@ const themeScript = `(function(){try{var root=document.documentElement;var force
 
 export default defineConfig({
   // No Worker: prerendered HTML into `dist/client/`, served by Outer.
+  // `target: "node"` prerenders in a plain Node child process instead of
+  // booting Miniflare/workerd: the dashboard needs no edge runtime at
+  // build time or at runtime. The served output is `dist/client/` either
+  // way; no Node server is deployed.
   output: "static",
+  target: "node",
   head: {
     title: "Console · Outer",
     htmlAttrs: { lang: "en" },
