@@ -9,6 +9,7 @@ import {
   MAX_CONNECTIONS,
   MAX_COORD,
   applyTextEdits,
+  artboardsForFiles,
   checkArtboard,
   checkId,
   checkName,
@@ -547,6 +548,7 @@ export class LiveProject {
 
     const answer = this.applyAgentText(file, old, next);
     this.remember("text", key, args, answer.version);
+    this.noteAgent(artboardsForFiles(this.manifest(), [file])[0] ?? null);
 
     return answer;
   }
@@ -577,6 +579,8 @@ export class LiveProject {
     const update = this.transact(AGENT_ORIGIN, () => {
       textOf(this.doc, file).insert(0, text);
     });
+
+    this.noteAgent(artboardsForFiles(this.manifest(), [file])[0] ?? null);
 
     const answer: AgentAnswer = {
       text: `created ${file} at update ${this.clock}`,
@@ -617,6 +621,7 @@ export class LiveProject {
     };
 
     this.remember("canvas", key, args, answer.version);
+    this.noteAgent(ops[0]?.id ?? null);
 
     return answer;
   }
@@ -651,6 +656,18 @@ export class LiveProject {
       }
     }
 
+    if (this.agentSeen !== null && now - this.agentSeen.at < PRESENCE_TTL_MS) {
+      live.push({
+        connection: "agent",
+        presence: {
+          at: this.agentSeen.at,
+          author: "agent",
+          selection: { artboard: this.agentSeen.artboard },
+          shots: false,
+        },
+      });
+    }
+
     return live;
   }
 
@@ -668,6 +685,16 @@ export class LiveProject {
     this.authors.delete(connection);
 
     return had;
+  }
+
+  /** The artboard the agent last touched, while it edits. */
+  private agentSeen: { artboard: string; at: number } | null = null;
+
+  /** Remember the agent's current artboard; null boards leave no trace. */
+  private noteAgent(artboard: string | null | undefined): void {
+    if (artboard !== null && artboard !== undefined) {
+      this.agentSeen = { artboard, at: Date.now() };
+    }
   }
 
   /** Forget entries no heartbeat refreshed: maps must not grow on dead sockets. */
