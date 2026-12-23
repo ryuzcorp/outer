@@ -1,6 +1,8 @@
 import { defineHandler } from "void";
 
-import { frameHeaders, isArtboardHost } from "../server/artboard.ts";
+import { editorOrigin, frameHeaders, isArtboardHost } from "../server/artboard.ts";
+import type { StudioEnv } from "../server/auth.ts";
+import { unconfigured } from "../server/origin.ts";
 
 /**
  * One artboard frame, on its own hostname. Served only on artboard hosts;
@@ -16,7 +18,15 @@ export const GET = defineHandler((c) => {
     return new Response("Not here.", { status: 404 });
   }
 
-  const headers = frameHeaders(host);
+  // SAFETY: Void types the env as its own bindings object; the var read
+  // from it is a plain string, checked where it is used.
+  const origin = editorOrigin(c.env as StudioEnv, c.req.raw, host);
+
+  if (origin === null) {
+    return unconfigured(c.req.raw);
+  }
+
+  const headers = frameHeaders(origin);
 
   // The script runs after the body exists: it appends its stage on boot,
   // and in the head document.body is still null.

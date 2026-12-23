@@ -5,6 +5,7 @@
  */
 import { expect, test } from "vite-plus/test";
 
+import { editorOrigin } from "../server/artboard.ts";
 import { startSignIn } from "../server/signin.ts";
 import { studioOrigin, unconfigured } from "../server/origin.ts";
 
@@ -114,4 +115,17 @@ test("sign-in from plain http serves the configured https origin", async () => {
 
   expect(set).toMatch(/__Host-studio_login=/u);
   expect(set).toMatch(/Secure/u);
+});
+
+test("only STUDIO_ORIGIN may embed a production artboard", () => {
+  const host = "s01--artboard.outer.now";
+  const request = req(`http://${host}/frame.html`, { "x-forwarded-host": "evil.example" });
+
+  expect(editorOrigin({ STUDIO_ORIGIN: "https://studio.outer.now" }, request, host)).toBe(
+    "https://studio.outer.now",
+  );
+  expect(editorOrigin({}, request, host)).toBeNull();
+
+  const local = "s01--artboard.localhost:5250";
+  expect(editorOrigin({}, req(`http://${local}/frame.html`), local)).toBe("http://localhost:5250");
 });

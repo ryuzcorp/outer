@@ -23,6 +23,9 @@
 // export path, which the server build never touches.
 import { FRAME_POLICY_DIRECTIVES, parseArtboardHost, poolOrigins } from "areia/stage/artboard-host";
 
+import type { StudioEnv } from "./auth.ts";
+import { studioOrigin } from "./origin.ts";
+
 /** Bases a frame hostname may live under: plain localhost, or the apex. */
 export const artboardBases = (): string[] => {
   const apex = process.env["ARTBOARD_APEX"] ?? "outer.now";
@@ -41,13 +44,12 @@ export const isArtboardHost = (host: string): boolean =>
   parseArtboardHost(host, artboardBases()) !== null;
 
 /**
- * The editor origin allowed to embed the frame. Development derives it
+ * The editor origin allowed to embed the frame. On localhost it follows
  * from the frame's own Host header (same server, same port, plain
- * hostname); production serves the editor from OUTER_EDITOR_ORIGIN and
- * frames from the artboard apex. A production build without the setting
- * fails closed with a clear error instead of guessing an origin.
+ * hostname); anywhere else it is `STUDIO_ORIGIN`, or null when that is
+ * missing or invalid.
  */
-export const editorOrigin = (host: string): string => {
+export const editorOrigin = (env: StudioEnv, req: Request, host: string): string | null => {
   const [rawHostname, port] = host.split(":");
   const hostname = (rawHostname ?? "").toLowerCase();
 
@@ -55,22 +57,11 @@ export const editorOrigin = (host: string): string => {
     return `http://localhost:${port ?? "80"}`;
   }
 
-  const configured = process.env["OUTER_EDITOR_ORIGIN"];
-
-  if (!configured) {
-    throw new Error(
-      "OUTER_EDITOR_ORIGIN is not set: refusing to guess the editor origin " +
-        "outside localhost. Set it to the editor's origin.",
-    );
-  }
-
-  return configured;
+  return studioOrigin(env, req);
 };
 
 /** Real headers for the frame page: the frame policy, as headers. */
-export const frameHeaders = (host: string): Headers => {
-  const origin = editorOrigin(host);
-
+export const frameHeaders = (origin: string): Headers => {
   const policy = [...FRAME_POLICY_DIRECTIVES, `frame-ancestors ${origin}`].join("; ");
 
   return new Headers({
