@@ -8,10 +8,17 @@
         "migrations_dir": "db/migrations"
       }
     ],
-    "name": "areia-editor"
+    "name": "outer-studio"
   },
   "resolved": {
-    "name": "areia-editor",
+    "d1_databases": [
+      {
+        "binding": "DB",
+        "database_name": "studio",
+        "migrations_dir": "db/migrations"
+      }
+    ],
+    "name": "outer-studio",
     "durable_objects": {
       "bindings": [
         {
@@ -25,14 +32,7 @@
         "tag": "void-ws-v1",
         "new_sqlite_classes": ["StudioLiveProjectWs"]
       }
-    ],
-    "d1_databases": [
-      {
-        "binding": "DB",
-        "database_name": "studio",
-        "migrations_dir": "db/migrations"
-      }
     ]
   },
-  "text": "{\n  \"name\": \"areia-editor\",\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"StudioLiveProjectWs\",\n        \"class_name\": \"StudioLiveProjectWs\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-ws-v1\",\n      \"new_sqlite_classes\": [\n        \"StudioLiveProjectWs\"\n      ]\n    }\n  ],\n  \"d1_databases\": [\n    {\n      \"binding\": \"DB\",\n      \"database_name\": \"studio\",\n      \"migrations_dir\": \"db/migrations\"\n    }\n  ]\n}\n"
+  "text": "{\n  \"d1_databases\": [\n    {\n      \"binding\": \"DB\",\n      \"database_name\": \"studio\",\n      \"migrations_dir\": \"db/migrations\"\n    }\n  ],\n  \"name\": \"outer-studio\",\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"StudioLiveProjectWs\",\n        \"class_name\": \"StudioLiveProjectWs\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-ws-v1\",\n      \"new_sqlite_classes\": [\n        \"StudioLiveProjectWs\"\n      ]\n    }\n  ]\n}\n"
 }

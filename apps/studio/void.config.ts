@@ -12,7 +12,7 @@ export default defineConfig({
         migrations_dir: "db/migrations",
       },
     ],
-    name: "areia-editor",
+    name: "outer-studio",
   },
   head: {
     htmlAttrs: { lang: "en" },
