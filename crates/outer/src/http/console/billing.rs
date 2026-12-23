@@ -2039,7 +2039,7 @@ mod tests {
         let fake = FakeStripe::start().await;
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_user(&pool).await;
-        let session = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (session, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let cookie = format!("__Host-outer_sid={session}");
         let post_checkout = |body: &str| {
             Request::post("/api/console/billing/checkout")
@@ -2205,7 +2205,7 @@ mod tests {
         let fake = FakeStripe::start().await;
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/billing/checkout")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")
@@ -2348,7 +2348,7 @@ mod tests {
         let fake = FakeStripe::start().await;
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_user(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         seed_banned(&pool).await;
         let req = Request::post("/api/console/billing/checkout")
             .header("content-type", "application/json")
@@ -2398,7 +2398,7 @@ mod tests {
         let fake = FakeStripe::start().await;
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_user(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         seed_banned(&pool).await;
         let req = Request::post("/api/console/billing/portal")
             .header("content-type", "application/json")
@@ -2423,7 +2423,7 @@ mod tests {
         let fake = FakeStripe::start().await;
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/account/delete")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")
@@ -2461,7 +2461,7 @@ mod tests {
         fake.set_fail_delete(true);
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/account/delete")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")
@@ -2500,7 +2500,7 @@ mod tests {
         fake.set_missing_delete(true);
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/account/delete")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")
@@ -2534,7 +2534,7 @@ mod tests {
         })]);
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/account/delete")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")
@@ -2582,7 +2582,7 @@ mod tests {
         ]);
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/account/delete")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")
@@ -2625,7 +2625,7 @@ mod tests {
         fake.set_fail_delete_for("sub_2");
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/account/delete")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")
@@ -2662,7 +2662,7 @@ mod tests {
         fake.set_fail_list(true);
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_pro_subscription(&pool).await;
-        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let (id, _) = crate::auth::create_session(&pool, "a1").await.unwrap();
         let req = Request::post("/api/console/account/delete")
             .header("content-type", "application/json")
             .header("sec-fetch-site", "same-origin")

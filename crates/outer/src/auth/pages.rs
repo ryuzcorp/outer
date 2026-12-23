@@ -225,6 +225,20 @@ pub fn error_page(title: &str, message: &str) -> Markup {
     )
 }
 
+/// Studio's closed door: the account is signed in to Outer (the response
+/// still sets the session cookie) but may not use Studio yet. It links the
+/// console, so the page is no dead end.
+pub fn studio_closed_page() -> Markup {
+    layout(
+        "Studio is not open yet",
+        html! {
+            p role="alert" style="color:#a00;" { "Studio is not open for this account yet." }
+            p { a href="/console" { "Continue to the console" } }
+            p { a href="/" { "Back to Outer" } }
+        },
+    )
+}
+
 /// The retry-aware form of [`friendly_error`]: a lockout
 /// (`too_many_attempts` carrying a backoff) names its wait in the same
 /// `user_message` style as the auth module (`Too many attempts. Try again

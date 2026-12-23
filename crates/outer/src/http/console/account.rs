@@ -872,7 +872,7 @@ mod tests {
     }
 
     async fn session_cookie(pool: &SqlitePool, account_id: &str) -> String {
-        let id = crate::auth::create_session(pool, account_id).await.unwrap();
+        let (id, _) = crate::auth::create_session(pool, account_id).await.unwrap();
         format!("{}={id}", crate::auth::SESSION_COOKIE)
     }
 

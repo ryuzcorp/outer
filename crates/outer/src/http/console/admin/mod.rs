@@ -744,7 +744,7 @@ mod tests {
     }
 
     async fn login(pool: &SqlitePool, email: &str) -> String {
-        let id = crate::auth::create_session(pool, &format!("acct-{email}"))
+        let (id, _) = crate::auth::create_session(pool, &format!("acct-{email}"))
             .await
             .unwrap();
         format!("__Host-outer_sid={id}")

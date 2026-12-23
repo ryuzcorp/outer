@@ -440,13 +440,13 @@ mod tests {
             .await
             .unwrap();
         }
-        let admin = create_session(&pool, "acct-owner@example.com")
+        let (admin, _) = create_session(&pool, "acct-owner@example.com")
             .await
             .unwrap();
-        let stranger = create_session(&pool, "acct-bruno@example.com")
+        let (stranger, _) = create_session(&pool, "acct-bruno@example.com")
             .await
             .unwrap();
-        let ana = create_session(&pool, "acct-ana@example.com").await.unwrap();
+        let (ana, _) = create_session(&pool, "acct-ana@example.com").await.unwrap();
         (
             app,
             pool,

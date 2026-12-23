@@ -1311,14 +1311,20 @@ pub const SESSION_COOKIE: &str = "__Host-outer_sid";
 pub const ADMIN_STEP_UP_MS: i64 = 15 * 60 * 1000;
 pub const SESSION_TTL_MS: i64 = 30 * 86_400_000;
 
-pub async fn create_session(pool: &SqlitePool, account_id: &str) -> anyhow::Result<String> {
+/// Mint a web session: the presented id plus the `session` row's id (the
+/// OAuth code and token bindings reference the row).
+pub async fn create_session(
+    pool: &SqlitePool,
+    account_id: &str,
+) -> anyhow::Result<(String, String)> {
     let now = now_ms();
     let (id, hash) = tokens::new_session_id();
+    let row_id = tokens::new_id();
     sqlx::query(
         "INSERT INTO session (id, token, userId, expiresAt, createdAt, updatedAt) \
          VALUES (?, ?, ?, ?, ?, ?)",
     )
-    .bind(tokens::new_id())
+    .bind(&row_id)
     .bind(&hash)
     .bind(account_id)
     .bind(now + SESSION_TTL_MS)
@@ -1326,17 +1332,20 @@ pub async fn create_session(pool: &SqlitePool, account_id: &str) -> anyhow::Resu
     .bind(now)
     .execute(pool)
     .await?;
-    Ok(id)
+    Ok((id, row_id))
 }
 
-pub async fn account_from_session(
+/// The live web session behind a presented session id: the account plus
+/// the session row's id and expiry. `None` for an unknown or expired
+/// session, or a banned or deleted account.
+pub async fn account_session(
     pool: &SqlitePool,
     session_id: &str,
-) -> anyhow::Result<Option<AccountRow>> {
+) -> anyhow::Result<Option<(AccountRow, String, i64)>> {
     let now = now_ms();
     let hash = tokens::sha256_hex(session_id.trim());
-    let row: Option<(String, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT u.id, u.email, u.termsVersion, u.banned FROM session s \
+    let row: Option<(String, String, Option<String>, i64, String, i64)> = sqlx::query_as(
+        "SELECT u.id, u.email, u.termsVersion, u.banned, s.id, s.expiresAt FROM session s \
          JOIN user u ON u.id = s.userId \
          WHERE s.token = ? AND s.expiresAt > ? AND u.banned = 0",
     )
@@ -1344,12 +1353,29 @@ pub async fn account_from_session(
     .bind(now)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(id, email, terms_version, banned)| AccountRow {
-        id,
-        email,
-        terms_version,
-        banned: banned != 0,
-    }))
+    Ok(row.map(
+        |(id, email, terms_version, banned, session_row, expires_at)| {
+            (
+                AccountRow {
+                    id,
+                    email,
+                    terms_version,
+                    banned: banned != 0,
+                },
+                session_row,
+                expires_at,
+            )
+        },
+    ))
+}
+
+pub async fn account_from_session(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> anyhow::Result<Option<AccountRow>> {
+    Ok(account_session(pool, session_id)
+        .await?
+        .map(|(account, _, _)| account))
 }
 /// When the presented session was created (`session.createdAt`), if it is
 /// still live. The admin step-up check uses this as the last re-verification

@@ -225,7 +225,7 @@ mod tests {
     ) -> String {
         let (account_id, _) =
             sign_in_and_accept_terms(pool, config, codes, "ana@example.com").await;
-        let session = crate::auth::create_session(pool, &account_id)
+        let (session, _) = crate::auth::create_session(pool, &account_id)
             .await
             .unwrap();
         format!("__Host-outer_sid={session}")

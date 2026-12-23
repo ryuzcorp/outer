@@ -4325,7 +4325,7 @@ async fn studio_closed_account_gets_403_never_a_code() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let code = captured(&closed.codes, "zon@example.com");
-    let (status, _, body) = send(
+    let (status, headers, body) = send(
         &closed.app,
         post_form(
             "/oauth/authorize",
@@ -4341,6 +4341,17 @@ async fn studio_closed_account_gets_403_never_a_code() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("Studio is not open yet"), "{body}");
+    assert!(
+        body.contains("/console"),
+        "the closed door links the console, no dead end: {body}"
+    );
+    assert!(
+        headers.get_all("set-cookie").iter().any(|value| value
+            .to_str()
+            .unwrap_or("")
+            .starts_with("__Host-outer_sid=")),
+        "the closed door still signs in to Outer: {headers:?}"
+    );
     assert!(
         !body.contains("Terms"),
         "no terms for a closed account: {body}"
@@ -4488,6 +4499,139 @@ async fn studio_session_must_be_alive_at_the_exchange() {
     assert_eq!(body["error"], "invalid_grant");
 }
 
+/// A forged first-party decision mints nothing: no consent page ever posts
+/// one, so it is refused as an expired sign-in.
+#[tokio::test]
+async fn studio_forged_decision_mints_no_code() {
+    let flow = studio_flow().await;
+    let (status, _, body) = send(&flow.app, get(&fp_authorize_url("forged"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
+    let (status, _, _) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", "ana@example.com"),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = captured(&flow.codes, "ana@example.com");
+    let (status, _, terms) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "code"),
+                ("email", "ana@example.com"),
+                ("code", &code),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{terms}");
+    assert!(terms.contains("Terms"), "fresh account owes terms: {terms}");
+    // The terms page is showing, not consent: forging the decision must
+    // not mint a code.
+    let (status, _, body) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "decision"),
+                ("allow", "yes"),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (code_hash,): (Option<String>,) =
+        sqlx::query_as("SELECT code_hash FROM oauth_request WHERE id = ?")
+            .bind(&request_id)
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    assert!(code_hash.is_none(), "a forged decision mints no code");
+}
+
+/// The ordinary decision has the same hole: it is only shown after the
+/// terms step, but a forged decision can arrive first. The code waits for
+/// accepted terms, read from the database.
+#[tokio::test]
+async fn forged_decision_before_terms_shows_terms_not_a_code() {
+    let flow = flow().await;
+    let redirect_uri = "https://app.example/cb";
+    let client_id = dcr_client(&flow.app, redirect_uri).await;
+    let (status, _, body) = send(&flow.app, get(&authorize_url(&client_id, redirect_uri))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
+    let (status, _, _) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", "ana@example.com"),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = captured(&flow.codes, "ana@example.com");
+    let (status, _, terms) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "code"),
+                ("email", "ana@example.com"),
+                ("code", &code),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{terms}");
+    assert!(terms.contains("Terms"), "fresh account owes terms: {terms}");
+    let (status, _, body) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "decision"),
+                ("allow", "yes"),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Terms"), "the code waits for terms: {body}");
+    assert!(!body.contains(">Allow<"), "no consent yet: {body}");
+    let (code_hash,): (Option<String>,) =
+        sqlx::query_as("SELECT code_hash FROM oauth_request WHERE id = ?")
+            .bind(&request_id)
+            .fetch_one(&flow.state.pool)
+            .await
+            .unwrap();
+    assert!(code_hash.is_none(), "a forged decision mints no code");
+}
+
 #[tokio::test]
 async fn studio_token_dies_with_its_session() {
     let flow = studio_flow().await;
@@ -4533,7 +4677,7 @@ async fn studio_token_dies_with_its_session() {
             .fetch_one(&flow.state.pool)
             .await
             .unwrap();
-    let raw_current = auth::create_session(&flow.state.pool, &account_id)
+    let (raw_current, _) = auth::create_session(&flow.state.pool, &account_id)
         .await
         .unwrap();
     crate::accounts::sign_out_others(
@@ -4595,7 +4739,7 @@ async fn studio_revoke_ends_the_session() {
             .fetch_one(&flow.state.pool)
             .await
             .unwrap();
-    let raw_other = auth::create_session(&flow.state.pool, &account_id)
+    let (raw_other, _) = auth::create_session(&flow.state.pool, &account_id)
         .await
         .unwrap();
 

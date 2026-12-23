@@ -454,22 +454,6 @@ fn normalize_scope(raw: Option<&str>, studio_allowed: bool) -> Option<String> {
     Some(scopes.join(" "))
 }
 
-/// Studio's first-party sign-in, decided in exactly one place: the request
-/// is Studio's own client id with its callback, scope exactly `studio`
-/// (already normalized) and the Studio origin as resource. The client id is
-/// known from config and never fetched, so this must run before any CIMD
-/// lookup. The same client id with the publish callback is Studio's
-/// publish connection and stays an ordinary third-party flow.
-fn first_party(
-    config: &AuthConfig,
-    client_id: &str,
-    redirect_uri: &str,
-    scope: &str,
-    resource: Option<&str>,
-) -> bool {
-    config.is_first_party(client_id, redirect_uri, scope, resource)
-}
-
 /// The sign-in pages need a client label; the first-party client has no
 /// fetched document, so it is labeled from config. It is shown as Studio,
 /// never as an unverified third party.
@@ -488,41 +472,117 @@ fn first_party_client(studio: &crate::config::StudioConfig) -> cimd::ClientDoc {
 }
 
 /// Studio's closed door: an account outside `OUTER_STUDIO_ACCOUNTS` gets
-/// this 403 and never a code, on every path that could issue one.
-fn studio_closed() -> Response {
-    html(
-        StatusCode::FORBIDDEN,
-        pages::error_page(
-            "Studio is not open yet",
-            "Studio is not open for this account yet.",
-        ),
-        None,
-    )
+/// this 403 and never a code, on every path that could issue one. The
+/// person is signed in to Outer, so the fresh session cookie still goes
+/// out with it.
+fn studio_closed(cookie: Option<String>) -> Response {
+    html(StatusCode::FORBIDDEN, pages::studio_closed_page(), cookie)
 }
 
-/// The row id of a live web session: the presented session id names it by
-/// hash, and it must not have expired. `None` for an unknown or expired
-/// session (signed out, expired, pruned, or its account deleted).
-async fn live_session_row(pool: &SqlitePool, session_id: &str) -> Option<(String, String)> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT id, userId FROM session WHERE token = ? AND expiresAt > ?")
-            .bind(super::session_hash(session_id))
-            .bind(now_ms())
+/// Whether the account accepted the current terms, read from the database
+/// (the verify-time flag may predate a version bump, and a forged decision
+/// carries no flag at all).
+async fn terms_accepted(pool: &SqlitePool, config: &AuthConfig, account_id: &str) -> bool {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT termsVersion FROM user WHERE id = ?")
+            .bind(account_id)
             .fetch_optional(pool)
             .await
             .unwrap_or(None);
-    row
+    row.is_some_and(|(version,)| version.as_deref() == Some(config.terms_version.as_str()))
+}
+
+/// Signed in just now: mint the web session, bind the account (and, for
+/// first-party, the session row) to the pending request, and continue.
+/// The one function both the `code` and `password` steps call after a
+/// successful sign-in: the closed door (with the session cookie — the
+/// person is signed in to Outer), the terms page when owed, the consent
+/// page, or straight to the client for first-party.
+async fn signed_in(
+    state: &AuthState,
+    pending: &PendingRequest,
+    client: &cimd::ClientDoc,
+    account_id: &str,
+    terms_ok: bool,
+    fp: bool,
+    now: i64,
+) -> Response {
+    let error = |message: &str| {
+        html(
+            StatusCode::BAD_REQUEST,
+            pages::error_page("Sign in failed", message),
+            None,
+        )
+    };
+    let Ok((raw_session, session_row)) = super::create_session(&state.pool, account_id).await
+    else {
+        return error("sign-in is unavailable right now");
+    };
+    let cookie = super::set_session_cookie(&raw_session);
+    let bind: Option<&str> = if fp { Some(&session_row) } else { None };
+    sqlx::query("UPDATE oauth_request SET userId = ?, sessionId = ? WHERE id = ?")
+        .bind(account_id)
+        .bind(bind)
+        .bind(&pending.id)
+        .execute(&state.pool)
+        .await
+        .ok();
+    if fp {
+        if !state.config.studio_allowed(account_id) {
+            return studio_closed(Some(cookie));
+        }
+        if !terms_ok {
+            return html(
+                StatusCode::OK,
+                pages::terms_page(
+                    &state.config.terms_version,
+                    &pending.id,
+                    &pending.csrf,
+                    None,
+                ),
+                Some(cookie),
+            );
+        }
+        return first_party_issue(
+            state,
+            pending,
+            account_id,
+            Some(&session_row),
+            Some(cookie),
+            now,
+        )
+        .await;
+    }
+    if !terms_ok {
+        return html(
+            StatusCode::OK,
+            pages::terms_page(
+                &state.config.terms_version,
+                &pending.id,
+                &pending.csrf,
+                None,
+            ),
+            Some(cookie),
+        );
+    }
+    form_redirect(
+        pages::consent_page(client, &pending.scope, &pending.id, &pending.csrf),
+        &pending.redirect_uri,
+        Some(cookie),
+    )
 }
 
 /// Mint the authorization code on a pending request and hand the browser
 /// to the client, answering a form POST with the same `<meta refresh>`
 /// page the consent decision uses (a 302 answer to a form POST gets stuck
 /// on `form-action`; see `form_redirect`). The one function every POST
-/// path that reaches the client goes through, so the allowlist check and
-/// the session binding cannot be forgotten on one of them. `bind` carries
-/// the approving web session's row id when the caller just proved it live
-/// (`code`/`password` mint a fresh one); otherwise the row's own binding
-/// stands, and the exchange re-checks it is still alive.
+/// path that reaches the client goes through, so the allowlist check, the
+/// terms check and the session binding cannot be forgotten on one of
+/// them. `bind` carries the approving web session's row id when the caller
+/// just proved it live (`code`/`password` mint a fresh one); otherwise the
+/// row's own binding stands, and the exchange re-checks it is still alive.
+/// Terms are read from the database, never trusted from the caller: no
+/// path can skip them.
 async fn first_party_issue(
     state: &AuthState,
     pending: &PendingRequest,
@@ -539,7 +599,19 @@ async fn first_party_issue(
         )
     };
     if !state.config.studio_allowed(account_id) {
-        return studio_closed();
+        return studio_closed(cookie.clone());
+    }
+    if !terms_accepted(&state.pool, &state.config, account_id).await {
+        return html(
+            StatusCode::OK,
+            pages::terms_page(
+                &state.config.terms_version,
+                &pending.id,
+                &pending.csrf,
+                None,
+            ),
+            cookie,
+        );
     }
     let session_row = bind
         .map(str::to_string)
@@ -724,13 +796,12 @@ async fn authorize_get(
     // resource `studio` that is not exactly that sign-in is refused. The
     // publish callback (same id, `/outer/callback`, MCP scope) is not this
     // sign-in and flows on as an ordinary third-party client below.
-    let fp = first_party(
-        &state.config,
-        client_id,
-        redirect_uri,
-        &scope,
-        resource.as_deref(),
-    );
+    // Decided here, before any CIMD fetch: the client id is known from
+    // config and never fetched. Anything else mentioning scope or resource
+    // `studio` is refused below.
+    let fp = state
+        .config
+        .is_first_party(client_id, redirect_uri, &scope, resource.as_deref());
     if !fp {
         let studio_mentioned = scope.split(' ').any(|part| part == "studio")
             || state.config.is_studio_resource(resource.as_deref());
@@ -806,32 +877,19 @@ async fn authorize_get(
         if fp {
             // First-party: a live session plus accepted terms goes 302
             // straight to the callback with the code — no page, no consent.
-            let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-                "SELECT s.id, u.id, u.email, u.termsVersion FROM session s \
-                 JOIN user u ON u.id = s.userId \
-                 WHERE s.token = ? AND s.expiresAt > ? AND u.banned = 0",
-            )
-            .bind(super::session_hash(&session_id))
-            .bind(now)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
-            if let Some((session_row, account_id, email, terms_version)) = row {
+            let row = super::account_session(&state.pool, &session_id)
+                .await
+                .unwrap_or(None);
+            if let Some((account, session_row, _)) = row {
                 sqlx::query("UPDATE oauth_request SET userId = ?, sessionId = ? WHERE id = ?")
-                    .bind(&account_id)
+                    .bind(&account.id)
                     .bind(&session_row)
                     .bind(&id)
                     .execute(&state.pool)
                     .await
                     .ok();
-                let account = super::AccountRow {
-                    id: account_id,
-                    email,
-                    terms_version,
-                    banned: false,
-                };
                 if !state.config.studio_allowed(&account.id) {
-                    return studio_closed();
+                    return studio_closed(None);
                 }
                 if !account.terms_accepted(&state.config) {
                     return html(
@@ -931,8 +989,7 @@ async fn authorize_post(
     }
     // The pending row re-states the authorize request, so the first-party
     // decision is recomputed from it — again before any CIMD fetch.
-    let fp = first_party(
-        &state.config,
+    let fp = state.config.is_first_party(
         &pending.client_id,
         &pending.redirect_uri,
         &pending.scope,
@@ -1023,78 +1080,7 @@ async fn authorize_post(
             .await
             {
                 Ok((account_id, terms_ok)) => {
-                    if fp {
-                        // First-party: bind the fresh session now and go
-                        // straight to the callback — no consent page.
-                        let Some(raw_session) =
-                            super::create_session(&state.pool, &account_id).await.ok()
-                        else {
-                            return error("sign-in is unavailable right now");
-                        };
-                        let cookie = super::set_session_cookie(&raw_session);
-                        let row = live_session_row(&state.pool, &raw_session).await;
-                        let bind = row.as_ref().map(|(row_id, _)| row_id.clone());
-                        sqlx::query(
-                            "UPDATE oauth_request SET userId = ?, sessionId = ? WHERE id = ?",
-                        )
-                        .bind(&account_id)
-                        .bind(&bind)
-                        .bind(&pending.id)
-                        .execute(&state.pool)
-                        .await
-                        .ok();
-                        if !state.config.studio_allowed(&account_id) {
-                            return studio_closed();
-                        }
-                        if !terms_ok {
-                            return html(
-                                StatusCode::OK,
-                                pages::terms_page(
-                                    &state.config.terms_version,
-                                    &pending.id,
-                                    &pending.csrf,
-                                    None,
-                                ),
-                                Some(cookie),
-                            );
-                        }
-                        return first_party_issue(
-                            &state,
-                            &pending,
-                            &account_id,
-                            bind.as_deref(),
-                            Some(cookie),
-                            now,
-                        )
-                        .await;
-                    }
-                    sqlx::query("UPDATE oauth_request SET userId = ? WHERE id = ?")
-                        .bind(&account_id)
-                        .bind(&pending.id)
-                        .execute(&state.pool)
-                        .await
-                        .ok();
-                    let session = super::create_session(&state.pool, &account_id)
-                        .await
-                        .ok()
-                        .map(|id| super::set_session_cookie(&id));
-                    if !terms_ok {
-                        return html(
-                            StatusCode::OK,
-                            pages::terms_page(
-                                &state.config.terms_version,
-                                &pending.id,
-                                &pending.csrf,
-                                None,
-                            ),
-                            session,
-                        );
-                    }
-                    form_redirect(
-                        pages::consent_page(&client, &pending.scope, &pending.id, &pending.csrf),
-                        &pending.redirect_uri,
-                        session,
-                    )
+                    signed_in(&state, &pending, &client, &account_id, terms_ok, fp, now).await
                 }
                 Err(err) => {
                     // Same 429 + `Retry-After` backoff as the email step for
@@ -1140,78 +1126,7 @@ async fn authorize_post(
             .await
             {
                 Ok((account_id, terms_ok)) => {
-                    if fp {
-                        // First-party: bind the fresh session now and go
-                        // straight to the callback — no consent page.
-                        let Some(raw_session) =
-                            super::create_session(&state.pool, &account_id).await.ok()
-                        else {
-                            return error("sign-in is unavailable right now");
-                        };
-                        let cookie = super::set_session_cookie(&raw_session);
-                        let row = live_session_row(&state.pool, &raw_session).await;
-                        let bind = row.as_ref().map(|(row_id, _)| row_id.clone());
-                        sqlx::query(
-                            "UPDATE oauth_request SET userId = ?, sessionId = ? WHERE id = ?",
-                        )
-                        .bind(&account_id)
-                        .bind(&bind)
-                        .bind(&pending.id)
-                        .execute(&state.pool)
-                        .await
-                        .ok();
-                        if !state.config.studio_allowed(&account_id) {
-                            return studio_closed();
-                        }
-                        if !terms_ok {
-                            return html(
-                                StatusCode::OK,
-                                pages::terms_page(
-                                    &state.config.terms_version,
-                                    &pending.id,
-                                    &pending.csrf,
-                                    None,
-                                ),
-                                Some(cookie),
-                            );
-                        }
-                        return first_party_issue(
-                            &state,
-                            &pending,
-                            &account_id,
-                            bind.as_deref(),
-                            Some(cookie),
-                            now,
-                        )
-                        .await;
-                    }
-                    sqlx::query("UPDATE oauth_request SET userId = ? WHERE id = ?")
-                        .bind(&account_id)
-                        .bind(&pending.id)
-                        .execute(&state.pool)
-                        .await
-                        .ok();
-                    let session = super::create_session(&state.pool, &account_id)
-                        .await
-                        .ok()
-                        .map(|id| super::set_session_cookie(&id));
-                    if !terms_ok {
-                        return html(
-                            StatusCode::OK,
-                            pages::terms_page(
-                                &state.config.terms_version,
-                                &pending.id,
-                                &pending.csrf,
-                                None,
-                            ),
-                            session,
-                        );
-                    }
-                    form_redirect(
-                        pages::consent_page(&client, &pending.scope, &pending.id, &pending.csrf),
-                        &pending.redirect_uri,
-                        session,
-                    )
+                    signed_in(&state, &pending, &client, &account_id, terms_ok, fp, now).await
                 }
                 Err(err) => {
                     let status = if err.code == "rate_limited" {
@@ -1272,22 +1187,29 @@ async fn authorize_post(
                 return error("sign in with email first");
             }
             if fp {
-                // No consent page is ever shown for first-party, so this
-                // only answers a forged or replayed decision: same
-                // allowlist, same issuance, same session check as every
-                // other path to the client.
-                if form.get("allow").map(String::as_str) != Some("yes") {
-                    return redirect(
-                        &pending.redirect_uri,
-                        &[("error", "access_denied")],
-                        pending.state.as_deref(),
-                        &state.config.issuer,
-                    );
-                }
-                let account_id = pending.account_id.clone().expect("checked above");
-                return first_party_issue(&state, &pending, &account_id, None, None, now).await;
+                // No page of ours ever posts a first-party decision: the
+                // consent step is skipped, so this is forged or replayed.
+                // Refuse it — answering would let someone skip the terms
+                // step and mint a code for any bound account.
+                return error("this sign-in expired, start over from the app");
             }
             if form.get("allow").map(String::as_str) == Some("yes") {
+                // The consent page only shows after the terms step, but a
+                // forged decision can arrive first: the code waits for
+                // accepted terms, read from the database.
+                let account_id = pending.account_id.clone().expect("checked above");
+                if !terms_accepted(&state.pool, &state.config, &account_id).await {
+                    return html(
+                        StatusCode::OK,
+                        pages::terms_page(
+                            &state.config.terms_version,
+                            &pending.id,
+                            &pending.csrf,
+                            None,
+                        ),
+                        None,
+                    );
+                }
                 let (code, code_hash) = tokens::new_auth_code();
                 sqlx::query("UPDATE oauth_request SET code_hash = ?, expires_at = ? WHERE id = ?")
                     .bind(&code_hash)

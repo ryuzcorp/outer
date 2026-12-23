@@ -367,10 +367,10 @@ mod tests {
             crate::platform::noite_stub::lookup(mcp.noite.as_ref().expect("test stub").api_base())
                 .expect("test stub");
         stub.seed_deploy("h-groceries", &c1, "serving").await;
-        let admin = create_session(&pool, "acct-owner@example.com")
+        let (admin, _) = create_session(&pool, "acct-owner@example.com")
             .await
             .unwrap();
-        let stranger = create_session(&pool, "acct-bruno@example.com")
+        let (stranger, _) = create_session(&pool, "acct-bruno@example.com")
             .await
             .unwrap();
         (
