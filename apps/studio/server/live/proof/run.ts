@@ -10,15 +10,14 @@ import { Schema } from "effect";
 import { chromium } from "playwright";
 import type { Page } from "playwright";
 
-import { readProjectContent } from "../mcp.ts";
-import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
-import type { Backend } from "./backend.ts";
+import { authedSocket, backendFlags, makeAgentCall, resolveBackend } from "./backend.ts";
+import type { AgentCall, Backend } from "./backend.ts";
 import type { ProofWindowLive } from "./live-window.ts";
 
 /**
  * The proof run, against the real worker (`vp build` + `vp preview`):
- * one headless Chromium page appends a marker every 50 ms while a real MCP
- * client edits another artboard and the same file elsewhere. In the middle
+ * one headless Chromium page appends a marker every 50 ms while an agent
+ * over POST /agent edits another artboard and the same file elsewhere. In the middle
  * the server process is killed with SIGKILL and the page reloads once.
  * Afterwards every copy must hold the same document, every person marker
  * must be present once in order, and every agent chain tip must be there.
@@ -65,62 +64,22 @@ const quantile = (sorted: number[], q: number): number =>
 const canonical = (files: Record<string, string>): string =>
   JSON.stringify(Object.entries(files).toSorted(([a], [b]) => (a < b ? -1 : 1)));
 
-const McpText = Schema.Struct({
-  result: Schema.Struct({
-    content: Schema.Array(Schema.Struct({ text: Schema.String, type: Schema.String })),
-  }),
+const ProvisionedId = Schema.Struct({ id: Schema.String });
+
+const decodeId = Schema.decodeUnknownSync(ProvisionedId);
+
+const AgentShot = Schema.Struct({
+  missing: Schema.Array(Schema.String),
+  png: Schema.String,
 });
 
-const McpId = Schema.Struct({ id: Schema.String });
+const decodeShot = Schema.decodeUnknownSync(AgentShot);
 
-const McpSource = Schema.Struct({
-  source: Schema.String,
-  version: Schema.Number,
+const AgentCanvas = Schema.Struct({
+  artboards: Schema.Array(Schema.Struct({ file: Schema.String, id: Schema.String })),
 });
 
-const McpShot = Schema.Struct({
-  result: Schema.Struct({
-    content: Schema.Tuple([
-      Schema.Struct({ text: Schema.String, type: Schema.String }),
-      Schema.Struct({
-        data: Schema.String,
-        mimeType: Schema.String,
-        type: Schema.Literal("image"),
-      }),
-    ]),
-  }),
-});
-
-const decodeText = Schema.decodeUnknownSync(McpText);
-const decodeId = Schema.decodeUnknownSync(McpId);
-const decodeSource = Schema.decodeUnknownSync(McpSource);
-const decodeShot = Schema.decodeUnknownSync(McpShot);
-
-const resultText = (answer: { status: number; json: unknown }): string => {
-  try {
-    const [first] = decodeText(answer.json).result.content;
-
-    if (first === undefined) {
-      throw new Error("empty content");
-    }
-
-    return first.text;
-  } catch {
-    throw new Error(`the MCP answer has no text: HTTP ${answer.status}`);
-  }
-};
-
-/** Project JSON inside a tool answer: the block, not the guidance. */
-// SAFETY: Schema decoders below validate the shape; the cast only names the
-// JSON value the parser guarantees.
-const projectJson = (answer: string): JsonValue =>
-  JSON.parse(readProjectContent(answer)) as JsonValue;
-
-const versionOf = (text: string): number => {
-  const match = /update (?<version>\d+)/u.exec(text);
-
-  return match?.groups?.version === undefined ? -1 : Number(match.groups.version);
-};
+const decodeCanvas = Schema.decodeUnknownSync(AgentCanvas);
 
 interface ProofBuild {
   readonly driverBundle: string;
@@ -158,50 +117,86 @@ const buildProof = async (): Promise<ProofBuild> => {
   return { driverBundle, scratch };
 };
 
-interface RpcTools {
-  readonly rpc: (method: string, params: JsonValue) => Promise<{ status: number; json: unknown }>;
-  readonly tool: (name: string, toolArgs: Record<string, JsonValue>) => Promise<string>;
+/** One translated call: applied JSON, or the refusal the agent can act on. */
+type ToolResult = { readonly applied: string } | { readonly refused: string };
+
+interface AgentTools {
+  readonly call: AgentCall;
+  readonly tool: (name: string, toolArgs: Record<string, JsonValue>) => Promise<ToolResult>;
 }
 
-/** The MCP client the proof drives: JSON-RPC over HTTP, like an agent. */
-const makeRpc = (base: string, token: string, project: string): RpcTools => {
-  let rpcId = 0;
+let toolKeys = 0;
 
-  const rpc = async (
-    method: string,
-    params: JsonValue,
-  ): Promise<{ status: number; json: unknown }> => {
-    const response = await fetch(`${base}/mcp`, {
-      body: JSON.stringify({
-        id: (rpcId += 1),
-        jsonrpc: "2.0",
-        method,
-        params,
-      }),
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
-      method: "POST",
-    });
+/**
+ * The agent the proof drives: POST /agent with the secret, MCP tool
+ * names translated to the endpoint's positional calls. A refusal answers
+ * as refused (the agent retries with more context); anything else throws.
+ */
+const makeTools = (call: AgentCall, project: string): AgentTools => {
+  const once = async (name: string, callArgs: JsonValue): Promise<ToolResult> => {
+    const key = `proof-${(toolKeys += 1)}`;
+    const { answer, status } = await call(name, callArgs, key);
 
-    if (response.status === 202) {
-      return { json: null, status: 202 };
+    if (status !== 200) {
+      throw new Error(`agent ${name} answered ${status}`);
     }
 
-    const json: unknown = await response.json();
+    if ("error" in answer) {
+      return { refused: answer.error };
+    }
 
-    return { json, status: response.status };
+    return { applied: JSON.stringify(answer.value) };
   };
 
-  const tool = async (name: string, toolArgs: Record<string, JsonValue>): Promise<string> =>
-    resultText(await rpc("tools/call", { arguments: { ...toolArgs, project }, name }));
+  const tool = async (name: string, toolArgs: Record<string, JsonValue>): Promise<ToolResult> => {
+    switch (name) {
+      case "edit_artboard": {
+        if ("create" in toolArgs) {
+          return once("write", [project, toolArgs["file"], toolArgs["create"]]);
+        }
 
-  return { rpc, tool };
+        return once("edit", [project, toolArgs["file"], toolArgs["old"], toolArgs["new"]]);
+      }
+
+      case "update_canvas": {
+        return once("update", [project, toolArgs["ops"]]);
+      }
+
+      case "read_artboard": {
+        const canvasResult = await once("canvas", [project]);
+
+        if ("refused" in canvasResult) {
+          return canvasResult;
+        }
+
+        const canvas = decodeCanvas(JSON.parse(canvasResult.applied));
+
+        const file = canvas.artboards.find(
+          (artboard) => artboard.id === toolArgs["artboard"],
+        )?.file;
+
+        if (file === undefined) {
+          return { refused: `no artboard ${String(toolArgs["artboard"])} on the canvas` };
+        }
+
+        return once("read", [project, file]);
+      }
+
+      case "screenshot": {
+        return once("screenshot", [project]);
+      }
+
+      default: {
+        throw new Error(`unknown tool ${name}`);
+      }
+    }
+  };
+
+  return { call, tool };
 };
 
-/** Seed the proof's own files through the MCP, like an agent would start it. */
-const seedProject = async (tool: RpcTools["tool"], watcher: StudioClient): Promise<void> => {
+/** Seed the proof's own files through the agent, like an agent would start it. */
+const seedProject = async (tool: AgentTools["tool"], watcher: StudioClient): Promise<void> => {
   // A reused name would resync against a previous run's storage and the
   // verdict would blame the server for our stale marks: fail fast
   // instead. The project itself arrives seeded; the proof's files must be
@@ -320,10 +315,10 @@ interface SentEdit {
 interface LoadOutcome {
   readonly deployed: boolean;
   readonly killed: boolean;
-  readonly mcpCalls: number;
-  readonly mcpDropped: number;
-  readonly mcpRefused: number;
-  readonly mcpSent: SentEdit[];
+  readonly agentCalls: number;
+  readonly agentDropped: number;
+  readonly agentRefused: number;
+  readonly agentSent: SentEdit[];
   readonly reasons: [string, number][];
   readonly reloaded: boolean;
   readonly restartMs: number;
@@ -333,17 +328,17 @@ interface LoadOutcome {
 
 interface LoadContext {
   deployed: boolean;
-  mcpCalls: number;
-  mcpDropped: number;
-  mcpRefused: number;
-  readonly mcpSent: SentEdit[];
+  agentCalls: number;
+  agentDropped: number;
+  agentRefused: number;
+  readonly agentSent: SentEdit[];
   readonly reasonCounts: Map<string, number>;
   reloaded: boolean;
   restarted: boolean;
   restartMs: number;
   killed: boolean;
   shotBytes: number;
-  mcpStopped: boolean;
+  agentStopped: boolean;
   posterOld: string;
   plansOld: string;
   posterVersion: number;
@@ -353,13 +348,20 @@ interface LoadContext {
 }
 
 /**
- * One MCP tick: the agent edits the poster's headline and the pricing
+ * One agent tick: the agent edits the poster's headline and the pricing
  * subhead in turn, tracking what the file holds so old stays exact. The
  * person appends at the end of pricing at the same time; the two never
  * touch the same line, and a mismatch rereads instead of forcing through.
+ * The watcher polls for the applied insert, so the recorded version is the
+ * one that carried it.
  */
-const mcpTick = async (tool: RpcTools["tool"], state: LoadContext): Promise<void> => {
-  if (state.mcpStopped) {
+const agentTick = async (
+  tool: AgentTools["tool"],
+  state: LoadContext,
+  watcher: StudioClient,
+  timeoutMs = 30_000,
+): Promise<void> => {
+  if (state.agentStopped) {
     return;
   }
 
@@ -375,55 +377,82 @@ const mcpTick = async (tool: RpcTools["tool"], state: LoadContext): Promise<void
   const sentAt = Date.now();
 
   try {
-    state.mcpCalls += 1;
-    const text = await tool("edit_artboard", { file, new: insert, old });
+    state.agentCalls += 1;
+    const result = await tool("edit_artboard", { file, new: insert, old });
 
-    if (text.includes("applied as update")) {
-      if (poster) {
-        state.posterOld = insert;
-      } else {
-        state.plansOld = insert;
-      }
-
-      state.mcpSent.push({
-        chain: poster ? "poster" : "plans",
-        file,
-        insert,
-        sentAt,
-        version: versionOf(text),
-      });
-    } else {
-      state.mcpRefused += 1;
-      const reason = `${file} old=${JSON.stringify(old).slice(0, 40)}: ${text.slice(0, 80)}`;
+    if ("refused" in result) {
+      state.agentRefused += 1;
+      const reason = `${file} old=${JSON.stringify(old).slice(0, 40)}: ${result.refused.slice(0, 80)}`;
       state.reasonCounts.set(reason, (state.reasonCounts.get(reason) ?? 0) + 1);
 
       // The file moved under the tracked text (a restart replayed, or the
       // person touched the headline): reread and continue from truth.
       try {
-        const read = decodeSource(
-          projectJson(
-            await tool(
-              "read_artboard",
-              poster ? { artboard: "proof-poster" } : { artboard: "proof-pricing" },
-            ),
-          ),
+        const reread = await tool(
+          "read_artboard",
+          poster ? { artboard: "proof-poster" } : { artboard: "proof-pricing" },
         );
 
-        const headline = /<h1>(?<headline>.*?)<\/h1>/u.exec(read.source)?.groups?.headline;
+        if ("applied" in reread) {
+          // SAFETY: a read answer is the file's source text.
+          const source = JSON.parse(reread.applied) as string;
+          const headline = /<h1>(?<headline>.*?)<\/h1>/u.exec(source)?.groups?.headline;
 
-        if (headline !== undefined) {
-          if (poster) {
-            state.posterOld = headline;
-          } else {
-            state.plansOld = headline;
+          if (headline !== undefined) {
+            if (poster) {
+              state.posterOld = headline;
+            } else {
+              state.plansOld = headline;
+            }
           }
         }
       } catch {
         // The reread is best effort; the next tick retries anyway.
       }
+
+      return;
     }
+
+    if (poster) {
+      state.posterOld = insert;
+    } else {
+      state.plansOld = insert;
+    }
+
+    const landed = await pollText(watcher, file, (text) => text.includes(insert), timeoutMs);
+
+    state.agentSent.push({
+      chain: poster ? "poster" : "plans",
+      file,
+      insert,
+      sentAt,
+      version: landed ? watcher.currentVersion : -1,
+    });
   } catch {
-    state.mcpDropped += 1;
+    state.agentDropped += 1;
+  }
+};
+
+/** Wait until the watcher's file holds what the tick sent, or time out. */
+const pollText = async (
+  watcher: StudioClient,
+  file: string,
+  want: (text: string) => boolean,
+  timeoutMs: number,
+): Promise<boolean> => {
+  const start = Date.now();
+
+  for (;;) {
+    if (want(watcher.view.get(file) ?? "")) {
+      return true;
+    }
+
+    if (Date.now() - start > timeoutMs) {
+      return false;
+    }
+
+    // eslint-disable-next-line no-await-in-loop -- paced poll, not a batch.
+    await sleep(250);
   }
 };
 
@@ -453,7 +482,7 @@ const reloadPage = async (
   base: string,
   driverBundle: string,
   query: string,
-  rpc: RpcTools["rpc"],
+  tool: AgentTools["tool"],
 ): Promise<ReloadOutcome> => {
   await page
     .evaluate(() => {
@@ -478,14 +507,13 @@ const reloadPage = async (
   });
 
   try {
-    const answer = await rpc("tools/call", {
-      arguments: {},
-      name: "screenshot",
-    });
+    const shot = await tool("screenshot", {});
 
-    const [, image] = decodeShot(answer.json).result.content;
+    if ("refused" in shot) {
+      return { shotBytes: -1 };
+    }
 
-    return { shotBytes: image.data.length };
+    return { shotBytes: decodeShot(JSON.parse(shot.applied)).png.length };
   } catch {
     return { shotBytes: -1 };
   }
@@ -497,7 +525,7 @@ const pollOnce = async (
   base: string,
   driverBundle: string,
   query: string,
-  rpc: RpcTools["rpc"],
+  tool: AgentTools["tool"],
   state: LoadContext,
   deadline: number,
   restartAt: number,
@@ -516,7 +544,7 @@ const pollOnce = async (
 
   if (!state.reloaded && now >= reloadAt) {
     state.reloaded = true;
-    const reloaded = await reloadPage(page, base, driverBundle, query, rpc);
+    const reloaded = await reloadPage(page, base, driverBundle, query, tool);
     state.shotBytes = reloaded.shotBytes;
   }
 
@@ -530,7 +558,7 @@ const pollOnce = async (
     base,
     driverBundle,
     query,
-    rpc,
+    tool,
     state,
     deadline,
     restartAt,
@@ -539,26 +567,26 @@ const pollOnce = async (
   );
 };
 
-/** Drive the load: person ticks in the page, MCP ticks here, chaos between. */
+/** Drive the load: person ticks in the page, agent ticks here, chaos between. */
 const runLoad = async (
   page: Page,
   base: string,
   driverBundle: string,
   query: string,
-  rpc: RpcTools["rpc"],
-  tool: RpcTools["tool"],
+  tool: AgentTools["tool"],
   backend: Backend,
+  watcher: StudioClient,
   timeMs: number,
 ): Promise<LoadOutcome> => {
   const state: LoadContext = {
+    agentCalls: 0,
+    agentDropped: 0,
+    agentRefused: 0,
+    agentSent: [],
+    agentStopped: false,
     backend,
     deployed: false,
     killed: false,
-    mcpCalls: 0,
-    mcpDropped: 0,
-    mcpRefused: 0,
-    mcpSent: [],
-    mcpStopped: false,
     plansMark: 0,
     plansOld: "Three plans.",
     posterOld: "Big poster",
@@ -571,9 +599,9 @@ const runLoad = async (
     tick: 0,
   };
 
-  const mcpTimer = setInterval(() => {
-    void mcpTick(tool, state).catch(() => {
-      state.mcpDropped += 1;
+  const agentTimer = setInterval(() => {
+    void agentTick(tool, state, watcher).catch(() => {
+      state.agentDropped += 1;
     });
   }, 200);
 
@@ -584,7 +612,7 @@ const runLoad = async (
     base,
     driverBundle,
     query,
-    rpc,
+    tool,
     state,
     deadline,
     Date.now() + timeMs * 0.35,
@@ -592,8 +620,8 @@ const runLoad = async (
     Date.now() + timeMs * 0.55,
   );
 
-  state.mcpStopped = true;
-  clearInterval(mcpTimer);
+  state.agentStopped = true;
+  clearInterval(agentTimer);
   await page.evaluate(() => {
     window.__stop?.();
   });
@@ -601,10 +629,10 @@ const runLoad = async (
   return {
     deployed: state.deployed,
     killed: state.killed,
-    mcpCalls: state.mcpCalls,
-    mcpDropped: state.mcpDropped,
-    mcpRefused: state.mcpRefused,
-    mcpSent: state.mcpSent,
+    agentCalls: state.agentCalls,
+    agentDropped: state.agentDropped,
+    agentRefused: state.agentRefused,
+    agentSent: state.agentSent,
     reasons: [...state.reasonCounts.entries()].toSorted((a, b) => b[1] - a[1]).slice(0, 5),
     reloaded: state.reloaded,
     restartMs: state.restartMs,
@@ -616,7 +644,7 @@ const runLoad = async (
 /**
  * Quiesce: the page and the watcher agree on the version, nothing
  * pending. The watcher is a second tab in this process: every read of
- * the server's state goes through its socket, never through /mcp.
+ * the server's state goes through its socket, never through /agent.
  */
 const quiesce = async (page: Page, watcher: StudioClient, left: number): Promise<PageSnapshot> => {
   const state = await snapshot(page);
@@ -666,13 +694,13 @@ const main = async (): Promise<void> => {
     }
 
     const { id } = decodeId(await provisionResponse.json());
-    const token = await backend.outerToken();
+    const call = makeAgentCall(base, await backend.agentSecret(), backend.accountId);
 
-    const { rpc, tool } = makeRpc(base, token, id);
+    const { tool } = makeTools(call, id);
 
     // A second tab in this process watches the room: every state read
-    // below comes through its socket, never through /mcp. Only the
-    // agent's own edits go through the MCP endpoint.
+    // below comes through its socket, never through /agent. Only the
+    // agent's own edits go through the agent endpoint.
     const watcher = new StudioClient(
       `ws://${backend.wsHost}/studio/live`,
       id,
@@ -699,7 +727,6 @@ const main = async (): Promise<void> => {
 
     await syncedWatcher();
 
-    await rpc("initialize", {});
     await seedProject(tool, watcher);
 
     const browser = await chromium.launch();
@@ -721,7 +748,7 @@ const main = async (): Promise<void> => {
     const wsUrl = `ws://${backend.wsHost}/studio/live`;
     const query = `mode=load&url=${encodeURIComponent(wsUrl)}&project=${id}`;
 
-    await reloadPage(page, base, driverBundle, query, rpc);
+    await reloadPage(page, base, driverBundle, query, tool);
 
     const runStarted = Date.now();
 
@@ -730,9 +757,9 @@ const main = async (): Promise<void> => {
       base,
       driverBundle,
       query,
-      rpc,
       tool,
       backend,
+      watcher,
       seconds * 1000,
     );
 
@@ -779,11 +806,11 @@ const main = async (): Promise<void> => {
     // Chained replacements overwrite each other: only each chain's tip counts.
     const tips = new Map<string, { file: string; insert: string }>();
 
-    for (const entry of outcome.mcpSent) {
+    for (const entry of outcome.agentSent) {
       tips.set(entry.chain, entry);
     }
 
-    const missingMcp = [...tips.values()].filter((entry) => {
+    const missingAgent = [...tips.values()].filter((entry) => {
       const current =
         entry.file === "proof-poster.tsx"
           ? serverFiles["proof-poster.tsx"]
@@ -800,11 +827,11 @@ const main = async (): Promise<void> => {
       }
     }
 
-    // Agent-to-person latency: MCP call start to browser arrival of the
+    // Agent-to-person latency: agent call start to browser arrival of the
     // version it produced.
     const agentLatencies: number[] = [];
 
-    for (const entry of outcome.mcpSent) {
+    for (const entry of outcome.agentSent) {
       const at = arrivalByVersion.get(entry.version);
 
       if (at !== undefined) {
@@ -824,14 +851,14 @@ const main = async (): Promise<void> => {
       duplicateMarkers,
       identical,
       markers: markerOrder.length,
-      mcp: {
-        calls: outcome.mcpCalls,
-        dropped: outcome.mcpDropped,
-        refused: outcome.mcpRefused,
+      agent: {
+        calls: outcome.agentCalls,
+        dropped: outcome.agentDropped,
+        refused: outcome.agentRefused,
         reasons: outcome.reasons,
-        sent: outcome.mcpSent.length,
+        sent: outcome.agentSent.length,
       },
-      missingMcp: missingMcp.length,
+      missingAgent: missingAgent.length,
       missingPerson: missingPerson.length,
       network: {
         // While the person types at 20 Hz plus heartbeats every 15 s, the
@@ -871,7 +898,7 @@ const main = async (): Promise<void> => {
     if (
       !identical ||
       missingPerson.length > 0 ||
-      missingMcp.length > 0 ||
+      missingAgent.length > 0 ||
       !orderedMarkers ||
       duplicateMarkers
     ) {
