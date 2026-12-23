@@ -414,6 +414,48 @@ test("sign-out from another website is refused", async () => {
   expect(answer.status).toBe(403);
 });
 
+test("sign-out from our own no-referrer page passes on Sec-Fetch-Site", async () => {
+  // Chromium sends `Origin: null` on form navigations (and no `Origin` on
+  // fetch) from our `Referrer-Policy: no-referrer` pages; `Sec-Fetch-Site`
+  // still reports the trip honestly.
+  const { answer } = await signIn();
+  const cookie = cookiesOf(answer);
+
+  const nullOrigin = await signOut(
+    new Request(`${STUDIO}/auth/sign-out`, {
+      headers: { cookie, origin: "null", "sec-fetch-site": "same-origin" },
+      method: "POST",
+    }),
+    env,
+  );
+
+  expect(nullOrigin.status).toBe(302);
+
+  const missingOrigin = await signOut(
+    new Request(`${STUDIO}/auth/sign-out`, {
+      headers: { cookie, "sec-fetch-site": "same-origin" },
+      method: "POST",
+    }),
+    env,
+  );
+
+  expect(missingOrigin.status).toBe(302);
+});
+
+test("a null Origin alone is still refused", async () => {
+  // A sandboxed attacker's frame also sends `Origin: null`, but its
+  // `Sec-Fetch-Site` is `cross-site`, never `same-origin`.
+  const answer = await signOut(
+    new Request(`${STUDIO}/auth/sign-out`, {
+      headers: { origin: "null" },
+      method: "POST",
+    }),
+    env,
+  );
+
+  expect(answer.status).toBe(403);
+});
+
 test("the client document names Outer Studio with both redirect URIs", () => {
   const document: ClientDocument = clientDocument(STUDIO);
 

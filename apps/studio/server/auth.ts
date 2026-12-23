@@ -189,6 +189,12 @@ export const safeNext = (raw: string | null): string => {
   }
 };
 
-/** This request comes from our own origin (browsers always send it). */
+/**
+ * This request comes from our own origin. Browsers usually send it as
+ * `Origin`, but on our own pages (served with `Referrer-Policy:
+ * no-referrer`) Chromium sends `Origin: null` on form navigations and no
+ * `Origin` at all on fetch — while `Sec-Fetch-Site: same-origin` still
+ * honestly reports our own origin, and page script cannot forge it.
+ */
 export const isSameOrigin = (origin: string, req: Request): boolean =>
-  req.headers.get("origin") === origin;
+  req.headers.get("origin") === origin || req.headers.get("sec-fetch-site") === "same-origin";

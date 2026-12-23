@@ -260,7 +260,7 @@ test("without a session, or with one Outer no longer accepts, it asks to connect
   });
 });
 
-test.each<Record<string, string>>([{}, { origin: "https://evil.test" }])(
+test.each<Record<string, string>>([{}, { origin: "https://evil.test" }, { origin: "null" }])(
   "another website cannot change anything: %o",
   async (headers) => {
     const response = await respond(
@@ -272,6 +272,23 @@ test.each<Record<string, string>>([{}, { origin: "https://evil.test" }])(
     expect(response.status).toBe(403);
   },
 );
+
+test.each<Record<string, string>>([
+  { origin: EDITOR },
+  { origin: "null", "sec-fetch-site": "same-origin" },
+  { "sec-fetch-site": "same-origin" },
+])("our own page may change things: %o", async (headers) => {
+  // Chromium sends `Origin: null` on form navigations (and no `Origin` on
+  // fetch) from our `Referrer-Policy: no-referrer` pages; `Sec-Fetch-Site`
+  // still reports the trip honestly.
+  const response = await respond(
+    requireSameOrigin(contextFor("/outer/publish", signedIn(), headers)).pipe(
+      Effect.as(new Response()),
+    ),
+  );
+
+  expect(response.status).toBe(200);
+});
 
 const publishLaunch = async (slug: string, isNew: boolean, cookie = signedIn()) => {
   const { deletes, writes } = createWebsite(await readExample("launch"));

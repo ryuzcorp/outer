@@ -71,13 +71,18 @@ export const routeOrigin = (context: RouteContext): Effect.Effect<string, OuterE
 };
 
 /**
- * Only the editor's own page may change anything. Browsers send `Origin` with
- * every POST, so another website cannot pass this.
+ * Only the editor's own page may change anything. Browsers usually send our
+ * origin as `Origin`, but on our own pages (served with `Referrer-Policy:
+ * no-referrer`) Chromium sends `Origin: null` on form navigations and no
+ * `Origin` at all on fetch — while `Sec-Fetch-Site: same-origin` still
+ * honestly reports our own origin, and page script cannot forge it. Another
+ * website's requests arrive `cross-site` either way and still fail this.
  */
 export const requireSameOrigin = (context: RouteContext): Effect.Effect<void, OuterError> =>
   routeOrigin(context).pipe(
     Effect.flatMap((origin) =>
-      context.req.raw.headers.get("origin") === origin
+      context.req.raw.headers.get("origin") === origin ||
+      context.req.raw.headers.get("sec-fetch-site") === "same-origin"
         ? Effect.void
         : Effect.fail(new OuterError({ message: "Not allowed from here.", status: 403 })),
     ),
