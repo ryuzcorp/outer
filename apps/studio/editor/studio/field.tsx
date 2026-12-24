@@ -118,7 +118,7 @@ export const Field = ({ label, value, locked, onChange, name, color, required }:
         {color === true ? (
           <input
             {...stylex.attrs(styles.swatch)}
-            aria-label={`${label}, pick a colour`}
+            aria-label={`${label}, pick a color`}
             onchange={(event: Event) => onChange(valueOf(event))}
             // A colour input cannot be empty; white reads as nothing chosen.
             ref={follow(HEX.test(value) ? value : "#ffffff")}

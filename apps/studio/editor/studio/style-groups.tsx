@@ -158,7 +158,7 @@ export const StyleGroups = ({ values, layout, onChange }: StyleGroupsProps) => {
           ]}
           value={read("textAlign").value}
         />
-        {field("color", "Colour", true)}
+        {field("color", "Color", true)}
       </section>
       <section {...stylex.attrs(styles.group)} aria-label="Box">
         <h3 {...stylex.attrs(styles.heading)}>Box</h3>
@@ -175,7 +175,7 @@ export const StyleGroups = ({ values, layout, onChange }: StyleGroupsProps) => {
             )
           }
         />
-        {field("borderColor", "Border colour", true)}
+        {field("borderColor", "Border color", true)}
         {field("borderRadius", "Radius")}
         {field("opacity", "Opacity")}
       </section>
