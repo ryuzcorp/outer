@@ -271,6 +271,28 @@ test("the nine calls run against a real room, with the key honored", async () =>
 
   expect(drawn).toEqual({ value: { artboards: seeded.artboards.length + 1 } });
 
+  const lengthened = await answerOf(
+    await at("update", [id, [{ duration: 3000, id: "a", op: "set" }]], "set-1"),
+  );
+
+  expect(lengthened).toEqual({ value: { artboards: seeded.artboards.length + 1 } });
+
+  const both = await answerOf(
+    await at("update", [id, [{ duration: 1, id: "a", op: "set", path: "/a" }]], "set-2"),
+  );
+
+  expect(both.error).toContain("not both");
+
+  await at("update", [id, [{ id: "a", op: "set", path: "/a" }]], "set-3");
+  const paged = await answerOf(await at("canvas", [id]));
+
+  // SAFETY: canvas answers artboards with their optional fields.
+  const board = paged.value as { artboards: { id: string; path?: string; duration?: number }[] };
+  const retimed = board.artboards.find((artboard) => artboard.id === "a");
+
+  expect(retimed).toMatchObject({ path: "/a" });
+  expect(retimed?.duration).toBeUndefined();
+
   const seenResponse = await at("canvas", [id]);
   const seenAnswer = await answerOf(seenResponse);
 

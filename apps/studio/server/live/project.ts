@@ -16,8 +16,10 @@ import {
   checkName,
   checkPagePath,
   checkProjectPath,
+  checkSetOp,
   decodeUpdate,
   diffToEdits,
+  disconnect,
   docFingerprint,
   encodeDiff,
   encodeUpdate,
@@ -27,6 +29,7 @@ import {
   parseManifest,
   readFiles,
   readText,
+  setArtboard,
   textOf,
 } from "areia/live";
 import type { CanvasOp, Manifest, Selection, TransactionOrigin } from "areia/live";
@@ -1660,6 +1663,7 @@ export class LiveProject {
         case "move":
         case "resize":
         case "rename":
+        case "set":
         case "remove": {
           if (!ids.has(op.id)) {
             return `no artboard ${op.id} on the canvas`;
@@ -1727,6 +1731,10 @@ export class LiveProject {
         }
 
         return null;
+      }
+
+      case "set": {
+        return checkSetOp(op);
       }
 
       case "remove": {
@@ -1892,8 +1900,19 @@ export class LiveProject {
         break;
       }
 
+      case "set": {
+        const entry = entries[at];
+
+        if (entry) {
+          setArtboard(entry, op);
+        }
+
+        break;
+      }
+
       case "remove": {
         artboards.delete(at, 1);
+        disconnect(canvas, op.id);
         break;
       }
 
