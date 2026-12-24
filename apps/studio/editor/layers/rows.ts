@@ -37,9 +37,9 @@ const CONTAINERS = new Set([
   "ul",
 ]);
 
-/** True when a `div` is styled as a circle or line graphic rather than a container. */
+/** An empty `div` styled as a circle or a line. */
 const isGraphic = (layer: Layer, code: string): boolean => {
-  if (layer.tag !== "div" || code === "" || layer.styles.length === 0) {
+  if (layer.tag !== "div" || layer.styles.length === 0) {
     return false;
   }
 
@@ -59,17 +59,27 @@ const isGraphic = (layer: Layer, code: string): boolean => {
   return height !== null && height <= 4;
 };
 
+/** Elements whose words are their content, whatever sits among them. */
+const TEXT_ELEMENTS = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "p"]);
+
 /**
- * Elements that can take new children inside them: structural containers
- * (except circle/line graphics) and components that already render children.
- * Text elements (with or without `<br>`), images and childless components are not.
+ * Elements that take new ones inside: boxes, even empty ones, and whatever
+ * already holds elements. Not text (a line break holds nothing), circles,
+ * lines, images or components without children.
  */
-export const isContainer = (layer: Layer, code = ""): boolean => {
+export const isContainer = (layer: Layer, code: string): boolean => {
   if (layer.component) {
     return layer.children.length > 0;
   }
 
-  return CONTAINERS.has(layer.tag) && !isGraphic(layer, code);
+  if (TEXT_ELEMENTS.has(layer.tag)) {
+    return false;
+  }
+
+  return (
+    layer.children.some((child) => child.tag !== "br") ||
+    (CONTAINERS.has(layer.tag) && !isGraphic(layer, code))
+  );
 };
 
 export const layerKey = (path: readonly number[]): string => `l:${path.join(".")}`;
@@ -137,7 +147,7 @@ export const buildRows = (
 };
 
 /** Where a drag over `row` would put the element, by the pointer's height in it. */
-export const placeIn = (layer: Layer, fraction: number, code = ""): Place => {
+export const placeIn = (layer: Layer, fraction: number, code: string): Place => {
   if (isContainer(layer, code)) {
     if (fraction < 0.25) {
       return "before";
