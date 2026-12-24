@@ -26,7 +26,7 @@ export interface Row {
   readonly kind: Track["kind"];
   /** The element's or clip's own words, else its tag. */
   readonly name: string;
-  /** Keyframes, style or sound file. */
+  /** What the bar is: the keyframes, "clip" or "sound". */
   readonly detail: string;
   /** Sum of the clips around it, on the composition's clock. */
   readonly offset: number;
@@ -43,6 +43,8 @@ export interface Row {
 
 export interface Rows {
   readonly rows: readonly Row[];
+  /** What each rendered element is called, by `file:start`. */
+  readonly names: ReadonlyMap<string, string>;
   /** The artboard's outermost element. */
   readonly root: ElementRef | null;
 }
@@ -245,12 +247,16 @@ const rowOfTrack = (
 ): Row => {
   const [first] = uses;
   const animation = track.kind === "animation";
-  const styleName = track.id.slice(track.id.indexOf(".") + 1);
-  const words = first?.element.text || first?.element.tag || styleName;
+  const words = first?.element.text || first?.element.tag || track.label;
+  let detail = track.label;
+
+  if (!animation) {
+    detail = track.kind === "clip" ? "clip" : "sound";
+  }
 
   return {
     delay: track.delay,
-    detail: animation ? `${track.label} · ${styleName}` : track.label,
+    detail,
     duration: track.duration,
     easing: track.easing,
     elements: uses.map((use) => ({ file: use.file, start: use.start })),
@@ -261,7 +267,7 @@ const rowOfTrack = (
     kind: track.kind,
     locked:
       track.locked ??
-      (animation && overridden(uses) ? "is also set on the element itself" : undefined),
+      (animation && overridden(uses) ? "the element sets its own timing" : undefined),
     name: track.kind === "audio" ? track.label : words,
     offset: first?.offset ?? 0,
   };
@@ -293,7 +299,16 @@ export const readRows = (files: ProjectFiles, entry: string): Rows => {
 
   const [root] = rendered;
 
-  return { root: root ? { file: root.file, start: root.start } : null, rows };
+  return {
+    names: new Map(
+      rendered.map(({ element, file }) => [
+        `${file}:${element.start}`,
+        element.text || element.tag,
+      ]),
+    ),
+    root: root ? { file: root.file, start: root.start } : null,
+    rows,
+  };
 };
 
 /** What a preset would animate, and the bar that goes with it. */
@@ -313,9 +328,9 @@ const uses = (row: Row, ref: ElementRef): boolean =>
  * the canvas; else the whole artboard.
  */
 export const animationTarget = (
-  { root, rows }: Rows,
+  { names, root, rows }: Rows,
   picked: string | null,
-  selected: (ElementRef & { readonly tag: string }) | null,
+  selected: ElementRef | null,
 ): Target => {
   const chosen = rows.find((row) => row.key === picked);
   const onCanvas = selected ? rows.find((row) => uses(row, selected)) : undefined;
@@ -325,7 +340,10 @@ export const animationTarget = (
   return {
     current,
     element,
-    name: current?.name ?? selected?.tag ?? "the whole artboard",
+    name:
+      current?.name ??
+      (selected ? (names.get(`${selected.file}:${selected.start}`) ?? "this element") : null) ??
+      "the whole artboard",
     removable:
       element !== null && rows.some((row) => row.kind === "animation" && uses(row, element)),
   };

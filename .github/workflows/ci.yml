@@ -140,6 +140,7 @@ jobs:
           --exclude test/studio-canvas.test.ts
           --exclude test/studio-live.test.ts
           --exclude test/studio-pictures.test.ts
+          --exclude test/studio-timeline.test.ts
           --exclude test/website.test.ts
           --exclude test/hostile.test.ts
           --exclude test/exfil.test.ts
@@ -186,6 +187,7 @@ jobs:
       - run: vp -C apps/studio test run test/hostile.test.ts
       - run: vp -C apps/studio test run test/exfil.test.ts
       - run: vp -C apps/studio test run test/studio-auth-loss.test.ts
+      - run: vp -C apps/studio test run test/studio-timeline.test.ts
 
   shell:
     runs-on: ubuntu-latest

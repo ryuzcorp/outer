@@ -142,7 +142,7 @@ test("presets go to the picked bar, else the canvas selection, else the artboard
     removable: true,
     current: { id: "styles.spin" },
   });
-  expect(animationTarget(read, null, { ...first, tag: "p" })).toMatchObject({
+  expect(animationTarget(read, null, first)).toMatchObject({
     element: first,
     removable: true,
   });
