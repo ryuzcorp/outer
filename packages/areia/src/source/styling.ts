@@ -1,0 +1,451 @@
+/**
+ * Several style properties of one element at once. The element gets a style
+ * of its own, in the file's stylesheet, so the change never leaks to another
+ * element; whatever it cannot change for sure it refuses.
+ */
+import type {
+  CallExpression,
+  Expression,
+  JSXAttribute,
+  JSXElement,
+  Node,
+  ObjectExpression,
+  ObjectProperty,
+  ObjectPropertyKind,
+  SpreadElement,
+} from "oxc-parser";
+
+import { AreiaError } from "../runtime/error.ts";
+import { bareAttrs, styleCalls } from "./elements.ts";
+import { jsxName, keyOf, readLiteral, sliceOf } from "./parse.ts";
+import {
+  appendProperties,
+  Declarations,
+  objectText,
+  propertyOf,
+  referencesIn,
+  sweep,
+  usedBy,
+} from "./sheet.ts";
+import type { Sheet } from "./sheet.ts";
+import { indentUnitOf, listRemoval, newlineOf, splice } from "./splice.ts";
+import type { Splice } from "./splice.ts";
+import type { StructureEdit } from "./structure.ts";
+import { elementAt, isComponentTag, readTree, tagName } from "./tree.ts";
+import type { Tree } from "./tree.ts";
+
+const SIDES = ["Top", "Right", "Bottom", "Left"];
+
+const sided = (name: string, part = ""): string[] => SIDES.map((side) => `${name}${side}${part}`);
+
+/** What each shorthand sets besides itself. */
+const SHORTHANDS = new Map<string, readonly string[]>(
+  Object.entries({
+    background: [
+      "backgroundColor",
+      "backgroundImage",
+      "backgroundPosition",
+      "backgroundRepeat",
+      "backgroundSize",
+    ],
+    border: [
+      "borderColor",
+      "borderStyle",
+      "borderWidth",
+      ...SIDES.map((side) => `border${side}`),
+      ...sided("border", "Color"),
+      ...sided("border", "Style"),
+      ...sided("border", "Width"),
+    ],
+    borderColor: sided("border", "Color"),
+    borderRadius: [
+      "borderBottomLeftRadius",
+      "borderBottomRightRadius",
+      "borderTopLeftRadius",
+      "borderTopRightRadius",
+    ],
+    borderStyle: sided("border", "Style"),
+    borderWidth: sided("border", "Width"),
+    flex: ["flexBasis", "flexGrow", "flexShrink"],
+    font: ["fontFamily", "fontSize", "fontStyle", "fontWeight", "lineHeight"],
+    gap: ["columnGap", "rowGap"],
+    inset: ["bottom", "left", "right", "top"],
+    margin: ["marginBlock", "marginInline", ...sided("margin")],
+    overflow: ["overflowX", "overflowY"],
+    padding: ["paddingBlock", "paddingInline", ...sided("padding")],
+    textDecoration: ["textDecorationColor", "textDecorationLine", "textDecorationStyle"],
+  }),
+);
+
+/** Setting `short` sets `long` too. */
+const covers = (short: string, long: string): boolean =>
+  short === long || (SHORTHANDS.get(short)?.includes(long) ?? false);
+
+/** A change to a property: the literal's source text, or null to remove it. */
+export type Changes = ReadonlyMap<string, string | null>;
+
+/** A style argument that names one plain object in the file's stylesheet. */
+interface Entry {
+  readonly argument: Node;
+  readonly sheet: Sheet;
+  readonly key: string;
+  readonly object: ObjectExpression;
+}
+
+const entryOf = (
+  tree: Tree,
+  declarations: Declarations,
+  argument: Node | undefined,
+): Entry | null => {
+  if (
+    argument?.type !== "MemberExpression" ||
+    argument.computed ||
+    argument.object.type !== "Identifier" ||
+    argument.property.type !== "Identifier"
+  ) {
+    return null;
+  }
+
+  const { name } = argument.object;
+  const key = argument.property.name;
+  const sheet = declarations.sheets.find((candidate) => candidate.name === name);
+  const property = sheet && propertyOf(tree.source, sheet.object, key);
+  const object = property?.value;
+
+  return sheet &&
+    declarations.isUsable(sheet) &&
+    object?.type === "ObjectExpression" &&
+    !object.properties.some(({ type }) => type === "SpreadElement")
+    ? { argument, key, object, sheet }
+    : null;
+};
+
+/** Read by this one argument only, so writing into it touches nothing else. */
+const isOwn = (tree: Tree, { argument, sheet }: Entry): boolean => {
+  const reference = sliceOf(tree.source, argument);
+
+  const readers = tree.nodes.filter(
+    (node) => node.type === "MemberExpression" && sliceOf(tree.source, node) === reference,
+  );
+
+  return (
+    !sheet.exported && readers.length === 1 && !referencesIn(tree, tree.body).whole.has(sheet.name)
+  );
+};
+
+const isCondition = ({ type }: Node): boolean =>
+  type === "ConditionalExpression" || type === "LogicalExpression";
+
+const propertiesOf = (object: ObjectExpression): ObjectProperty[] =>
+  object.properties.filter(
+    (property): property is ObjectProperty =>
+      property.type === "Property" && property.method === false,
+  );
+
+/** Writes into an existing style object, keeping everything it does not set. */
+const objectEdits = (
+  tree: Tree,
+  object: ObjectExpression,
+  changes: Changes,
+  used: Set<string>,
+): Splice[] => {
+  const { source } = tree;
+  const splices: Splice[] = [];
+  const removed = new Set<ObjectProperty | SpreadElement>();
+  const added: string[] = [];
+
+  const drop = (property: ObjectProperty): void => {
+    removed.add(property);
+    splices.push(listRemoval(source, property));
+    addAll(used, usedBy(tree, property.value));
+  };
+
+  for (const [name, value] of changes) {
+    const properties = propertiesOf(object);
+
+    for (const property of properties) {
+      const key = keyOf(source, property.key);
+
+      // A shorthand would otherwise lose against the longhands it replaces.
+      if (key !== name && covers(name, key) && !changes.has(key)) {
+        drop(property);
+      }
+    }
+
+    const matches = properties.filter((property) => keyOf(source, property.key) === name);
+    const existing = matches.at(-1);
+
+    if (value === null) {
+      for (const property of matches) {
+        drop(property);
+      }
+    } else if (existing === undefined) {
+      added.push(`${name}: ${value}`);
+    } else if (existing.shorthand) {
+      addAll(used, usedBy(tree, existing.value));
+      splices.push({ end: existing.end, start: existing.start, text: `${name}: ${value}` });
+    } else {
+      const fallback =
+        existing.value.type === "ObjectExpression"
+          ? propertyOf(source, existing.value, "default")
+          : undefined;
+
+      // Conditions like `:hover` stay; the plain value is their default.
+      const target: Expression = fallback?.value ?? existing.value;
+
+      if (sliceOf(source, target) !== value) {
+        addAll(used, usedBy(tree, target));
+        splices.push({ end: target.end, start: target.start, text: value });
+      }
+    }
+  }
+
+  return added.length === 0
+    ? splices
+    : [...splices, ...appendProperties(source, object, () => added, removed)];
+};
+
+const addAll = (into: Set<string>, values: Iterable<string>): void => {
+  for (const value of values) {
+    into.add(value);
+  }
+};
+
+const styleAttribute = (element: JSXElement): JSXAttribute | undefined =>
+  element.openingElement.attributes
+    .filter((attribute) => attribute.type === "JSXAttribute")
+    .find((attribute) => jsxName(attribute) === "style");
+
+/** What changes take from an element's inline style. */
+interface Inline {
+  /** Declarations that go into the stylesheet with the changes. */
+  readonly moved: Changes;
+  readonly splices: readonly Splice[];
+}
+
+/**
+ * Inline styles beat stylesheet ones, so an inline declaration in the way
+ * moves into the style. One computed in code is refused.
+ */
+const takeInline = ({ source }: Tree, element: JSXElement, changes: Changes): Inline => {
+  const moved = new Map<string, string | null>();
+  const attribute = styleAttribute(element);
+
+  if (!attribute) {
+    return { moved, splices: [] };
+  }
+
+  const value = attribute.value?.type === "JSXExpressionContainer" && attribute.value.expression;
+
+  if (!value || value.type !== "ObjectExpression") {
+    throw new AreiaError("EDIT_LOCKED", "This element sets its style in code, so change it there.");
+  }
+
+  const taken: ObjectPropertyKind[] = [];
+
+  for (const property of value.properties) {
+    if (property.type !== "Property") {
+      throw new AreiaError(
+        "EDIT_LOCKED",
+        "This element sets its style in code, so change it there.",
+      );
+    }
+
+    const name = keyOf(source, property.key);
+    const names = [...changes.keys()];
+
+    if (names.every((change) => !covers(change, name) && !covers(name, change))) {
+      continue;
+    }
+
+    const literal = readLiteral(source, property.value);
+
+    if (literal === null) {
+      throw new AreiaError(
+        "EDIT_LOCKED",
+        `${name} is set in code on this element, so change it there.`,
+      );
+    }
+
+    // What a change replaces outright just goes; a shorthand moves along.
+    if (names.every((change) => !covers(change, name))) {
+      moved.set(name, literal.quote === "" ? literal.text : `"${literal.text}"`);
+    }
+
+    taken.push(property);
+  }
+
+  if (taken.length === value.properties.length && taken.length > 0) {
+    const space = /\s*$/u.exec(source.slice(0, attribute.start))?.[0].length ?? 0;
+
+    return { moved, splices: [{ end: attribute.end, start: attribute.start - space, text: "" }] };
+  }
+
+  return { moved, splices: taken.map((property) => listRemoval(source, property)) };
+};
+
+/** Where an element's new style argument goes: its StyleX spread, or a new one. */
+const addArgument = (
+  element: JSXElement,
+  call: CallExpression | undefined,
+  declarations: Declarations,
+  reference: string,
+): Splice => {
+  if (!call) {
+    const at = element.openingElement.name.end;
+
+    return { end: at, start: at, text: ` {...${declarations.callee("attrs")}(${reference})}` };
+  }
+
+  const last = call.arguments.at(-1);
+  const at = last?.end ?? call.end - 1;
+
+  return { end: at, start: at, text: last ? `, ${reference}` : reference };
+};
+
+/** A base name for an element's new style. */
+const styleName = (tag: string): string => {
+  if (tag === "div") {
+    return "box";
+  }
+
+  return tag === "p" ? "text" : tag.replaceAll(/[^A-Za-z0-9]/gu, "");
+};
+
+const restyleTarget = (tree: Tree, start: number): JSXElement => {
+  const element = elementAt(tree, start);
+  const tag = tagName(tree, element);
+
+  if (isComponentTag(tag)) {
+    throw new AreiaError("EDIT_LOCKED", `${tag} is a component, so style it where it is defined.`);
+  }
+
+  return element;
+};
+
+/** Apply `changes` to the element's own style, making one when it has none. */
+export const restyle = (
+  tree: Tree,
+  element: JSXElement,
+  declarations: Declarations,
+  changes: Changes,
+): StructureEdit => {
+  const { source } = tree;
+  const call = styleCalls(source, bareAttrs(source, tree.body), element).at(-1);
+  const argumentsList: readonly Node[] = call?.arguments ?? [];
+  const inline = takeInline(tree, element, changes);
+  const last = argumentsList.findLast((argument) => !isCondition(argument));
+  const base = entryOf(tree, declarations, last);
+  const own = base && isOwn(tree, base) ? base : null;
+
+  /** Another argument may set `name`, so removing it takes a `null`. */
+  const setElsewhere = (name: string): boolean =>
+    argumentsList.some((argument) => {
+      if (argument === base?.argument) {
+        return false;
+      }
+
+      const entry = entryOf(tree, declarations, argument);
+
+      return (
+        entry === null ||
+        propertiesOf(entry.object).some((property) => {
+          const key = keyOf(source, property.key);
+
+          return covers(name, key) || covers(key, name);
+        })
+      );
+    });
+
+  const written = new Map(inline.moved);
+
+  for (const [name, value] of changes) {
+    written.set(name, value === null && setElsewhere(name) ? "null" : value);
+  }
+
+  const used = new Set<string>();
+  const splices = [...inline.splices];
+
+  if (own) {
+    splices.push(...objectEdits(tree, own.object, written, used));
+  } else if (base) {
+    const edits = objectEdits(tree, base.object, written, new Set());
+
+    if (edits.length > 0) {
+      const spliced = splice(source, edits);
+      const copy = spliced.source.slice(base.object.start, spliced.at(base.object.end));
+      const reference = declarations.addStyle(base.key, () => copy, base.sheet);
+      splices.push({ end: base.argument.end, start: base.argument.start, text: reference });
+    }
+  } else {
+    const entries = [...written].flatMap(([name, value]) =>
+      value === null ? [] : [[name, value] as const],
+    );
+
+    if (entries.length > 0) {
+      const reference = declarations.addStyle(styleName(tagName(tree, element)), (indent) =>
+        objectText(entries, indent, indentUnitOf(source), newlineOf(source)),
+      );
+
+      splices.push(addArgument(element, call, declarations, reference));
+    }
+  }
+
+  if (splices.length === 0) {
+    return { source, start: element.start };
+  }
+
+  const spliced = splice(source, [...splices, ...declarations.splices()]);
+  const swept = sweep(spliced.source, used, spliced.at(element.start));
+
+  return { source: swept.source, start: swept.at };
+};
+
+const PROPERTY = /^[A-Za-z][A-Za-z0-9]*$/u;
+
+/** The characters no single plain CSS value needs, and none could be written. */
+const UNWRITABLE = /["'\\`\n\r;{}]|\$\{/u;
+
+const literalOf = (name: string, value: string | number | null): string | null => {
+  if (!PROPERTY.test(name)) {
+    throw new AreiaError("VALUE_INVALID", `${JSON.stringify(name)} is not a style property.`);
+  }
+
+  if (value === null) {
+    return null;
+  }
+
+  if (Number.isFinite(value)) {
+    return String(value);
+  }
+
+  // Only a string equals its own text; NaN and Infinity do not.
+  const text = String(value);
+
+  if (value !== text || UNWRITABLE.test(text)) {
+    throw new AreiaError(
+      "VALUE_INVALID",
+      `${name} cannot be ${text}. Use a number or a plain value without quotes.`,
+    );
+  }
+
+  return `"${text}"`;
+};
+
+/**
+ * Set several properties of the element at `start`; null removes one. It gets
+ * a style of its own when it has none, or when its style is shared.
+ */
+export const setStyles = (
+  source: string,
+  start: number,
+  values: Readonly<Record<string, string | number | null>>,
+): StructureEdit => {
+  const changes = new Map(
+    Object.entries(values).map(([name, value]) => [name, literalOf(name, value)]),
+  );
+
+  const tree = readTree(source);
+
+  return restyle(tree, restyleTarget(tree, start), new Declarations(tree), changes);
+};

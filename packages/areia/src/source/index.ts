@@ -23,3 +23,5 @@ export {
 } from "./structure.ts";
 
 export type { ElementKind, Layer, Place, StructureEdit } from "./structure.ts";
+
+export { setStyles } from "./styling.ts";
