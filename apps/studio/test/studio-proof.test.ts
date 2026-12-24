@@ -419,9 +419,11 @@ test("every idle bitmap matches its live render within tolerance", async () => {
         }
 
         const box = canvas.getBoundingClientRect();
+        // The insert bar floats over the canvas, so it is chrome too.
+        const bar = document.querySelector("[data-insert]")?.getBoundingClientRect();
 
         return {
-          height: box.height,
+          height: (bar ? bar.top : box.bottom) - box.y,
           width: box.width,
           x: box.x,
           y: box.y,

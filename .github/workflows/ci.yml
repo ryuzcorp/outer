@@ -146,6 +146,8 @@ jobs:
           --exclude test/exfil.test.ts
           --exclude test/studio-auth-loss.test.ts
           --exclude test/export.test.ts
+          --exclude test/studio-edit.test.ts
+          --exclude test/studio-edit-live.test.ts
 
   # Browser suites, one file at a time: each builds the Studio app through
   # the serialized builder in test/serve.ts, so files must not run in
@@ -191,6 +193,8 @@ jobs:
       - run: vp -C apps/studio test run test/exfil.test.ts
       - run: vp -C apps/studio test run test/studio-auth-loss.test.ts
       - run: vp -C apps/studio test run test/studio-timeline.test.ts
+      - run: vp -C apps/studio test run test/studio-edit.test.ts
+      - run: vp -C apps/studio test run test/studio-edit-live.test.ts
 
   shell:
     runs-on: ubuntu-latest

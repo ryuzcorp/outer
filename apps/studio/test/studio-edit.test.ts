@@ -99,14 +99,26 @@ const child = async (index: number): Promise<Layer | undefined> => {
   return children[index];
 };
 
+const capture = async (name: string): Promise<void> => {
+  // Without their transitions, a theme switch is photographed as it ends.
+  await page.screenshot({ animations: "disabled", path: path.join(SHOTS ?? "", `${name}.png`) });
+};
+
+/** Flip the theme without a pointer, so open menus and drags stay as they are. */
+const flipTheme = (): Promise<void> =>
+  page.locator('[aria-label^="Switch to"]').dispatchEvent("click");
+
+/** The same moment in both themes. */
 const shot = async (name: string): Promise<void> => {
   if (SHOTS === undefined) {
     return;
   }
 
   await mkdir(SHOTS, { recursive: true });
-  // Without their transitions, a theme switch is photographed as it ends.
-  await page.screenshot({ animations: "disabled", path: path.join(SHOTS, `${name}.png`) });
+  await capture(`${name}-light`);
+  await flipTheme();
+  await capture(`${name}-dark`);
+  await flipTheme();
 };
 
 let start = "";
@@ -119,6 +131,7 @@ test("a new page artboard appears, selected, with its title", async () => {
   start = await project();
 
   await page.getByRole("button", { name: "Artboard" }).click();
+  await shot("artboard-menu");
   await page.getByRole("menuitem", { name: /^Page/u }).click();
 
   await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).toBe("page");
@@ -127,6 +140,13 @@ test("a new page artboard appears, selected, with its title", async () => {
   // Zoom in on the new board so its elements have room for the pointer.
   await expect.poll(() => board().locator("iframe[title]").count()).toBe(1);
   await zoomTo(target(), 0.6);
+  await shot("artboard-properties");
+  await page.getByRole("button", { name: "Hide layers" }).click();
+  await shot("layers-hidden");
+  await page.getByRole("button", { name: "Show layers" }).click();
+  await page.getByRole("button", { name: "More elements" }).click();
+  await shot("more-menu");
+  await page.keyboard.press("Escape");
 }, 180_000);
 
 test("elements are inserted where the selection says, ready to type", async () => {
@@ -150,7 +170,7 @@ test("elements are inserted where the selection says, ready to type", async () =
   await outlined(target());
 
   expect(await tags()).toBe("h1 h2 p button div(div div)");
-  await shot("built-light");
+  await shot("built");
 }, 180_000);
 
 test("the layers list reorders by keyboard and by dragging", async () => {
@@ -165,6 +185,7 @@ test("the layers list reorders by keyboard and by dragging", async () => {
   await page.mouse.down();
   await page.mouse.move((to?.x ?? 0) + 60, (to?.y ?? 0) + 4, { steps: 8 });
   await expect.poll(() => page.locator("[data-layers] [data-drop-line]").count()).toBe(1);
+  await shot("layers-drag");
   await page.mouse.up();
   await expect.poll(tags).toBe("h1 h2 p button div(div div)");
 }, 120_000);
@@ -185,7 +206,7 @@ test("dragging on the canvas reorders among siblings in one edit; Escape cancels
   };
 
   await drag();
-  await shot("drag-light");
+  await shot("canvas-drag");
   await page.keyboard.press("Escape");
   await page.mouse.up();
   await outlined(target());
@@ -213,6 +234,7 @@ test("a handle resizes and the panel styles the selected element", async () => {
   await page.mouse.down();
   await page.mouse.move((handle?.x ?? 0) + 44, (handle?.y ?? 0) + 34, { steps: 8 });
   await expect.poll(() => board().locator("[data-ghost]").count()).toBe(1);
+  await shot("resize");
   // Nothing is written until the pointer lets go.
   expect(await source()).toBe(before);
   await page.mouse.up();
@@ -260,14 +282,10 @@ test("the keyboard duplicates, copies and removes", async () => {
   // Escape gave the edit up.
   await expect.poll(() => size.inputValue()).toBe("56");
   expect(await source()).toContain("fontSize: 56");
-  await shot("styled-light");
-
-  await page.getByRole("button", { name: "Switch to dark theme" }).click();
-  await shot("styled-dark");
+  await shot("styled");
   await page.getByRole("button", { name: "Keyboard shortcuts" }).click();
-  await shot("shortcuts-dark");
+  await shot("shortcuts");
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Switch to light theme" }).click();
 }, 180_000);
 
 test("undo returns the project to the bytes it started from", async () => {

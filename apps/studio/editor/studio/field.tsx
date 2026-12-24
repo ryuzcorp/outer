@@ -100,13 +100,15 @@ export interface FieldProps {
   /** Names the field for tests and forms. */
   readonly name: string;
   readonly color?: boolean;
+  /** The value cannot be removed, only replaced. */
+  readonly required?: boolean;
 }
 
 const Locked = ({ reason }: { readonly reason: string }) => (
   <p {...stylex.attrs(styles.locked)}>Locked: this value {reason}.</p>
 );
 
-export const Field = ({ label, value, locked, onChange, name, color }: FieldProps) => (
+export const Field = ({ label, value, locked, onChange, name, color, required }: FieldProps) => (
   <label {...stylex.attrs(styles.field)}>
     <span {...stylex.attrs(styles.label)} title={label}>
       {label}
@@ -131,7 +133,7 @@ export const Field = ({ label, value, locked, onChange, name, color }: FieldProp
           onkeydown={revert(value)}
           ref={follow(value)}
         />
-        {value === "" ? null : (
+        {value === "" || required === true ? null : (
           <button
             {...stylex.attrs(styles.clear)}
             aria-label={`Clear ${label.toLowerCase()}`}

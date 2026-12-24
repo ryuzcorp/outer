@@ -57,6 +57,7 @@ export const ArtboardForm = ({
     </div>
     <Field
       key={`${board.id}:name`}
+      required
       label="Name"
       name="artboardName"
       onChange={(value) => {
@@ -68,6 +69,7 @@ export const ArtboardForm = ({
     />
     <Field
       key={`${board.id}:width`}
+      required
       label="Width"
       name="artboardWidth"
       onChange={(value) => {
@@ -81,6 +83,7 @@ export const ArtboardForm = ({
     />
     <Field
       key={`${board.id}:height`}
+      required
       label="Height"
       name="artboardHeight"
       onChange={(value) => {
