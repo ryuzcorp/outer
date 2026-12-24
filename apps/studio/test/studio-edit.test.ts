@@ -1,9 +1,10 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { diffToEdits } from "areia/live";
 import { readLayers, readStyle, setStyles } from "areia/source";
 import type { Layer } from "areia/source";
+import { unzipSync } from "fflate";
 import { chromium } from "playwright";
 import type { Browser, Locator, Page } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
@@ -836,6 +837,207 @@ test("inserting and pasting place elements after shapes, br headlines and childl
   await insert("box");
   await expect.poll(landingOutline).toMatch(/^Nav div\b/u);
   expect(await landingOutline()).not.toContain("Nav(div)");
+}, 180_000);
+
+const overlay = (): Locator => board().locator("[data-text-overlay]");
+
+/** A fresh sample with a new page artboard, near enough to point at. */
+const newPage = async (): Promise<void> => {
+  await page.goto(`${app.url}/sample`, { waitUntil: "load" });
+  await page.waitForFunction(() => window.__studio && window.__studio.hosts.size > 0, null, {
+    timeout: 120_000,
+  });
+  await page.getByRole("button", { name: "Artboard" }).click();
+  await page.getByRole("menuitem", { name: /^Page/u }).click();
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).toBe("page");
+  await expect.poll(() => board().locator("iframe[title]").count()).toBe(1);
+  await zoomTo(target(), 0.6);
+};
+
+const writing = async (): Promise<void> => {
+  await expect.poll(() => overlay().count(), { timeout: 60_000 }).toBe(1);
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.matches("[data-text-overlay]")))
+    .toBe(true);
+};
+
+const closed = (): Promise<void> => expect.poll(() => overlay().count()).toBe(0);
+
+const doubleClick = async (layer: Layer | undefined): Promise<void> => {
+  const at = await onCanvas(target(), layer);
+  await page.mouse.dblclick(at.x + at.width / 2, at.y + at.height / 2);
+  await writing();
+};
+
+/** Select all, delete, Enter: the steps that empty a text. */
+const empty = async (): Promise<void> => {
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Delete");
+  await page.keyboard.press("Enter");
+  await closed();
+  await outlined(target());
+};
+
+const textField = (): Locator => page.locator('[data-panel] textarea[name="text"]');
+
+test("an emptied button or heading can be typed into again, on the canvas and in the panel", async () => {
+  await newPage();
+  await insert("button");
+  await type("Buy");
+  await doubleClick(await child(1));
+  await empty();
+  await expect.poll(source).not.toContain(">Buy<");
+
+  await doubleClick(await child(1));
+  await page.keyboard.type("Buy again");
+  await page.keyboard.press("Enter");
+  await expect.poll(source).toContain(">Buy again<");
+  await outlined(target());
+
+  await insert("heading");
+  await type("Gone soon");
+  await doubleClick(await child(2));
+  await empty();
+  await expect.poll(source).not.toContain("Gone soon");
+
+  // Nothing is left to double-click, so Enter opens the selected heading.
+  await page.keyboard.press("Enter");
+  await writing();
+  const field = await overlay().boundingBox();
+  expect(field?.width).toBeGreaterThan(60);
+  await page.keyboard.type("Back");
+  await page.keyboard.press("Enter");
+  await expect.poll(source).toContain(">Back<");
+  await outlined(target());
+
+  await page.keyboard.press("Enter");
+  await writing();
+  await empty();
+  await expect.poll(source).not.toContain(">Back<");
+  expect(await textField().inputValue()).toBe("");
+  await textField().fill("From the panel");
+  await textField().press("Tab");
+  await expect.poll(source).toContain(">From the panel<");
+}, 180_000);
+
+/** How many separate lines of ink a picture holds. */
+const inkLines = (bytes: Buffer): Promise<number> =>
+  page.evaluate(async (base64) => {
+    const data = Uint8Array.from(atob(base64), (char) => char.codePointAt(0) ?? 0);
+    const picture = await createImageBitmap(new Blob([data], { type: "image/png" }));
+    const canvas = new OffscreenCanvas(picture.width, picture.height);
+    const context = canvas.getContext("2d");
+    context?.drawImage(picture, 0, 0);
+    const pixels = context?.getImageData(0, 0, picture.width, picture.height).data;
+
+    if (!pixels) {
+      return 0;
+    }
+
+    let lines = 0;
+    let inked = false;
+
+    for (let y = 0; y < picture.height; y += 1) {
+      let ink = false;
+
+      for (let x = 0; x < picture.width && !ink; x += 1) {
+        const at = (y * picture.width + x) * 4;
+        ink = Math.abs((pixels[at] ?? 0) - (pixels[0] ?? 0)) > 64;
+      }
+
+      if (ink && !inked) {
+        lines += 1;
+      }
+
+      inked = ink;
+    }
+
+    return lines;
+  }, bytes.toString("base64"));
+
+/** Press a button of the export dialog and read what the browser saves. */
+const download = async (button: string): Promise<Buffer> => {
+  const [saved] = await Promise.all([
+    page.waitForEvent("download", { timeout: 60_000 }),
+    page.getByRole("button", { exact: true, name: button }).click(),
+  ]);
+
+  return readFile(await saved.path());
+};
+
+test("typed line breaks stay on the canvas, in the panel, in a picture and in the website", async () => {
+  await newPage();
+  await insert("text");
+  await writing();
+  await page.keyboard.type("HIT THE");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("LINE");
+  await page.keyboard.press("Enter");
+  await closed();
+  await expect.poll(source).toContain(String.raw`{"HIT THE\nLINE"}`);
+  await outlined(target());
+
+  const shown = async (): Promise<string> => {
+    const paragraph = await child(1);
+
+    return page
+      .frameLocator('[data-artboard="page"] iframe[title]')
+      .locator(`[data-areia-source="${FILE}:${String(paragraph?.start)}"]`)
+      .evaluate((element) => (element instanceof HTMLElement ? element.textContent : ""));
+  };
+
+  await expect.poll(shown).toBe("HIT THE\nLINE");
+  await expect.poll(() => textField().inputValue()).toBe("HIT THE\nLINE");
+
+  await page.keyboard.press("Enter");
+  await writing();
+  expect(await overlay().inputValue()).toBe("HIT THE\nLINE");
+  await page.keyboard.press("Escape");
+  await closed();
+
+  await textField().fill("HIT THE\nLINE\nAGAIN");
+  await textField().press("Tab");
+  await expect.poll(source).toContain(String.raw`{"HIT THE\nLINE\nAGAIN"}`);
+  await expect.poll(shown).toBe("HIT THE\nLINE\nAGAIN");
+
+  await page.click("[data-export]");
+  // The page's title and the paragraph's three lines.
+  expect(await inkLines(await download("Download PNG"))).toBe(4);
+
+  await page.getByRole("tab", { name: "Website" }).click();
+  const site = unzipSync(new Uint8Array(await download("Download ZIP")));
+
+  const written = Object.values(site)
+    .map((bytes) => new TextDecoder().decode(bytes))
+    .find((text) => text.includes("HIT THE"));
+
+  expect(written).toContain(String.raw`{"HIT THE\nLINE\nAGAIN"}`);
+  expect(written).toContain('whiteSpace: "pre-line"');
+  await page.getByRole("button", { name: "Close" }).click();
+}, 180_000);
+
+test("the timeline names an element by its words, not by how they are written", async () => {
+  await newPage();
+  await insert("heading");
+  await writing();
+  await page.keyboard.type("<b> {x}");
+  await page.keyboard.press("Enter");
+  await closed();
+  await expect.poll(source).toContain("&#60;b&#62; &#123;x&#125;");
+  await outlined(target());
+
+  const timeline = page.getByRole("region", { name: "Timeline" });
+  await timeline.getByRole("button", { name: "Animate" }).click();
+  const presets = timeline.getByRole("region", { name: "Animations" });
+  await expect.poll(() => presets.getByRole("heading").textContent()).toBe("Animate <b> {x}");
+  await presets.getByRole("button", { exact: true, name: "Fade" }).click();
+  await expect.poll(source).toContain("animationName");
+
+  // The row and the selected bar's heading, once the bar is selected.
+  await timeline.locator("[data-bar]").first().click();
+  const selected = timeline.getByRole("region", { name: "Selected bar" });
+  await expect.poll(() => selected.getByRole("heading").textContent()).toBe("<b> {x}");
+  expect(await timeline.textContent()).not.toContain("&#");
 }, 180_000);
 
 test("the page never threw", () => {

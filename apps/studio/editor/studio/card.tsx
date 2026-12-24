@@ -558,7 +558,8 @@ const TextOverlay = (props: {
         element.focus({ preventScroll: true });
         element.select();
       }}
-      style={overlayStyle(box, style)}
+      // Emptied text can measure as nothing, too narrow to type into.
+      style={{ ...overlayStyle(box, style), ...(draft.base === "" ? { minWidth: "12em" } : null) }}
     />
   );
 };
