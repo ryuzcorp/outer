@@ -697,6 +697,18 @@ test("hiding the tab stops the video with the reason", async () => {
   await page.locator("[data-export-frame]").waitFor({ state: "detached" });
 }, 90_000);
 
+test("deleting the artboard during an export stops it and says why", async () => {
+  await longExport();
+  expect(
+    await page.evaluate(() => window.__studio.agentCanvas([{ id: "seq-countdown", op: "remove" }])),
+  ).toBeNull();
+  const failed = page.locator("[data-export-status=failed]");
+  await failed.waitFor({ timeout: 10_000 });
+
+  expect(await failed.textContent()).toContain("artboard was deleted");
+  await page.locator("[data-export-frame]").waitFor({ state: "detached" });
+}, 90_000);
+
 test("the website tab lists the pages and downloads them as a project", async () => {
   await fresh();
   await openDialog("landing");
