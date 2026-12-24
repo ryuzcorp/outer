@@ -26,7 +26,7 @@ const requestTokens = (
   context: RouteContext,
   grant: Record<string, string>,
   origin: string,
-): Effect.Effect<Session, OuterError> =>
+): Effect.Effect<Omit<Session, "studio">, OuterError> =>
   Effect.gen(function* steps() {
     const tokens = yield* Effect.tryPromise({
       catch: () => new OuterError({ message: "Outer is not reachable right now.", status: 502 }),
@@ -109,8 +109,11 @@ export const popupPage = (message: string, cookies: string[]): Response => {
   return response;
 };
 
-/** Outer sent the popup back: trade the code for tokens. */
-export const finishSignIn = (context: RouteContext): Effect.Effect<Response, OuterError> =>
+/** Outer sent the popup back: trade the code for tokens of this `studio` account. */
+export const finishSignIn = (
+  context: RouteContext,
+  studio: string,
+): Effect.Effect<Response, OuterError> =>
   Effect.gen(function* steps() {
     const origin = yield* routeOrigin(context);
 
@@ -128,7 +131,7 @@ export const finishSignIn = (context: RouteContext): Effect.Effect<Response, Out
         return yield* signedOut();
       }
 
-      const session = yield* requestTokens(
+      const tokens = yield* requestTokens(
         context,
         {
           code,
@@ -140,7 +143,7 @@ export const finishSignIn = (context: RouteContext): Effect.Effect<Response, Out
       );
 
       return popupPage("Connected. You can close this window.", [
-        writeCookie(context, "session", session, origin),
+        writeCookie(context, "session", { ...tokens, studio }, origin),
         writeCookie(context, "login", null, origin),
       ]);
     }).pipe(
@@ -154,6 +157,17 @@ export const finishSignIn = (context: RouteContext): Effect.Effect<Response, Out
     );
   });
 
+/** The connection `studio` made in this browser; another account's is none. */
+export const connection = (
+  context: RouteContext,
+  studio: string,
+): Effect.Effect<Session, OuterError> =>
+  readCookie(context, "session").pipe(
+    Effect.flatMap(Effect.fromOption),
+    Effect.mapError(signedOut),
+    Effect.filterOrFail((session) => session.studio === studio, signedOut),
+  );
+
 /**
  * The current session, renewed when it is about to end. `cookie` is set after
  * a renewal and must reach the browser whatever happens next: Outer accepts a
@@ -161,20 +175,18 @@ export const finishSignIn = (context: RouteContext): Effect.Effect<Response, Out
  */
 export const currentSession = (
   context: RouteContext,
+  studio: string,
 ): Effect.Effect<{ readonly cookie?: string; readonly session: Session }, OuterError> =>
   Effect.gen(function* steps() {
     const origin = yield* routeOrigin(context);
 
-    const session = yield* readCookie(context, "session").pipe(
-      Effect.flatMap(Effect.fromOption),
-      Effect.mapError(signedOut),
-    );
+    const session = yield* connection(context, studio);
 
     if (session.expiresAt > Date.now() + 60_000) {
       return { session };
     }
 
-    const renewed = yield* requestTokens(
+    const tokens = yield* requestTokens(
       context,
       {
         grant_type: "refresh_token",
@@ -182,6 +194,8 @@ export const currentSession = (
       },
       origin,
     ).pipe(Effect.mapError(signedOut));
+
+    const renewed = { ...tokens, studio };
 
     return {
       cookie: writeCookie(context, "session", renewed, origin),

@@ -35,7 +35,14 @@
 
 import type { CompiledProject } from "areia/compiler";
 import { dropKindOf, parseFrameMessage } from "areia/stage";
-import type { Artboard, EditorMessage, FrameBox, FrameMessage, FrameStyle } from "areia/stage";
+import type {
+  Artboard,
+  AudioTrack,
+  EditorMessage,
+  FrameBox,
+  FrameMessage,
+  FrameStyle,
+} from "areia/stage";
 
 import { AttemptError } from "./attempt.ts";
 import { ArtboardShotError } from "./shot-error.ts";
@@ -132,6 +139,22 @@ const ABSOLUTE_LOAD_MS = 15_000;
 
 /** A snapshot that never answers fails, not hangs. */
 const SNAPSHOT_TIMEOUT_MS = 8000;
+
+/** One export frame: the first may wait for fonts, images and video seeks. */
+const RENDER_TIMEOUT_MS = 10_000;
+
+/** What one export frame must look like. */
+export interface RenderRequest {
+  /** Exact time in ms; null draws once every entrance has played. */
+  readonly ms: number | null;
+  readonly scale: number;
+  /** Grow to the height of the content. */
+  readonly full: boolean;
+  readonly transparent: boolean;
+  /** The picture's size for an artboard at its own height. */
+  readonly width: number;
+  readonly height: number;
+}
 
 /**
  * Retire message: the card shows it with a Reload button. Exported for the
@@ -257,7 +280,7 @@ export class FrameHost {
     this.note(`dead:${message.slice(0, 40)}`);
 
     this.dead = true;
-    this.failAll(new Error(message));
+    this.abandon(new Error(message));
     this.unwatch();
 
     // Destroy the document on the spot: a spinning renderer cannot be
@@ -282,6 +305,24 @@ export class FrameHost {
 
   private noteDrop(kind: string): void {
     this.dropped[kind] = (this.dropped[kind] ?? 0) + 1;
+  }
+
+  /**
+   * True for the answer a request is waiting for. Those are as many as we
+   * asked, so an export drawing hundreds of frames a second is no flood.
+   */
+  private solicited(message: FrameMessage): boolean {
+    if (message.kind === "ready" || message.kind === "painted" || message.kind === "frame-error") {
+      return false;
+    }
+
+    const waiting = this.pending.get(message.requestId);
+
+    return (
+      waiting !== undefined &&
+      waiting.kind === message.kind &&
+      (waiting.accept === undefined || waiting.accept(message))
+    );
   }
 
   /**
@@ -428,12 +469,9 @@ export class FrameHost {
       this.notePong();
     }
 
-    if (this.overFlood(Date.now())) {
+    if (!this.solicited(message) && this.overFlood(Date.now())) {
       this.noteDrop("flood");
-
-      if (message.kind === "shot") {
-        message.bitmap.close();
-      }
+      strayBitmap?.close();
 
       return;
     }
@@ -497,6 +535,10 @@ export class FrameHost {
     timeoutMs: number,
     accept?: (message: FrameMessage) => boolean,
   ): Promise<FrameMessage> {
+    if (this.dead || this.stopped) {
+      return Promise.reject(new Error("frame closed"));
+    }
+
     const { requestId } = message;
     const { promise, reject, resolve } = Promise.withResolvers<FrameMessage>();
 
@@ -515,6 +557,17 @@ export class FrameHost {
     this.requests = (this.requests + 1) % 2_147_483_647;
 
     return this.requests;
+  }
+
+  /** Fail every answer and build still waited for: none will come. */
+  private abandon(error: Error): void {
+    this.failAll(error);
+
+    for (const job of this.waiters.keys()) {
+      this.settle(job, { error });
+    }
+
+    this.paintGate.resolve(undefined);
   }
 
   private failAll(error: Error): void {
@@ -565,7 +618,6 @@ export class FrameHost {
     this.note(`hang-${String(this.hangs.count)}`);
 
     if (this.hangs.count >= MAX_HANGS) {
-      this.failAll(new Error(HANG_RETIRED));
       this.kill(HANG_RETIRED);
 
       return true;
@@ -664,7 +716,12 @@ export class FrameHost {
       this.settle(previous, { name: previous.artboard.file });
     }
 
+    // Kept even when nothing can load it now: `retry` loads the newest want.
     this.wanted = job;
+
+    if (this.dead || this.stopped) {
+      return Promise.reject(new Error("frame closed"));
+    }
 
     let waiter = this.waiters.get(job);
 
@@ -820,7 +877,6 @@ export class FrameHost {
             assets: Object.fromEntries(job.assets),
             conceal: job.conceal,
             css: job.compiled.css,
-            duration: job.artboard.duration ?? null,
             entry: job.artboard.file,
             height: job.artboard.height,
             kind: "load",
@@ -868,8 +924,8 @@ export class FrameHost {
     this.send({ kind: "seek", ms, token: this.token });
   }
 
-  play(on: boolean): void {
-    this.send({ kind: "play", on, token: this.token });
+  play(from: number, end: number, loop: boolean): void {
+    this.send({ end, from, kind: "play", loop, token: this.token });
   }
 
   freeze(): void {
@@ -986,6 +1042,53 @@ export class FrameHost {
     };
   }
 
+  /**
+   * Draw the loaded artboard at one exact time for export. The picture is
+   * the caller's to close. A picture of another size than asked for never
+   * resolves this, so a forged answer cannot stand in for the real one.
+   */
+  async render({ height, width, ...request }: RenderRequest): Promise<ImageBitmap> {
+    const message = await this.request(
+      { ...request, kind: "render", requestId: this.nextId(), token: this.token },
+      "rendered",
+      RENDER_TIMEOUT_MS,
+      (candidate) =>
+        candidate.kind === "rendered" &&
+        (!candidate.ok ||
+          (candidate.width === width &&
+            (request.full ? candidate.height >= height : candidate.height === height))),
+    );
+
+    if (message.kind !== "rendered") {
+      throw new Error("frame did not answer render");
+    }
+
+    if (!message.ok) {
+      throw new ArtboardShotError(message.error);
+    }
+
+    return message.bitmap;
+  }
+
+  /** The sounds the loaded artboard plays. */
+  async sounds(): Promise<readonly AudioTrack[]> {
+    const message = await this.request(
+      { kind: "tracks", requestId: this.nextId(), token: this.token },
+      "tracks",
+      RENDER_TIMEOUT_MS,
+    );
+
+    if (message.kind !== "tracks") {
+      throw new Error("frame did not answer tracks");
+    }
+
+    if (!message.ok) {
+      throw new ArtboardShotError(message.error);
+    }
+
+    return message.tracks;
+  }
+
   /** Extra inbox for card-level events like frame errors. */
   subscribe(listener: (message: FrameMessage) => void): () => void {
     this.listeners.add(listener);
@@ -998,6 +1101,6 @@ export class FrameHost {
   dispose(): void {
     this.stopped = true;
     this.unwatch();
-    this.failAll(new Error("frame closed"));
+    this.abandon(new Error("frame closed"));
   }
 }

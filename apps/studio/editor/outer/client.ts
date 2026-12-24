@@ -1,6 +1,7 @@
 /** Outer from the browser, through this app's own `/outer` routes. */
 import type { ProjectFiles } from "areia/project";
 import { createWebsite } from "areia/website";
+import type { PageArtboard } from "areia/website";
 
 import { OUTER_CHANNEL } from "./channel.ts";
 
@@ -16,28 +17,47 @@ interface DeployStatus {
   readonly user_message?: string;
 }
 
+/** A refusal with Outer's own words, or this app's. */
+export class OuterRefusalError extends Error {
+  /** Publishing would replace work made outside Studio; `replace` allows it. */
+  readonly changed: boolean;
+
+  constructor(message: string, changed = false) {
+    super(message);
+    this.name = "OuterRefusalError";
+    this.changed = changed;
+  }
+}
+
 const request = async <T>(route: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(`/outer/${route}`, init);
 
   // SAFETY: the routes are part of this app; both sides share these shapes.
-  const body = (await response.json()) as T & { error?: string };
+  const body = (await response.json()) as T & { code?: string; error?: string };
 
   if (!response.ok) {
-    throw new Error(body.error ?? `Outer answered ${response.status}`);
+    throw new OuterRefusalError(
+      body.error ?? `Outer answered ${String(response.status)}.`,
+      body.code === "changed",
+    );
   }
 
   return body;
 };
 
 /** The connected account, or null. */
-export const getOuter = async (): Promise<OuterAccount | null> => {
-  const { status } = await fetch("/outer/session");
+export const getOuter = async (signal?: AbortSignal): Promise<OuterAccount | null> => {
+  const { status } = await fetch("/outer/session", { signal });
 
-  return status === 204 ? request<OuterAccount>("apps") : null;
+  if (status === 401) {
+    throw new OuterRefusalError("Sign in to Studio to publish.");
+  }
+
+  return status === 204 ? request<OuterAccount>("apps", { signal }) : null;
 };
 
 /**
- * Sign in in a popup, because leaving the page would close a local folder.
+ * Sign in in a popup, because leaving the page would lose the dialog.
  * Resolves once the popup is done or closed.
  */
 export const connect = (): Promise<OuterAccount | null> => {
@@ -77,19 +97,29 @@ const toBase64 = (bytes: Uint8Array): string => {
   return btoa(binary);
 };
 
-/** Publish the project's website and resolve with its address once live. */
+/**
+ * Publish the project's website and resolve with its address once live.
+ * `signal` stops waiting; a commit already sent still builds.
+ */
 export const publish = async ({
+  artboards,
   files,
   isNew,
   onPhase,
+  replace,
+  signal,
   slug,
 }: {
+  readonly artboards: readonly PageArtboard[];
   readonly files: ProjectFiles;
   readonly isNew: boolean;
   readonly onPhase: (phase: "building" | "sending") => void;
+  /** Replace what was changed outside Studio. */
+  readonly replace: boolean;
+  readonly signal: AbortSignal;
   readonly slug: string;
 }): Promise<string> => {
-  const { deletes, writes } = createWebsite(files);
+  const { deletes, writes } = createWebsite(files, artboards);
   onPhase("sending");
 
   await request("publish", {
@@ -99,10 +129,12 @@ export const publish = async ({
         content instanceof Uint8Array ? { base64: toBase64(content), path } : { content, path },
       ),
       isNew,
+      replace,
       slug,
     }),
     headers: { "Content-Type": "application/json" },
     method: "POST",
+    signal,
   });
   onPhase("building");
 
@@ -111,6 +143,7 @@ export const publish = async ({
     // oxlint-disable-next-line no-await-in-loop -- one question at a time.
     const { error, status, url, user_message } = await request<DeployStatus>(
       `status?app=${encodeURIComponent(slug)}`,
+      { signal },
     );
 
     if (status === "success" && url) {
@@ -118,7 +151,7 @@ export const publish = async ({
     }
 
     if (status === "blocked" || status === "failed") {
-      throw new Error(user_message ?? error ?? "Outer could not build it.");
+      throw new OuterRefusalError(user_message ?? error ?? "Outer could not build it.");
     }
   }
 };

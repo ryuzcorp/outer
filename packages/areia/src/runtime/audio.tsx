@@ -28,8 +28,12 @@ export const Audio = ({
   volume = 1,
   "data-areia-source": source,
 }: AudioProps) => (
+  // The source sits in a data attribute: the element never loads it, and Ilha
+  // drops an inline `data:` URL from a real `src`, the form an imported file
+  // takes in the editor.
   <audio
     data-areia-audio=""
+    data-areia-src={src}
     data-areia-source={source}
     data-duration={duration}
     data-fade-in={fadeIn}
@@ -37,7 +41,5 @@ export const Audio = ({
     data-offset={offset}
     data-start={start}
     data-volume={volume}
-    preload="none"
-    src={src}
   />
 );

@@ -19,7 +19,7 @@ export interface AudioTrack {
 const numberAttribute = (element: Element, name: string, src: string): number => {
   const value = clipNumber(element, name);
 
-  if (value === undefined) {
+  if (value === undefined || value < 0) {
     throw new AreiaError(
       "VALUE_INVALID",
       `audio "${src}" has an invalid ${name}: ${element.getAttribute(name) ?? "missing"}`,
@@ -40,7 +40,7 @@ export const readAudio = (root: Element): AudioTrack[] => {
   for (const found of root.querySelectorAll("[data-areia-audio]")) {
     // SAFETY: Clip and Audio render HTML elements.
     const element = found as HTMLElement;
-    const src = element.getAttribute("src") ?? "";
+    const src = element.dataset.areiaSrc ?? "";
     const start = numberAttribute(element, "data-start", src);
     const rawDuration = element.dataset.duration;
 

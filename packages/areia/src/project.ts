@@ -41,7 +41,14 @@ export const resolveImport = (
   specifier: string,
 ): string | null => {
   const { pathname } = new URL(specifier, `file:///${from}`);
-  const path = decodeURIComponent(pathname).slice(1);
+  let path: string;
+
+  try {
+    path = decodeURIComponent(pathname).slice(1);
+  } catch {
+    // A `%` that escapes nothing, like `./%`: no file is named that way.
+    return null;
+  }
 
   return [path, `${path}.tsx`, `${path}.ts`].find((candidate) => files.has(candidate)) ?? null;
 };

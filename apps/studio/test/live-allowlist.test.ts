@@ -1,6 +1,5 @@
-import { decodeUpdate, encodeUpdate, parseManifest } from "areia/live";
+import { checkProjectPath, decodeUpdate, encodeUpdate, parseManifest } from "areia/live";
 import type { JsonValue } from "areia/live";
-import { createWebsite } from "areia/website";
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
@@ -1004,7 +1003,12 @@ const runSeed = async (seed: number): Promise<void> => {
 
   const room = await pool.project(name);
   const final = room.snapshot();
-  expect(() => createWebsite(new Map(Object.entries(final.files)))).not.toThrow();
+  const taken = new Set<string>();
+
+  for (const path of Object.keys(final.files)) {
+    expect(checkProjectPath(path, taken)).toBeNull();
+    taken.add(path);
+  }
 };
 
 test("hostile updates never move the model", async () => {

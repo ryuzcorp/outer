@@ -20,6 +20,7 @@
     "./source": "./src/source/index.ts",
     "./stage": "./src/stage/index.ts",
     "./stage/artboard-host": "./src/stage/artboard-host.ts",
+    "./stage/export": "./src/stage/export.ts",
     "./website": "./src/website/index.ts",
     "./live": "./src/live/index.ts"
   },

@@ -1,7 +1,8 @@
 import { expect, test } from "vite-plus/test";
 
 import type { FileContent, ProjectFiles } from "../src/project.ts";
-import { createWebsite } from "../src/website/index.ts";
+import { createWebsite, websitePages } from "../src/website/index.ts";
+import type { PageArtboard } from "../src/website/index.ts";
 
 const HEADLINE = `It's "live" <now> & free`;
 
@@ -60,11 +61,21 @@ const LOGO_PNG = new Uint8Array([
   171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ]);
 
+const page = (file: string, path: string, name = path, x = 0): PageArtboard => ({
+  file,
+  name,
+  path,
+  x,
+  y: 0,
+});
+
 const fixture = (name: string): ProjectFiles => {
   const entries: [string, FileContent][] = [
     ["site.composition.tsx", entrySource(name)],
     ["parts/card.tsx", cardSource],
     ["parts/logo.png", LOGO_PNG],
+    ["pages/about.tsx", 'export default () => <a href="/">Home</a>;\n'],
+    ["drafts/unused.tsx", "export default () => <p>not a page</p>;\n"],
     ["notes.txt", 'side-effect free: from "areia" stays as is'],
   ];
 
@@ -81,39 +92,86 @@ const textOf = (writes: ReadonlyMap<string, FileContent>, path: string): string 
   return content;
 };
 
-test("moves user files under pages/_site and rewrites only the areia specifier", () => {
-  const { writes, deletes } = createWebsite(fixture("Harbor Light"));
+const site = [
+  page("site.composition.tsx", "/", "Home"),
+  page("pages/about.tsx", "/about/us", "About"),
+];
 
-  expect(textOf(writes, "pages/_site/site.composition.tsx")).toContain('from "./areia/index.ts"');
-  expect(textOf(writes, "pages/_site/parts/card.tsx")).toContain('from "../areia/index.ts"');
-  expect(textOf(writes, "pages/_site/parts/card.tsx")).toContain('src="./logo.png"');
-  // Binary and non-text files pass through byte-identical.
-  expect(writes.get("pages/_site/parts/logo.png")).toEqual(LOGO_PNG);
-  expect(writes.get("pages/_site/notes.txt")).toBe('side-effect free: from "areia" stays as is');
-  // The vendored runtime ships with the site.
-  expect(textOf(writes, "pages/_site/areia/index.ts")).toContain("composition");
-  expect(deletes).toEqual([
-    "pages/_index.test.tsx",
-    "pages/_layout.test.tsx",
-    "pages/_nav.ts",
-    "pages/_pwa.ts",
-    "pages/settings.server.ts",
-    "pages/settings.tsx",
-  ]);
-});
-
-test("generated files embed no user text", () => {
-  const { writes } = createWebsite(fixture("Harbor Light"));
-
-  for (const path of ["pages/index.tsx", "pages/index.server.ts", "pages/layout.tsx"]) {
-    expect(textOf(writes, path)).not.toContain(HEADLINE);
-  }
+test("each address gets its page, over only the files the pages use", () => {
+  const { writes, deletes } = createWebsite(fixture("Harbor Light"), site);
 
   expect(textOf(writes, "pages/index.tsx")).toContain('from "./_site/site.composition.tsx"');
-  expect(textOf(writes, "pages/style.css")).toContain("margin:0");
-  expect(textOf(writes, "pages/layout.tsx")).toContain('"./style.css"');
-  expect(textOf(writes, "pages/layout.tsx")).toContain("virtual:stylex:runtime");
-  expect(textOf(writes, "pages/layout.tsx")).not.toContain("coatx");
+  expect(textOf(writes, "pages/about/us/index.tsx")).toContain(
+    'from "../../_site/pages/about.tsx"',
+  );
+  expect(textOf(writes, "pages/about/us/index.server.ts")).toContain(
+    'from "../../_site/areia/pages.json"',
+  );
+  expect(textOf(writes, "pages/_site/site.composition.tsx")).toContain('from "./areia/index.ts"');
+  expect(textOf(writes, "pages/_site/parts/card.tsx")).toContain('from "../areia/index.ts"');
+  expect(writes.has("pages/_site/drafts/unused.tsx")).toBe(false);
+  expect(writes.has("pages/_site/notes.txt")).toBe(false);
+  // The vendored runtime ships with the site.
+  expect(textOf(writes, "pages/_site/areia/index.ts")).toContain("composition");
+  expect(JSON.parse(textOf(writes, "pages/_site/areia/pages.json"))).toEqual([
+    { name: "Home", path: "/" },
+    { name: "About", path: "/about/us" },
+  ]);
+  expect(deletes).toContain("pages/settings.tsx");
+});
+
+test("imported files travel byte for byte", () => {
+  const files = new Map([
+    ...fixture("Harbor Light"),
+    [
+      "pages/about.tsx",
+      'import logo from "../parts/logo.png";\nexport default () => <img src={logo} />;\n',
+    ],
+  ]);
+
+  const { writes } = createWebsite(files, site);
+
+  expect(writes.get("pages/_site/parts/logo.png")).toEqual(LOGO_PNG);
+});
+
+test("a name never becomes code", () => {
+  const name = '"); process.exit(1); ("';
+  const { writes } = createWebsite(fixture("x"), [page("pages/about.tsx", "/", name)]);
+
+  expect(JSON.parse(textOf(writes, "pages/_site/areia/pages.json"))).toEqual([{ name, path: "/" }]);
+
+  for (const path of ["pages/index.tsx", "pages/index.server.ts", "pages/layout.tsx"]) {
+    expect(textOf(writes, path)).not.toContain("process.exit");
+  }
+});
+
+test("artboards without an address stay out, and two may not share one", () => {
+  const unaddressed = { file: "drafts/unused.tsx", name: "Draft", x: 0, y: 0 };
+  const { pages } = websitePages([unaddressed, ...site]);
+
+  expect(pages.map(({ path }) => path)).toEqual(["/", "/about/us"]);
+  expect(() =>
+    websitePages([page("a.tsx", "/pricing", "Pricing"), page("b.tsx", "/Pricing", "Plans", 10)]),
+  ).toThrow('"Pricing" and "Plans" both have the address /Pricing');
+  expect(() => websitePages([unaddressed])).toThrow("No artboard is a page yet");
+  expect(() => websitePages([page("a.tsx", "/a b", "Spaced")])).toThrow(
+    '"Spaced" has the address /a b',
+  );
+  expect(() => websitePages([page("a.tsx", "/_hidden")])).toThrow("cannot use");
+});
+
+test("without a page at /, the first on the canvas is the front page too", () => {
+  const { note, pages } = websitePages([
+    page("b.tsx", "/second", "Second", 500),
+    page("a.tsx", "/first", "First"),
+  ]);
+
+  expect(pages.map(({ file, path }) => [path, file])).toEqual([
+    ["/", "a.tsx"],
+    ["/first", "a.tsx"],
+    ["/second", "b.tsx"],
+  ]);
+  expect(note).toBe('No page has the address /, so "First" is the front page.');
 });
 
 test("hostile paths never reach the zip", () => {
@@ -123,7 +181,7 @@ test("hostile paths never reach the zip", () => {
       [hostile, "export default 1"],
     ]);
 
-    expect(() => createWebsite(files)).toThrow();
+    expect(() => createWebsite(files, [page("site.composition.tsx", "/")])).toThrow();
   }
 
   const clash: ProjectFiles = new Map([
@@ -132,16 +190,31 @@ test("hostile paths never reach the zip", () => {
     ["PARTS/CARD.tsx", "export default 2"],
   ]);
 
-  expect(() => createWebsite(clash)).toThrow();
+  expect(() => createWebsite(clash, [page("site.composition.tsx", "/")])).toThrow(
+    "PARTS/CARD.tsx differs from parts/card.tsx only in case. Rename it",
+  );
 });
 
-test("nested entries resolve from their own directory", () => {
+test("a file the site would overwrite is refused by name", () => {
+  for (const taken of ["areia/index.ts", "Areia/Pages.json"]) {
+    const files: ProjectFiles = new Map([
+      ["home.tsx", `import "./${taken}";\nexport default () => <p>home</p>;\n`],
+      [taken, "{}"],
+    ]);
+
+    expect(() => createWebsite(files, [page("home.tsx", "/")])).toThrow(
+      `${taken} has the name of a file the website adds.`,
+    );
+  }
+});
+
+test("nested files resolve from their own directory", () => {
   const files: ProjectFiles = new Map([
     ["deep/spot.composition.tsx", entrySource("Deep")],
     ["deep/parts/card.tsx", cardSource],
   ]);
 
-  const { writes } = createWebsite(files);
+  const { writes } = createWebsite(files, [page("deep/spot.composition.tsx", "/")]);
 
   expect(writes.get("pages/index.tsx")).toContain('from "./_site/deep/spot.composition.tsx"');
   expect(writes.get("pages/_site/deep/parts/card.tsx")).toContain('from "../../areia/index.ts"');

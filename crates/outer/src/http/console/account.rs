@@ -19,13 +19,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use maud::{html, Markup};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::actions::tool_response;
 use super::{guard, nostore_json, ok_json};
 use crate::accounts::{self, AccountError};
-use crate::auth::{self, now_ms};
+use crate::auth::{self, now_ms, shell};
 
 pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
@@ -661,7 +662,7 @@ fn confirm_sentence(scope: &str) -> String {
     if scope == crate::alerts::SCOPE_BILLING {
         "Click below to stop getting billing emails from Outer. \
          Payment failure, Pro ending and app deletion warnings will stop. \
-         Your plan still changes on schedule — you just won't be warned. \
+         Your plan still changes on schedule. You just won't be warned. \
          Change your mind anytime in the console under Account."
             .to_string()
     } else if scope == crate::alerts::SCOPE_INACTIVITY {
@@ -699,8 +700,9 @@ async fn unsubscribe_confirm(
     let Some(target) = crate::alerts::verify_unsubscribe_any(&key, &token) else {
         return unsubscribe_page(
             "Link not valid",
-            "This unsubscribe link is not valid. It may be from an older email — \
-             manage email alerts in the console under Account.",
+            html! {
+                p { "This unsubscribe link is not valid. It may be from an older email. Manage email alerts in the console under Account." }
+            },
             &crate::alerts::manage_url(&issuer),
         );
     };
@@ -711,14 +713,13 @@ async fn unsubscribe_confirm(
     let manage = manage_for_scope(&state.mcp.pool, &issuer, &scope).await;
     unsubscribe_page(
         "Confirm unsubscribe",
-        &format!(
-            "{} \
-             <form method=\"post\" action=\"/console/alerts/unsubscribe\"> \
-             <input type=\"hidden\" name=\"token\" value=\"{token}\"> \
-             <button type=\"submit\">Turn off {} emails</button></form>",
-            confirm_sentence(&scope),
-            crate::alerts::scope_label(&scope),
-        ),
+        html! {
+            p { (confirm_sentence(&scope)) }
+            form method="post" action="/console/alerts/unsubscribe" {
+                input type="hidden" name="token" value=(token);
+                button type="submit" { "Turn off " (crate::alerts::scope_label(&scope)) " emails" }
+            }
+        },
         &manage,
     )
 }
@@ -750,8 +751,9 @@ async fn unsubscribe_apply(
     let Some(target) = crate::alerts::verify_unsubscribe_any(&key, &token) else {
         return unsubscribe_page(
             "Link not valid",
-            "This unsubscribe link is not valid. It may be from an older email — \
-             manage email alerts in the console under Account.",
+            html! {
+                p { "This unsubscribe link is not valid. It may be from an older email. Manage email alerts in the console under Account." }
+            },
             &crate::alerts::manage_url(&issuer),
         );
     };
@@ -787,41 +789,43 @@ async fn unsubscribe_apply(
         }
         unsubscribe_page(
             "Unsubscribed",
-            &format!(
-                "You will no longer get {} emails from Outer. \
-                 Change your mind anytime in the console under Account.",
-                crate::alerts::scope_label(&scope),
-            ),
+            html! {
+                p {
+                    "You will no longer get " (crate::alerts::scope_label(&scope)) " emails from Outer. "
+                    "Change your mind anytime in the console under Account."
+                }
+            },
             &manage,
         )
     } else {
         unsubscribe_page(
             "Something went wrong",
-            "Outer could not update your email settings. Try again from the console under Account.",
+            html! {
+                p { "Outer could not update your email settings. Try again from the console under Account." }
+            },
             &manage,
         )
     }
 }
 
-/// The shared 200-HTML shell for the unsubscribe pages (`message` may
-/// carry the confirmation form; it is server-rendered from a verified
-/// token, never from request text).
-fn unsubscribe_page(title: &str, message: &str, manage: &str) -> Response {
+/// The shared 200 page of the unsubscribe steps.
+fn unsubscribe_page(title: &str, body: Markup, manage: &str) -> Response {
     (
         StatusCode::OK,
         [
             ("cache-control", "no-store"),
             ("content-type", "text/html; charset=utf-8"),
+            ("content-security-policy", shell::CSP.as_str()),
+            ("referrer-policy", "no-referrer"),
         ],
-        format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\">\
-             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-             <title>{title} — Outer</title></head>\
-             <body style=\"font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;\">\
-             <h1>{title}</h1><p>{message}</p>\
-             <p><a href=\"{manage}\">Manage email alerts in the console</a></p>\
-             </body></html>"
-        ),
+        shell::layout(
+            title,
+            html! {
+                (body)
+                div.links { a.button.plain href=(manage) { "Manage email alerts in the console" } }
+            },
+        )
+        .into_string(),
     )
         .into_response()
 }

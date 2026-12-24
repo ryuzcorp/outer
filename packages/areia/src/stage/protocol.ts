@@ -1,4 +1,6 @@
 /* oxlint-disable anti-slop/no-runtime-typeof, eslint/complexity, eslint/no-nested-ternary, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type -- the wire parser: narrowing untrusted postMessage payloads with typeof, one branch per message kind and dictionary reads are the job. The exported parse functions ARE the I/O boundary; every consumer branches on their typed output. */
+import type { AudioTrack } from "./audio.ts";
+
 /** One picture's memory bound: an 8k bitmap is 256 MiB of RGBA. */
 export const MAX_SHOT_PIXELS = 67_108_864;
 
@@ -55,6 +57,15 @@ const MAX_ASSET_BYTES = 40_000_000;
 const MAX_CSS_BYTES = 8_000_000;
 const MAX_SNAPSHOT_SCALE = 4;
 
+/** Longest side of one picture: past this a canvas stops drawing. */
+export const MAX_PICTURE_SIDE = 16_384;
+
+/** Longest timeline an artboard may have, and the latest time to draw. */
+const MAX_TIME_MS = 3_600_000;
+
+/** Sounds one artboard may bring into a video. */
+const MAX_TRACKS = 64;
+
 /** Editor to frame. `token` is a random secret minted per iframe. */
 export type EditorMessage =
   | {
@@ -74,11 +85,17 @@ export type EditorMessage =
       readonly css: string;
       /** Imported files by path, as data URLs. Bitmaps only for now. */
       readonly assets: Readonly<Record<string, string>>;
-      readonly duration: number | null;
       readonly time: number;
     }
   | { readonly kind: "seek"; readonly token: string; readonly ms: number }
-  | { readonly kind: "play"; readonly token: string; readonly on: boolean }
+  | {
+      /** Animate from `from` to `end` on the frame's own clock; `seek` stops. */
+      readonly kind: "play";
+      readonly token: string;
+      readonly from: number;
+      readonly end: number;
+      readonly loop: boolean;
+    }
   | { readonly kind: "freeze"; readonly token: string }
   | { readonly kind: "thaw"; readonly token: string }
   | {
@@ -114,6 +131,26 @@ export type EditorMessage =
       readonly requestId: number;
       /** Device pixels per artboard pixel. */
       readonly scale: number;
+    }
+  | {
+      /** One export frame: the artboard held at an exact time and drawn. */
+      readonly kind: "render";
+      readonly token: string;
+      readonly requestId: number;
+      /** Exact time in ms; null draws once every entrance has played. */
+      readonly ms: number | null;
+      /** Device pixels per artboard pixel. */
+      readonly scale: number;
+      /** Grow to the height of the content, not only the artboard's. */
+      readonly full: boolean;
+      /** Leave out the white paper behind the artboard. */
+      readonly transparent: boolean;
+    }
+  | {
+      /** List the sounds the artboard plays. */
+      readonly kind: "tracks";
+      readonly token: string;
+      readonly requestId: number;
     }
   | {
       readonly kind: "ping";
@@ -167,6 +204,38 @@ export type FrameMessage =
       readonly bitmap: ImageBitmap;
       readonly width: number;
       readonly height: number;
+    }
+  | {
+      readonly kind: "rendered";
+      readonly token: string;
+      readonly requestId: number;
+      readonly ok: true;
+      /** Transferred; its intrinsic size equals the claimed one. */
+      readonly bitmap: ImageBitmap;
+      readonly width: number;
+      readonly height: number;
+    }
+  | {
+      readonly kind: "rendered";
+      readonly token: string;
+      readonly requestId: number;
+      readonly ok: false;
+      readonly error: string;
+    }
+  | {
+      readonly kind: "tracks";
+      readonly token: string;
+      readonly requestId: number;
+      readonly ok: true;
+      /** `src` is a project file's path, or the data URL the project wrote. */
+      readonly tracks: readonly AudioTrack[];
+    }
+  | {
+      readonly kind: "tracks";
+      readonly token: string;
+      readonly requestId: number;
+      readonly ok: false;
+      readonly error: string;
     }
   | {
       readonly kind: "frame-error";
@@ -260,6 +329,71 @@ const isBox = (value: unknown): value is FrameBox => {
   );
 };
 
+/** Time or length inside a timeline. */
+const isTime = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_TIME_MS;
+
+/**
+ * A picture whose claimed size is its real one, inside the memory bound.
+ * The intrinsic size is the truth: a claim that disagrees with the bitmap,
+ * or a product past the bound, is closed by the caller.
+ */
+const pictureOf = (
+  data: Record<string, unknown>,
+): { bitmap: ImageBitmap; height: number; width: number } | null => {
+  if (
+    !isBitmap(data.bitmap) ||
+    !isInt(data.width, 1, MAX_PICTURE_SIDE) ||
+    !isInt(data.height, 1, MAX_PICTURE_SIDE) ||
+    data.bitmap.width !== data.width ||
+    data.bitmap.height !== data.height ||
+    data.width * data.height > MAX_SHOT_PIXELS
+  ) {
+    return null;
+  }
+
+  return { bitmap: data.bitmap, height: data.height, width: data.width };
+};
+
+/** The listed sounds, or null when any one is out of range. */
+const tracksOf = (value: unknown): AudioTrack[] | null => {
+  if (!Array.isArray(value) || value.length > MAX_TRACKS) {
+    return null;
+  }
+
+  const tracks: AudioTrack[] = [];
+  let total = 0;
+
+  for (const track of value) {
+    if (
+      !isRecord(track) ||
+      // An imported sound arrives whole, as large as the file it came from.
+      !isString(track.src, MAX_ASSET_BYTES) ||
+      !isTime(track.start) ||
+      !isTime(track.offset) ||
+      !isTime(track.fadeIn) ||
+      !isTime(track.fadeOut) ||
+      !(track.duration === undefined || isTime(track.duration)) ||
+      !(typeof track.volume === "number" && track.volume >= 0 && track.volume <= 100)
+    ) {
+      return null;
+    }
+
+    total += track.src.length;
+    tracks.push({
+      duration: track.duration,
+      fadeIn: track.fadeIn,
+      fadeOut: track.fadeOut,
+      offset: track.offset,
+      src: track.src,
+      start: track.start,
+      volume: track.volume,
+    });
+  }
+
+  return total > MAX_ASSET_BYTES ? null : tracks;
+};
+
 const tokenOf = (message: Record<string, unknown>): string | null =>
   isString(message.token, 256) ? message.token : null;
 
@@ -275,7 +409,9 @@ const DROP_KINDS = {
   painted: true,
   pong: true,
   ready: true,
+  rendered: true,
   shot: true,
+  tracks: true,
   window: true,
 } satisfies Record<string, true>;
 
@@ -399,31 +535,43 @@ export const parseFrameMessage = (data: unknown): FrameMessage | null => {
 
       case "shot": {
         const token = tokenOf(data);
+        const picture = pictureOf(data);
 
-        // The intrinsic size is the truth: a claim that disagrees with the
-        // bitmap, or a product past the memory bound, is closed by the
-        // caller and never reaches a card.
-        if (
-          token === null ||
-          !isInt(data.requestId, 0, 2 ** 31) ||
-          !isBitmap(data.bitmap) ||
-          !isInt(data.width, 1, 16_384) ||
-          !isInt(data.height, 1, 16_384) ||
-          data.bitmap.width !== data.width ||
-          data.bitmap.height !== data.height ||
-          data.width * data.height > MAX_SHOT_PIXELS
-        ) {
+        return token === null || picture === null || !isInt(data.requestId, 0, 2 ** 31)
+          ? null
+          : { ...picture, kind: "shot", requestId: data.requestId, token };
+      }
+
+      case "rendered":
+      case "tracks": {
+        const token = tokenOf(data);
+        const { requestId } = data;
+
+        if (token === null || !isInt(requestId, 0, 2 ** 31)) {
           return null;
         }
 
-        return {
-          bitmap: data.bitmap,
-          height: data.height,
-          kind: "shot",
-          requestId: data.requestId,
-          token,
-          width: data.width,
-        };
+        if (data.ok === false) {
+          return isString(data.error, 4096)
+            ? { error: data.error, kind: data.kind, ok: false, requestId, token }
+            : null;
+        }
+
+        if (data.ok !== true) {
+          return null;
+        }
+
+        if (data.kind === "rendered") {
+          const picture = pictureOf(data);
+
+          return picture === null
+            ? null
+            : { ...picture, kind: "rendered", ok: true, requestId, token };
+        }
+
+        const tracks = tracksOf(data.tracks);
+
+        return tracks === null ? null : { kind: "tracks", ok: true, requestId, token, tracks };
       }
 
       case "frame-error": {
@@ -555,22 +703,7 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
           return null;
         }
 
-        const duration =
-          data.duration === null
-            ? null
-            : typeof data.duration === "number" &&
-                Number.isFinite(data.duration) &&
-                data.duration > 0 &&
-                data.duration <= 3_600_000
-              ? data.duration
-              : undefined;
-
-        if (
-          duration === undefined ||
-          typeof data.time !== "number" ||
-          !Number.isFinite(data.time) ||
-          data.time < 0
-        ) {
+        if (typeof data.time !== "number" || !Number.isFinite(data.time) || data.time < 0) {
           return null;
         }
 
@@ -578,7 +711,6 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
           assets,
           conceal,
           css: data.css,
-          duration,
           entry: data.entry,
           height: size.height,
           kind: "load",
@@ -597,7 +729,15 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
       }
 
       case "play": {
-        return typeof data.on === "boolean" ? { kind: "play", on: data.on, token } : null;
+        return typeof data.from === "number" &&
+          Number.isFinite(data.from) &&
+          data.from >= 0 &&
+          typeof data.end === "number" &&
+          Number.isFinite(data.end) &&
+          data.end > 0 &&
+          typeof data.loop === "boolean"
+          ? { end: data.end, from: data.from, kind: "play", loop: data.loop, token }
+          : null;
       }
 
       case "freeze": {
@@ -664,6 +804,33 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
               scale: data.scale,
               token,
             }
+          : null;
+      }
+
+      case "render": {
+        return isInt(data.requestId, 0, 2 ** 31) &&
+          (data.ms === null || isTime(data.ms)) &&
+          typeof data.scale === "number" &&
+          Number.isFinite(data.scale) &&
+          data.scale > 0 &&
+          data.scale <= MAX_SNAPSHOT_SCALE &&
+          typeof data.full === "boolean" &&
+          typeof data.transparent === "boolean"
+          ? {
+              full: data.full,
+              kind: "render",
+              ms: data.ms,
+              requestId: data.requestId,
+              scale: data.scale,
+              token,
+              transparent: data.transparent,
+            }
+          : null;
+      }
+
+      case "tracks": {
+        return isInt(data.requestId, 0, 2 ** 31)
+          ? { kind: "tracks", requestId: data.requestId, token }
           : null;
       }
 

@@ -18,9 +18,10 @@ use axum::routing::get;
 use axum::{Form, Router};
 use maud::{html, Markup};
 
-use super::console::{fetch_ok, layout, SIGNIN_CSP};
+use super::console::fetch_ok;
 use crate::accounts;
 use crate::auth;
+use crate::auth::shell::{self, layout};
 
 pub fn routes() -> Router<super::AppState> {
     Router::new().route("/keys", get(keys_get).post(keys_post))
@@ -114,7 +115,7 @@ fn page(status: StatusCode, body: Markup) -> Response {
         status,
         [
             ("content-type", "text/html; charset=utf-8"),
-            ("content-security-policy", SIGNIN_CSP),
+            ("content-security-policy", shell::CSP.as_str()),
             ("cache-control", "no-store"),
             ("pragma", "no-cache"),
             ("referrer-policy", "no-referrer"),
@@ -135,23 +136,22 @@ fn see_other(to: &str) -> Response {
 }
 
 fn key_form(error: Option<&str>, name: Option<&str>) -> Markup {
+    let described = error.map(|_| "key-error");
     layout(
         "Create an API key",
         html! {
-            p { "Create an API key for scripts and MCP clients without OAuth. Send it as " code { "Authorization: Bearer <key>" } "." }
-            @if let Some(error) = error {
-                p style="color:#a00" { (error) }
-            }
+            p.quiet { "Create an API key for scripts and MCP clients without OAuth. Send it as " code.head { "Authorization: Bearer <key>" } "." }
+            (shell::error("key-error", error))
             form method="post" action="/keys" {
-                label {
-                    "Key name (optional)" br;
-                    input type="text" name="name" value=(name.unwrap_or("")) maxlength="100"
-                        autocomplete="off" style="width:100%;padding:.5rem;margin:.25rem 0";
+                label for="name" {
+                    "Key name (optional)"
+                    input type="text" name="name" id="name" value=(name.unwrap_or("")) maxlength="100"
+                        autocomplete="off" autofocus[error.is_some()]
+                        aria-describedby=[described];
                 }
-                br;
-                button type="submit" style="padding:.5rem 1rem" { "Create API key" }
+                button type="submit" { "Create API key" }
             }
-            p { a href="/console" { "Console" } }
+            div.links { a.button.plain href="/console" { "Console" } }
         },
     )
 }
@@ -160,14 +160,10 @@ fn key_page(key: &str) -> Markup {
     layout(
         "API key created",
         html! {
-            p style="color:#a00" { "Copy it now; it is shown once." }
-            p {
-                code style="display:block;padding:.5rem;background:#eee;word-break:break-all;user-select:all" {
-                    (key)
-                }
-            }
-            p { "Send it as " code { "Authorization: Bearer <key>" } "." }
-            p { a href="/console" { "Console" } }
+            p { "Copy it now; it is shown once." }
+            code.key { (key) }
+            p.quiet { "Send it as " code.head { "Authorization: Bearer <key>" } "." }
+            a.button.plain href="/console" { "Console" }
         },
     )
 }

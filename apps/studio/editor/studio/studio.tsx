@@ -34,13 +34,16 @@ import { atom, untrack, watch } from "ilha";
 import type { AtomHandle } from "ilha";
 import { History, Moon, Redo2, Sun, Undo2 } from "lucide";
 
+import { ExportButton } from "../export/export-dialog.tsx";
 import { Icon } from "../icon.tsx";
 import { Layers } from "../layers/layers.tsx";
 import { isContainer } from "../layers/rows.ts";
-import { stepFrame } from "../math.ts";
 import { elementAt } from "../selection.ts";
 import type { Anchor, SelectedElement, Selection } from "../selection.ts";
-import { Transport } from "../transport.tsx";
+import { usePlayback } from "../timeline/playback.ts";
+import { showPreview } from "../timeline/preview.ts";
+import { Timeline } from "../timeline/timeline.tsx";
+import type { SourceChange } from "../timeline/timeline.tsx";
 import { InfiniteCanvas } from "./canvas.tsx";
 import type { CanvasShot, CardStore, StudioActions, TextDraft } from "./cards.ts";
 import { createCardStore, syncCards, writeCard } from "./cards.ts";
@@ -58,9 +61,6 @@ import { ArtboardShotError } from "./shot-error.ts";
 import { StageChrome } from "./stage-chrome.tsx";
 import { SnapshotQueue } from "./snapshot-queue.ts";
 import { useStudio } from "./store.ts";
-
-/** A component that renders nothing: Transport only reads the composition's size and timing. */
-const NullView = (): null => null;
 
 /** The document classes behind the dark theme. Referenced here so the
  * theme CSS ships with the editor bundle, whatever the shell bakes in. */
@@ -380,7 +380,6 @@ interface StudioBox {
   readonly stale: Set<string>;
   readonly hosts: Map<string, FrameHost>;
   hoverTimer: number;
-  playHandle: number;
   readonly snapshots: SnapshotQueue;
   readonly snapping: Set<string>;
   visibleIds: string[];
@@ -427,8 +426,6 @@ export const Studio = () => {
   const hoveredRaw = atom<string | null>(null);
   const dwell = atom<string | null>(null);
   const selection = atom<Selection | null>(null);
-  const playTime = atom(0);
-  const playing = atom(false);
   const zoom = atom(0.35);
   const pan = atom({ x: 80, y: 60 });
   const recent = atom<readonly string[]>([]);
@@ -466,7 +463,6 @@ export const Studio = () => {
       stale: new Set<string>(),
       hosts: new Map<string, FrameHost>(),
       hoverTimer: 0,
-      playHandle: 0,
       snapshots: new SnapshotQueue(),
       snapping: new Set<string>(),
       // SAFETY: the canvas starts with nothing visible; the empty array is exactly string[] by construction.
@@ -497,6 +493,12 @@ export const Studio = () => {
 
   const cards = (): CardStore => box().cards;
   const timeOf = (id: string): number => cards().values.get(id)?.time ?? 0;
+
+  const playback = usePlayback({
+    host: (id) => box().hosts.get(id),
+    setTime: (id, ms) => writeCard(cards(), id, { time: ms }),
+    timeOf,
+  });
 
   /** Ids whose card is live right now. */
   const liveSet = (): Set<string> => {
@@ -1043,11 +1045,6 @@ export const Studio = () => {
     });
   };
 
-  const stopPlay = (): void => {
-    playing.set(false);
-    cancelAnimationFrame(box().playHandle);
-  };
-
   const sendPresence = (id: string | null): void => {
     if (id === null) {
       studio.select(null);
@@ -1087,7 +1084,7 @@ export const Studio = () => {
       }
     }
 
-    stopPlay();
+    playback.pause();
     box().direct?.hover(null);
     setSelection(null);
     selectedId.set(id);
@@ -1095,7 +1092,7 @@ export const Studio = () => {
 
     if (id) {
       recent.set([id, ...recent().filter((entry) => entry !== id)].slice(0, 10));
-      playTime.set(timeOf(id));
+      playback.time.set(timeOf(id));
     }
 
     sendPresence(id);
@@ -1241,7 +1238,7 @@ export const Studio = () => {
       return false;
     }
 
-    stopPlay();
+    playback.pause();
     setSelection({ at: element, copy: at.copy });
     sendPresence(id);
     studio.note("");
@@ -1326,6 +1323,72 @@ export const Studio = () => {
     } catch {
       // Unparseable sources cannot take an edit: the note already names
       // the breakage, and undoing the agent restores the element.
+    }
+  };
+
+  /** Follow one character of a file through everyone's edits. */
+  const hold = (file: string, start: number): (() => number | null) => {
+    const anchor = studio.anchor(file, start);
+
+    return () => anchor && studio.locate(anchor);
+  };
+
+  /** A timeline change to the current source, as an undo step of its own. */
+  const writeSource = ({ file, write }: SourceChange): string | null => {
+    const before = String(studio.state().files.get(file));
+
+    try {
+      const edits = diffToEdits(file, before, write(before));
+      studio.beginDrag();
+      applyText(edits);
+      studio.beginDrag();
+
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
+
+  /** The selected board's frame with a change applied, or as the document has it. */
+  const previewSource = (change: SourceChange | null): void => {
+    const id = selectedId();
+    const state = studio.state();
+    const board = state.manifest.artboards.find((entry) => entry.id === id);
+    const host = board && box().hosts.get(board.id);
+
+    if (!board || !host) {
+      return;
+    }
+
+    if (!change) {
+      reloadHost(board.id);
+
+      return;
+    }
+
+    try {
+      const before = String(state.files.get(change.file));
+      const files = new Map(state.shown).set(change.file, change.write(before));
+
+      showPreview(host, {
+        artboard: board,
+        assets: studio.assets(files),
+        entries: state.manifest.artboards.map((entry) => entry.file),
+        files,
+        time: timeOf(board.id),
+      });
+    } catch {
+      // A change that does not build has no preview; the release says why.
+    }
+  };
+
+  const setDuration = (duration: number): void => {
+    const id = selectedId();
+
+    if (id) {
+      studio.beginDrag();
+      studio.canvas([{ duration, id, op: "set" }]);
+      studio.beginDrag();
     }
   };
 
@@ -1436,68 +1499,6 @@ export const Studio = () => {
     studio.beginDrag();
   };
 
-  const seekSelected = (ms: number): void => {
-    const id = selectedId();
-
-    const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
-
-    if (!id || !board?.duration) {
-      return;
-    }
-
-    const clamped = Math.min(Math.max(ms, 0), board.duration);
-    playTime.set(clamped);
-    writeCard(cards(), id, { time: clamped });
-    box().hosts.get(id)?.seek(clamped);
-  };
-
-  const togglePlay = (): void => {
-    const id = selectedId();
-
-    const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
-
-    if (!id || !board?.duration) {
-      return;
-    }
-
-    if (playing()) {
-      stopPlay();
-      box().hosts.get(id)?.seek(playTime());
-
-      return;
-    }
-
-    playing.set(true);
-    let last = performance.now();
-
-    const tick = (now: number): void => {
-      if (!playing()) {
-        return;
-      }
-
-      const ms = (playTime() + now - last) % (board.duration ?? 1);
-      last = now;
-      playTime.set(ms);
-      box().hosts.get(id)?.seek(ms);
-      box().playHandle = requestAnimationFrame(tick);
-    };
-
-    box().playHandle = requestAnimationFrame(tick);
-  };
-
-  const step = (frames: number): void => {
-    const id = selectedId();
-
-    const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
-
-    if (!id || !board?.duration) {
-      return;
-    }
-
-    stopPlay();
-    seekSelected(stepFrame(playTime(), frames, { duration: board.duration, frameRate: 30 }));
-  };
-
   const onHover = (id: string | null): void => {
     const prev = hoveredRaw();
     hoveredRaw.set(id);
@@ -1581,6 +1582,11 @@ export const Studio = () => {
       host.subscribe((message) => {
         if (message.kind === "painted" && !box().loads.has(id)) {
           landed(id);
+        }
+
+        // A build that lands after a seek or Play missed it.
+        if (message.kind === "loaded") {
+          playback.loaded(id);
         }
       });
     } else {
@@ -2019,7 +2025,7 @@ export const Studio = () => {
     signal.addEventListener("abort", () => {
       media.removeEventListener("change", onMedia);
       dpr.removeEventListener("change", onDpr);
-      stopPlay();
+      playback.pause();
       box().shotWorker?.terminate();
       box().shotWorker = null;
       box().snapshots.dispose();
@@ -2141,6 +2147,16 @@ export const Studio = () => {
           <span {...stylex.attrs(styles.status)} role="status" />
         )}
         {backed ? null : <ShortcutHelp />}
+        {backed ? null : (
+          <ExportButton
+            key="export"
+            artboards={state.manifest.artboards}
+            build={box().project}
+            files={state.shown}
+            selected={selectedId()}
+            time={timeOf}
+          />
+        )}
         <Tooltip>
           <TooltipTrigger
             aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
@@ -2221,22 +2237,17 @@ export const Studio = () => {
               />
             )}
           </div>
-          {selected?.duration && !backed ? (
-            <Transport
-              key="transport"
-              composition={{
-                duration: selected.duration,
-                frameRate: 30,
-                height: selected.height,
-                name: selected.name,
-                view: NullView,
-                width: selected.width,
-              }}
-              onStep={step}
-              onToggle={togglePlay}
-              playing={playing()}
-              status=""
-              time={playTime}
+          {selected && !backed ? (
+            <Timeline
+              key={`timeline:${selected.id}`}
+              artboard={selected}
+              element={picked}
+              files={state.shown}
+              onDuration={setDuration}
+              onHold={hold}
+              onPreview={previewSource}
+              onWrite={writeSource}
+              playback={playback}
             />
           ) : null}
         </div>

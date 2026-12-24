@@ -58,102 +58,38 @@ const pageFor = async (view: string): Promise<Page> => {
   return page;
 };
 
-/** Pixels of `image` outside the 3x3 neighbourhood range of `site`. */
-const strayPixels = (page: Page, site: string, image: string): Promise<number> => {
-  const shots: [string, string] = [site, image];
-
-  return page.evaluate(async ([siteShot, imageShot]: [string, string]) => {
-    // oxlint-disable-next-line unicorn/consistent-function-scoping -- decode runs in the browser, so it must be defined inside evaluate.
-    const decode = async (base64: string): Promise<ImageData> => {
-      const response = await fetch(`data:image/png;base64,${base64}`);
-      const bitmap = await createImageBitmap(await response.blob());
-      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-      const context = canvas.getContext("2d");
-
-      if (context === null) {
-        throw new Error("2d context is unavailable");
-      }
-
-      context.drawImage(bitmap, 0, 0);
-
-      return context.getImageData(0, 0, bitmap.width, bitmap.height);
-    };
-
-    const a = await decode(siteShot);
-    const b = await decode(imageShot);
-
-    if (a.width !== b.width || a.height !== b.height) {
-      return Number.POSITIVE_INFINITY;
-    }
-
-    const isStray = (x: number, y: number): boolean => {
-      for (let channel = 0; channel < 3; channel += 1) {
-        let low = 255;
-        let high = 0;
-
-        for (let near = 0; near < 9; near += 1) {
-          const row = y - 1 + Math.floor(near / 3);
-          const column = x - 1 + (near % 3);
-          const value = a.data[(row * a.width + column) * 4 + channel] ?? 0;
-          low = Math.min(low, value);
-          high = Math.max(high, value);
-        }
-
-        const actual = b.data[(y * b.width + x) * 4 + channel] ?? 0;
-
-        if (actual < low - 2 || actual > high + 2) {
-          return true;
-        }
-      }
-
-      return false;
-    };
-
-    let count = 0;
-
-    for (let y = 1; y < a.height - 1; y += 1) {
-      for (let x = 1; x < a.width - 1; x += 1) {
-        count += Number(isStray(x, y));
-      }
-    }
-
-    return count;
-  }, shots);
-};
-
 const seekClock = (page: Page, ms: number): Promise<void> =>
   page.evaluate((at: number) => window.__areia.seekClock(at), ms);
 
 const rect = (page: Page, selector: string): Promise<{ height: number; width: number } | null> =>
   page.evaluate((query: string) => window.__areia.rect(query), selector);
 
-test("random seek equals sequential for nested clips, past the end and back", async () => {
+const shotAt = async (page: Page, ms: number): Promise<Buffer> => {
+  await seekClock(page, ms);
+
+  return page.screenshot();
+};
+
+/** The picture at each time, reached in the order given, on one page. */
+const framesAfter = async (history: readonly number[]): Promise<Map<number, Buffer>> => {
   const page = await pageFor("nested");
+  const frames = new Map<number, Buffer>();
 
-  const draw = async (history: readonly number[]): Promise<Map<number, Buffer>> => {
-    await page.evaluate((name: string) => window.__areia.openStage(name), "nested");
+  for (const at of history) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- seeks must run in order; the history is the test.
+    frames.set(at, await shotAt(page, at));
+  }
 
-    const frames = new Map<number, Buffer>();
+  await page.close();
 
-    for (const at of history) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- seeks must run in order; the history is the test.
-      const shot = await page.evaluate((ms: number) => window.__areia.drawStage(ms), at);
+  return frames;
+};
 
-      frames.set(at, Buffer.from(shot, "base64"));
-    }
-
-    await page.evaluate(() => window.__areia.disposeStage());
-
-    return frames;
-  };
-
+test("random seek equals sequential for nested clips, past the end and back", async () => {
   const sequential = [0, 400, 900, 1100, 1600, 2100, 2400, 1800, 1200, 3200, 500, 1200];
-
   const shuffled = [2900, 100, 2400, 0, 3100, 1600, 500, 3200, 2100, 400, 900, 1200];
-
-  // Sequential: two stages on one page would fight over the shared canvas.
-  const fromSequential = await draw(sequential);
-  const fromShuffled = await draw(shuffled);
+  const fromSequential = await framesAfter(sequential);
+  const fromShuffled = await framesAfter(shuffled);
 
   for (const [at, frame] of fromSequential) {
     const other = fromShuffled.get(at);
@@ -164,42 +100,32 @@ test("random seek equals sequential for nested clips, past the end and back", as
 
     expect(frame.equals(other)).toBe(true);
   }
-
-  await page.close();
 }, 120_000);
 
 test("direct seek matches stepped seek at clip edges", async () => {
-  const page = await pageFor("nested");
-
   for (const at of [0, 999, 1000, 1500, 2300, 3000, 3999]) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- stages share one page and must run in order.
-    const direct = await page.evaluate(async (ms: number) => {
-      await window.__areia.openStage("nested");
-      const shot = await window.__areia.drawStage(ms);
-      window.__areia.disposeStage();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each time needs a fresh page.
+    const direct = await pageFor("nested");
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one seek, then its picture.
+    const expected = await shotAt(direct, at);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- pages close before the next time.
+    await direct.close();
 
-      return shot;
-    }, at);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each time needs a fresh page.
+    const stepped = await pageFor("nested");
 
-    // oxlint-disable-next-line eslint/no-await-in-loop -- stages share one page and must run in order.
-    const stepped = await page.evaluate(async (ms: number) => {
-      await window.__areia.openStage("nested");
+    for (let step = 0; step <= at; step += 250) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- stepped seeks must run in order.
+      await seekClock(stepped, step);
+    }
 
-      for (let step = 0; step <= ms; step += 250) {
-        // oxlint-disable-next-line eslint/no-await-in-loop -- stepped seeks must run in order.
-        await window.__areia.drawStage(step);
-      }
+    // oxlint-disable-next-line eslint/no-await-in-loop -- the last seek, then its picture.
+    const actual = await shotAt(stepped, at);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- pages close before the next time.
+    await stepped.close();
 
-      const shot = await window.__areia.drawStage(ms);
-      window.__areia.disposeStage();
-
-      return shot;
-    }, at);
-
-    expect(Buffer.from(direct, "base64").equals(Buffer.from(stepped, "base64"))).toBe(true);
+    expect(actual.equals(expected)).toBe(true);
   }
-
-  await page.close();
 }, 120_000);
 
 test("clip content is hidden outside its window", async () => {
@@ -339,7 +265,7 @@ test("video export has the frames, fps, duration and an audible audio track", as
   const mp4 = path.join(directory, "song.mp4");
   await writeFile(
     mp4,
-    Buffer.from(await page.evaluate(() => window.__areia.exportVideo("song")), "base64"),
+    Buffer.from(await page.evaluate(() => window.__areia.encodeVideo()), "base64"),
   );
   await page.close();
 
@@ -384,114 +310,24 @@ test("video export has the frames, fps, duration and an audible audio track", as
   expect(rms(samples, 67_200, 91_200)).toBeGreaterThan(0.2);
 }, 180_000);
 
-test("a still equals the live page stopped at the same time", async () => {
-  for (const at of [0, 1200, 2500]) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- each timestamp needs a fresh page.
-    const live = await pageFor("nested");
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the stop must run in order.
-    await live.evaluate((ms: number) => window.__areia.stopAt(ms), at);
-
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the screenshot needs the stop.
-    const shot = await live.screenshot();
-
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the still needs its own stage.
-    const still = await live.evaluate((ms: number) => window.__areia.exportStill("nested", ms), at);
-
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the comparison needs the pixels.
-    const stray = await strayPixels(live, shot.toString("base64"), still);
-
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the page must close before the next timestamp.
-    await live.close();
-
-    expect(stray).toBe(0);
-  }
-}, 120_000);
-
-test("export is identical at deviceScaleFactor 1 and 2", async () => {
-  const one = await browser.newPage({ viewport: { height: 180, width: 320 } });
-  await one.goto(`${origin}index.html?view=nested`);
-
-  const two = await browser.newPage({
-    deviceScaleFactor: 2,
-    viewport: { height: 180, width: 320 },
-  });
-
-  await two.goto(`${origin}index.html?view=nested`);
-
-  const [first, second] = await Promise.all([
-    one.evaluate((ms: number) => window.__areia.exportStill("nested", ms), 1200),
-    two.evaluate((ms: number) => window.__areia.exportStill("nested", ms), 1200),
-  ]);
-
-  expect(first).toBe(second);
-  await one.close();
-  await two.close();
-});
-
-test("export is identical when the page is shown scaled down with a transform", async () => {
-  const plain = await pageFor("nested");
-
-  const expected = await plain.evaluate(
-    (ms: number) => window.__areia.exportStill("nested", ms),
-    1200,
-  );
-
-  const framed = await browser.newPage({
-    viewport: { height: 400, width: 800 },
-  });
-
-  await framed.goto(`${origin}index.html?view=nested`);
-
-  const actual = await framed.evaluate(async (url: string) => {
-    const frame = document.createElement("iframe");
-    frame.style.cssText =
-      "width:320px;height:180px;transform:scale(0.5);transform-origin:top left;";
-    frame.src = url;
-    document.body.append(frame);
-    const loaded = Promise.withResolvers<null>();
-    frame.addEventListener("load", () => loaded.resolve(null));
-    await loaded.promise;
-    const api = frame.contentWindow?.__areia;
-
-    if (api === undefined) {
-      throw new Error("iframe has no stage api");
-    }
-
-    return api.exportStill("nested", 1200);
-  }, `${origin}index.html?view=nested`);
-
-  expect(actual).toBe(expected);
-  await plain.close();
-  await framed.close();
-});
-
-test("an abort rejects the export with EXPORT_ABORTED", async () => {
+test("an abort rejects the video with EXPORT_ABORTED", async () => {
   const page = await pageFor("song");
 
-  const result = await page.evaluate(() => window.__areia.exportVideoAborted("song"));
+  const result = await page.evaluate(() => window.__areia.encodeVideoAborted());
 
   expect(result).toEqual({ code: "EXPORT_ABORTED", frames: 3 });
   await page.close();
 }, 120_000);
 
-test("export errors name Chrome and secure pages", async () => {
-  const paint = await pageFor("nested");
-  await paint.evaluate(() => {
-    Reflect.deleteProperty(CanvasRenderingContext2D.prototype, "drawElementImage");
-  });
-  await expect(
-    paint.evaluate((ms: number) => window.__areia.exportStill("nested", ms), 0),
-  ).rejects.toThrow(/Chrome or Edge 157/u);
-  await paint.close();
-
-  const insecure = await pageFor("song");
-  await insecure.evaluate(() => {
+test("a browser without WebCodecs says it cannot make videos", async () => {
+  const page = await pageFor("song");
+  await page.evaluate(() => {
     Reflect.set(globalThis, "VideoEncoder", undefined);
   });
-  await expect(insecure.evaluate(() => window.__areia.exportVideo("song"))).rejects.toThrow(
-    /HTTPS or localhost/u,
+  await expect(page.evaluate(() => window.__areia.encodeVideo())).rejects.toThrow(
+    /cannot make videos/u,
   );
-  await insecure.close();
+  await page.close();
 });
 
 test("seeking 200 elements stays cheap", async () => {
@@ -516,31 +352,14 @@ test("seeking 200 elements stays cheap", async () => {
 
 test("a video in a clip uses local time", async () => {
   const page = await pageFor("video");
-  await page.evaluate((name: string) => window.__areia.openStage(name), "video");
-  await page.evaluate((ms: number) => window.__areia.drawStage(ms), 1500);
+  const video = "[data-testid=vid]";
 
-  const at = await page.evaluate(
-    (query: string) => window.__areia.stageVideoTime(query),
-    "[data-testid=vid]",
-  );
+  const at = await page.evaluate((query: string) => window.__areia.syncVideo(query, 1500), video);
 
-  if (at === null) {
-    throw new Error("video has no currentTime");
-  }
+  expect(Math.abs((at ?? 9) - 1)).toBeLessThan(0.2);
 
-  expect(Math.abs(at - 1)).toBeLessThan(0.2);
-  await page.evaluate((ms: number) => window.__areia.drawStage(ms), 200);
+  const early = await page.evaluate((query: string) => window.__areia.syncVideo(query, 200), video);
 
-  const early = await page.evaluate(
-    (query: string) => window.__areia.stageVideoTime(query),
-    "[data-testid=vid]",
-  );
-
-  if (early === null) {
-    throw new Error("video has no currentTime");
-  }
-
-  expect(early).toBeLessThan(0.2);
-  await page.evaluate(() => window.__areia.disposeStage());
+  expect(early ?? 9).toBeLessThan(0.2);
   await page.close();
 }, 60_000);

@@ -94,6 +94,50 @@ impl PinnedClients {
     }
 }
 
+/// The name a client chose for itself, made safe to show in a sentence: one
+/// line, at most 60 characters, and nothing invisible, so it can neither
+/// reorder the words around it nor push the host out of sight. `None` when
+/// nothing readable is left.
+pub(crate) fn display_name(raw: &str) -> Option<String> {
+    let visible: String = raw
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !is_invisible(*c))
+        .collect();
+    let name: String = visible
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(60)
+        .collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Characters without a glyph: direction marks, joiners, fillers and tags.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// A resolved client: what the consent page labels and where it may return.
 #[derive(Debug, Clone)]
 pub struct ClientDoc {
@@ -298,7 +342,10 @@ async fn dcr_client(pool: &SqlitePool, client_id: &str) -> anyhow::Result<Option
         let loopback_only =
             !redirect_uris.is_empty() && redirect_uris.iter().all(|uri| is_loopback_uri(uri));
         ClientDoc {
-            name: name.unwrap_or_else(|| host.clone()),
+            name: name
+                .as_deref()
+                .and_then(display_name)
+                .unwrap_or_else(|| host.clone()),
             host,
             redirect_uris,
             // Only operator-created rows carry `verified = 1`: DCR clients
@@ -391,7 +438,7 @@ async fn fetch_cimd(
     let name = doc
         .get("client_name")
         .and_then(|name| name.as_str())
-        .map(str::to_string)
+        .and_then(display_name)
         .unwrap_or_else(|| host.clone());
     let loopback_only = redirect_uris.iter().all(|uri| is_loopback_uri(uri));
     // Backdate so `fetched_at + 24 h` is the exact expiry.
@@ -455,7 +502,10 @@ async fn cached_doc(
         !redirect_uris.is_empty() && redirect_uris.iter().all(|uri| is_loopback_uri(uri));
     Ok(Some(ClientDoc {
         client_id: client_id.to_string(),
-        name: name.unwrap_or_else(|| host.clone()),
+        name: name
+            .as_deref()
+            .and_then(display_name)
+            .unwrap_or_else(|| host.clone()),
         host,
         redirect_uris,
         verified: true,
@@ -514,6 +564,24 @@ fn scrubbed(err: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_name_cannot_hide_or_reorder_the_sentence_around_it() {
+        assert_eq!(
+            display_name("  Claude \n Code ").as_deref(),
+            Some("Claude Code")
+        );
+        assert_eq!(
+            display_name("Outer\u{202e}evil").as_deref(),
+            Some("Outerevil")
+        );
+        assert_eq!(display_name("Café 日本").as_deref(), Some("Café 日本"));
+        for blank in ["", " ", "\u{200b}", "\u{3164}\u{2060}", "\u{0}"] {
+            assert_eq!(display_name(blank), None, "{blank:?}");
+        }
+        let long = display_name(&"a b".repeat(4000)).expect("a name");
+        assert!(long.chars().count() <= 60);
+    }
 
     #[test]
     fn redirect_exact_except_loopback_ignores_port() {
