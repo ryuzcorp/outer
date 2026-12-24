@@ -4,6 +4,7 @@ import path from "node:path";
 import { expect, test } from "vite-plus/test";
 
 import type { ProjectFiles } from "../src/project.ts";
+import { compileEntries } from "../src/compiler/index.ts";
 import { readElements } from "../src/source/elements.ts";
 import { parseSource } from "../src/source/parse.ts";
 import { readStyle, writeStyle } from "../src/source/style.ts";
@@ -427,12 +428,140 @@ test("round trips JSX text with markup characters, quotes, emoji and spaces", ()
   }
 });
 
-test("a line break in JSX text becomes the space it would render as", () => {
-  const source = "export const A = () => <h1>hi</h1>;";
+test("a line break in JSX text is kept as a string expression with pre-line", () => {
+  const source = "export default () => <h1>hi</h1>;";
   const files = new Map([["a.tsx", source]]);
   const text = findText(files, "a.tsx", source.indexOf("<h1"));
 
-  expect(text && writeText(files, text, "one\n  two").source).toBe(source.replace("hi", "one two"));
+  if (!text) {
+    throw new Error("no editable text");
+  }
+
+  const { source: out } = writeText(files, text, "one\n  two");
+  const next = new Map([["a.tsx", out]]);
+  const again = findText(next, "a.tsx", out.indexOf("<h1"));
+
+  expect(again?.value).toBe("one\n  two");
+  expect(out).toContain('whiteSpace: "pre-line"');
+
+  const compiled = compileEntries(next, ["a.tsx"]);
+  expect(compiled.css).toContain("white-space:pre-line");
+});
+
+test("adding a line break forks a shared style instead of leaking whiteSpace", () => {
+  const source = `import * as stylex from "@stylexjs/stylex";
+const styles = stylex.create({
+  title: { fontSize: 32 },
+});
+export default () => (
+  <div>
+    <h1 {...stylex.attrs(styles.title)}>First</h1>
+    <h1 {...stylex.attrs(styles.title)}>Second</h1>
+  </div>
+);
+`;
+
+  const files = new Map([["a.tsx", source]]);
+  const text = findText(files, "a.tsx", source.indexOf("<h1"));
+
+  if (!text) {
+    throw new Error("no editable text");
+  }
+
+  const { source: out } = writeText(files, text, "Line 1\nLine 2");
+  const firstH1 = out.indexOf("<h1");
+  const secondH1 = out.indexOf("<h1", firstH1 + 1);
+  const elements = readElements(out);
+
+  expect(elements.find((element) => element.start === firstH1)?.styles).not.toEqual([
+    "styles.title",
+  ]);
+  expect(elements.find((element) => element.start === secondH1)?.styles).toEqual(["styles.title"]);
+  expect(findText(new Map([["a.tsx", out]]), "a.tsx", firstH1)?.value).toBe("Line 1\nLine 2");
+  expect(() => compileEntries(new Map([["a.tsx", out]]), ["a.tsx"])).not.toThrow();
+});
+
+test("line breaks in a cross-file component prop work when whiteSpace preserves them, else refuse", () => {
+  const heroWithout = `export const Hero = ({ title }: { title: string }) => <h1>{title}</h1>;`;
+
+  const heroWith = `import * as stylex from "@stylexjs/stylex";
+const styles = stylex.create({ title: { whiteSpace: "pre-wrap" } });
+export const Hero = ({ title }: { title: string }) => <h1 {...stylex.attrs(styles.title)}>{title}</h1>;`;
+
+  const page = `import { Hero } from "./hero.tsx";
+export default () => <Hero title="Hello" />;`;
+
+  const withoutFiles = new Map([
+    ["hero.tsx", heroWithout],
+    ["page.tsx", page],
+  ]);
+
+  const lockedText = findText(withoutFiles, "hero.tsx", heroWithout.indexOf("<h1"));
+
+  if (!lockedText) {
+    throw new Error("no editable text");
+  }
+
+  expect(() => writeText(withoutFiles, lockedText, "Line 1\nLine 2")).toThrow(
+    expect.objectContaining({ code: "EDIT_LOCKED" }),
+  );
+
+  const withFiles = new Map([
+    ["hero.tsx", heroWith],
+    ["page.tsx", page],
+  ]);
+
+  const okText = findText(withFiles, "hero.tsx", heroWith.indexOf("<h1"));
+
+  if (!okText) {
+    throw new Error("no editable text");
+  }
+
+  const { file, source: out } = writeText(withFiles, okText, "Line 1\nLine 2");
+  expect(file).toBe("page.tsx");
+  expect(
+    findText(
+      new Map([
+        ["hero.tsx", heroWith],
+        ["page.tsx", out],
+      ]),
+      "hero.tsx",
+      heroWith.indexOf("<h1"),
+    )?.value,
+  ).toBe("Line 1\nLine 2");
+});
+
+test("emptied text elements stay editable and containers stay non-text", () => {
+  for (const tag of ["h1", "p", "button", "a", "span", "div"] as const) {
+    const source = `export default () => <${tag}>Hello</${tag}>;`;
+    const files = new Map([["a.tsx", source]]);
+    const initial = findText(files, "a.tsx", source.indexOf(`<${tag}`));
+
+    if (!initial) {
+      throw new Error(`no editable text on ${tag}`);
+    }
+
+    const { source: emptied } = writeText(files, initial, "");
+    const emptiedFiles = new Map([["a.tsx", emptied]]);
+    const afterEmpty = findText(emptiedFiles, "a.tsx", emptied.indexOf(`<${tag}`));
+
+    expect(afterEmpty?.value, tag).toBe("");
+    expect(afterEmpty?.locked, tag).toBeUndefined();
+
+    if (!afterEmpty) {
+      throw new Error(`lost text on ${tag}`);
+    }
+
+    const { source: refilled } = writeText(emptiedFiles, afterEmpty, "Again");
+    expect(
+      findText(new Map([["a.tsx", refilled]]), "a.tsx", refilled.indexOf(`<${tag}`))?.value,
+      tag,
+    ).toBe("Again");
+    expect(() => parseSource(refilled), tag).not.toThrow();
+  }
+
+  const box = "export default () => <div></div>;";
+  expect(findText(new Map([["a.tsx", box]]), "a.tsx", box.indexOf("<div"))).toBeNull();
 });
 
 test("text laid out over several lines keeps its indentation", () => {

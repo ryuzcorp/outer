@@ -16,15 +16,23 @@ import type {
 import { resolveImport } from "../project.ts";
 import type { ProjectFiles } from "../project.ts";
 import { AreiaError } from "../runtime/error.ts";
+import { bareAttrs, styleCalls } from "./elements.ts";
 import {
   importedNames,
   isStringLiteral,
   jsxName,
+  keyOf,
   parseSource,
+  readLiteral,
   sliceOf,
+  styleNamespaces,
   tagOf,
   walk,
 } from "./parse.ts";
+import { propertyOf } from "./sheet.ts";
+import { splice } from "./splice.ts";
+import { setStyles } from "./styling.ts";
+import { readTree } from "./tree.ts";
 
 export interface TextSource {
   readonly file: string;
@@ -34,9 +42,53 @@ export interface TextSource {
   /** Decides how the text is escaped. */
   readonly place: "attribute" | "code" | "jsx";
   readonly value: string;
+  /** The element whose rendered text this edits, when known. */
+  readonly host?: {
+    readonly file: string;
+    readonly start: number;
+  };
   /** Why the text cannot be edited. Absent when it can. */
   readonly locked?: string;
 }
+
+/** Host elements whose empty body still holds editable text. */
+const TEXT_TAGS = new Set([
+  "a",
+  "blockquote",
+  "button",
+  "caption",
+  "cite",
+  "code",
+  "dd",
+  "dt",
+  "em",
+  "figcaption",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "label",
+  "legend",
+  "li",
+  "mark",
+  "p",
+  "pre",
+  "q",
+  "small",
+  "span",
+  "strong",
+  "sub",
+  "summary",
+  "sup",
+  "td",
+  "th",
+  "time",
+]);
+
+/** `whiteSpace` values that render literal `\n` characters as line breaks. */
+const PRESERVES_BREAKS = new Set(["break-spaces", "pre", "pre-line", "pre-wrap"]);
 
 /** A place in a project's syntax. */
 interface Site {
@@ -293,24 +345,52 @@ export const findText = (files: ProjectFiles, file: string, start: number): Text
     }
   });
 
-  const children = (elements[0]?.children ?? []).filter((child) => isContent(site, child));
+  const [element] = elements;
 
+  if (!element) {
+    return null;
+  }
+
+  const host = { file, start };
+  const children = element.children.filter((child) => isContent(site, child));
   const [child] = children;
 
-  if (!child || children.every(({ type }) => type === "JSXElement")) {
+  if (!child) {
+    const tag = tagOf(element);
+
+    if (
+      tag !== null &&
+      TEXT_TAGS.has(tag) &&
+      element.closingElement !== null &&
+      element.children.every(({ type }) => type === "JSXText")
+    ) {
+      return {
+        end: element.closingElement.start,
+        file,
+        host,
+        place: "jsx",
+        start: element.openingElement.end,
+        value: "",
+      };
+    }
+
+    return null;
+  }
+
+  if (children.every(({ type }) => type === "JSXElement")) {
     return null;
   }
 
   if (children.length > 1) {
-    return lockedAt(site, child, "is mixed with other content");
+    return { ...lockedAt(site, child, "is mixed with other content"), host };
   }
 
   if (child.type === "JSXText") {
-    return readJsxText(site, child);
+    return { ...readJsxText(site, child), host };
   }
 
   return child.type === "JSXExpressionContainer" && child.expression.type !== "JSXEmptyExpression"
-    ? readExpression(files, site, child.expression)
+    ? { ...readExpression(files, site, child.expression), host }
     : null;
 };
 
@@ -320,16 +400,139 @@ export interface EditedFile {
   readonly source: string;
 }
 
-const WRITERS = {
-  attribute: (value) => `"${encode(value, /["&\n\r]/gu)}"`,
-  code: (value) => JSON.stringify(value),
-  // JSX would fold line breaks into spaces anyway.
-  jsx: (value) => encode(value.replaceAll(/\s*\n\s*/gu, " "), /[&<>{}]/gu),
-} satisfies Record<TextSource["place"], (value: string) => string>;
+/** Inline `whiteSpace` value on `element`: `undefined` when absent, `null` when computed. */
+const inlineWhiteSpace = (source: string, element: JSXElement): string | null | undefined => {
+  const inline = element.openingElement.attributes
+    .filter((attribute) => attribute.type === "JSXAttribute")
+    .find((attribute) => jsxName(attribute) === "style");
+
+  if (!inline) {
+    return undefined;
+  }
+
+  const expression =
+    inline.value?.type === "JSXExpressionContainer" ? inline.value.expression : null;
+
+  if (expression?.type !== "ObjectExpression") {
+    return null;
+  }
+
+  const prop = propertyOf(source, expression, "whiteSpace");
+
+  if (!prop) {
+    return undefined;
+  }
+
+  return readLiteral(source, prop.value)?.text ?? null;
+};
+
+/** Local names aliased to one namespace of `styles`: `const { h1 } = styles`. */
+const styleAliases = (
+  source: string,
+  body: Program["body"],
+  namespaces: ReadonlySet<string>,
+): Map<string, string> => {
+  const aliases = new Map<string, string>();
+
+  walk(body, (node) => {
+    if (node.type !== "VariableDeclarator" || node.init === null) {
+      return;
+    }
+
+    const { id, init } = node;
+
+    if (id.type === "Identifier" && init.type === "MemberExpression") {
+      const target = sliceOf(source, init);
+
+      if (namespaces.has(target)) {
+        aliases.set(id.name, target);
+      }
+    } else if (id.type === "ObjectPattern" && init.type === "Identifier") {
+      for (const property of id.properties) {
+        if (property.type === "Property" && property.value.type === "Identifier") {
+          const target = `${init.name}.${keyOf(source, property.key)}`;
+
+          if (namespaces.has(target)) {
+            aliases.set(property.value.name, target);
+          }
+        }
+      }
+    }
+  });
+
+  return aliases;
+};
+
+const styleArgId = (
+  source: string,
+  argument: Node,
+  aliases: ReadonlyMap<string, string>,
+): string | undefined => {
+  if (argument.type === "MemberExpression") {
+    return sliceOf(source, argument);
+  }
+
+  return argument.type === "Identifier" ? aliases.get(argument.name) : undefined;
+};
+
+/** Whether the element at `start` already renders literal `\n` as line breaks. */
+const preservesBreaks = (source: string, start: number): boolean => {
+  const tree = readTree(source);
+  const element = tree.elements.get(start);
+
+  if (!element) {
+    return false;
+  }
+
+  const inline = inlineWhiteSpace(source, element);
+
+  if (inline !== undefined) {
+    return inline !== null && PRESERVES_BREAKS.has(inline);
+  }
+
+  const namespaces = new Map(
+    styleNamespaces(source, tree.body).map((entry) => [entry.id, entry] as const),
+  );
+
+  const aliases = styleAliases(source, tree.body, new Set(namespaces.keys()));
+  let whiteSpace: string | null = null;
+
+  for (const call of styleCalls(source, bareAttrs(source, tree.body), element)) {
+    for (const argument of call.arguments) {
+      const raw = styleArgId(source, argument, aliases);
+      const entry = raw === undefined ? undefined : namespaces.get(raw);
+
+      const prop =
+        entry?.value && !entry.dynamic && !entry.spread
+          ? propertyOf(source, entry.value, "whiteSpace")
+          : undefined;
+
+      if (!prop) {
+        continue;
+      }
+
+      const target =
+        prop.value.type === "ObjectExpression"
+          ? propertyOf(source, prop.value, "default")?.value
+          : prop.value;
+
+      whiteSpace = target ? (readLiteral(source, target)?.text ?? null) : null;
+    }
+  }
+
+  return whiteSpace !== null && PRESERVES_BREAKS.has(whiteSpace);
+};
+
+const isTextTagAt = (source: string, start: number): boolean => {
+  const element = readTree(source).elements.get(start);
+  const tag = element ? tagOf(element) : null;
+
+  return tag !== null && TEXT_TAGS.has(tag);
+};
 
 export const writeText = (
   files: ProjectFiles,
-  { end, file, locked, place, start }: TextSource,
+  { end, file, host, locked, place, start }: TextSource,
   value: string,
 ): EditedFile => {
   if (locked !== undefined) {
@@ -337,9 +540,43 @@ export const writeText = (
   }
 
   const source = String(files.get(file));
+  const hasBreak = /[\r\n]/u.test(value);
 
-  return {
-    file,
-    source: source.slice(0, start) + WRITERS[place](value) + source.slice(end),
-  };
+  let written: string;
+
+  if (place === "attribute") {
+    written = `"${encode(value, /["&\n\r]/gu)}"`;
+  } else if (place === "code") {
+    written = JSON.stringify(value);
+  } else if (hasBreak) {
+    written = `{${JSON.stringify(value)}}`;
+  } else if (value === "" && host && host.file === file && !isTextTagAt(source, host.start)) {
+    // Non-text containers keep an explicit empty string so they stay editable.
+    written = '{""}';
+  } else {
+    written = encode(value, /[&<>{}]/gu);
+  }
+
+  const spliced = splice(source, [{ end, start, text: written }]);
+
+  if (hasBreak && host !== undefined) {
+    const hostSource = host.file === file ? spliced.source : String(files.get(host.file) ?? "");
+    const hostStart = host.file === file ? spliced.at(host.start) : host.start;
+
+    if (!preservesBreaks(hostSource, hostStart)) {
+      if (host.file !== file) {
+        throw new AreiaError(
+          "EDIT_LOCKED",
+          `Line breaks need whiteSpace set on the element in ${host.file} first.`,
+        );
+      }
+
+      return {
+        file,
+        source: setStyles(spliced.source, hostStart, { whiteSpace: "pre-line" }).source,
+      };
+    }
+  }
+
+  return { file, source: spliced.source };
 };
