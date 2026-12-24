@@ -15,6 +15,7 @@ import type { SelectedElement } from "./selection.ts";
 import { ArtboardForm } from "./studio/artboard-form.tsx";
 import type { ArtboardActions } from "./studio/artboard-form.tsx";
 import { Field, follow, valueOf } from "./studio/field.tsx";
+import { kindName } from "./layers/names.ts";
 import { StyleGroups } from "./studio/style-groups.tsx";
 import type { StyleChange } from "./studio/style-groups.tsx";
 
@@ -110,7 +111,10 @@ export const Inspector = (props: InspectorProps) => {
   return (
     <aside {...stylex.attrs(styles.root)} aria-label="Inspector">
       <div>
-        <h2 {...stylex.attrs(styles.heading)}>&lt;{source.tag}&gt;</h2>
+        <h2 {...stylex.attrs(styles.heading)}>
+          {COMPONENT.test(source.tag) ? source.tag : kindName(source, code)}{" "}
+          <code {...stylex.attrs(styles.hint)}>&lt;{source.tag}&gt;</code>
+        </h2>
         <p {...stylex.attrs(styles.hint)}>{file}</p>
       </div>
       {text ? (

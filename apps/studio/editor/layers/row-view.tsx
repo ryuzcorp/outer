@@ -25,6 +25,7 @@ import type { IconNode } from "lucide";
 
 import { ariaFlag } from "../aria.ts";
 import { Icon } from "../icon.tsx";
+import { kindName } from "./names.ts";
 import type { Row } from "./rows.ts";
 
 export const ROW_HEIGHT = 28;
@@ -116,6 +117,8 @@ export interface RowActions {
 
 export interface RowViewProps {
   readonly row: Row;
+  /** The source of the open artboard, to name its elements by kind. */
+  readonly code: string;
   readonly index: number;
   readonly top: number;
   readonly selected: boolean;
@@ -127,8 +130,19 @@ export interface RowViewProps {
   readonly actions: RowActions;
 }
 
-const Name = ({ row, renaming, actions }: RowViewProps) => {
-  const label = row.kind === "artboard" ? row.board.name : row.layer.label;
+/** An element's own words, else what kind of thing it is. */
+const titleOf = (row: Row, code: string): string => {
+  if (row.kind === "artboard") {
+    return row.board.name;
+  }
+
+  const { layer } = row;
+
+  return layer.label === layer.tag ? kindName(layer, code) : layer.label;
+};
+
+const Name = ({ row, code, renaming, actions }: RowViewProps) => {
+  const label = titleOf(row, code);
 
   if (!renaming) {
     return (

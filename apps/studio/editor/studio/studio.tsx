@@ -193,7 +193,10 @@ const layerView = (
   const own = board ? commands().ownElement() : null;
   const layer = own === null ? null : (locateLayer(tree, own)?.layer ?? null);
 
-  return { layout: layer !== null && isContainer(layer), own, tree };
+  const file = board?.file ?? "";
+  const code = String(files.get(file) ?? "");
+
+  return { code, file, layout: layer !== null && isContainer(layer), own, tree };
 };
 
 /** Static header button classes: one string each, shared by every render. */
@@ -2089,7 +2092,7 @@ export const Studio = () => {
   const { redoable } = state;
   const isDark = dark();
 
-  const { layout, own, tree } = layerView(
+  const { code, file, layout, own, tree } = layerView(
     box().model,
     state.files,
     backed ? null : selected,
@@ -2199,10 +2202,11 @@ export const Studio = () => {
           <Layers
             key="layers"
             artboards={state.manifest.artboards}
+            code={code}
             element={own}
             layers={tree}
             onClose={() => toggleLayers(false)}
-            onHold={(start) => hold(selected?.file ?? "", start)}
+            onHold={(start) => hold(file, start)}
             onHover={(start) => direct().hover(start)}
             onMove={(start, to, place) => commands().move(start, to, place)}
             onPick={(start) => {

@@ -70,6 +70,8 @@ export interface LayersProps {
   readonly selected: string | null;
   /** The selected artboard's element tree. */
   readonly layers: readonly Layer[];
+  /** The source `layers` was read from. */
+  readonly code: string;
   /** Where the selected element starts in that artboard's file. */
   readonly element: number | null;
   readonly onSelect: (id: string) => void;
@@ -375,6 +377,7 @@ export const Layers = (props: LayersProps) => {
             return row ? (
               <RowView
                 actions={actions}
+                code={props.code}
                 index={item.index}
                 inside={dropping?.place === "inside" && dropping.index === item.index}
                 key={row.key}
