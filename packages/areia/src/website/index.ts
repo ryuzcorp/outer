@@ -13,6 +13,7 @@
 import { checkProjectPath } from "../live/paths.ts";
 import { isTextFile } from "../project.ts";
 import type { FileContent, ProjectFiles } from "../project.ts";
+import { AreiaError } from "../runtime/error.ts";
 import { runtimeFiles } from "../runtime-files.ts";
 import { websitePages } from "./pages.ts";
 import type { PageArtboard, WebsitePage } from "./pages.ts";
@@ -47,6 +48,12 @@ const runtimeTarget = (sitePath: string): string => {
 
 /** Where the page list lives: the only generated file that holds user text. */
 const LIST = "pages/_site/areia/pages.json";
+
+/** What the site adds beside the project's files, where a project file of
+ * the same name in any capitals would be lost. */
+const ADDED = new Set(
+  [...runtimeFiles.keys(), "pages.json"].map((name) => `areia/${name}`.toLowerCase()),
+);
 
 /** The route files of the page at `index`: `/a/b` lives in `pages/a/b/`. */
 const routeFiles = ({ file, path }: WebsitePage, index: number): [string, string][] => {
@@ -167,7 +174,9 @@ export const createWebsite = (
     const problem = checkProjectPath(path, taken);
 
     if (problem !== null) {
-      throw new Error(`cannot export ${path}: ${problem}`);
+      const said = problem.includes(path) ? problem : `${path} is ${problem}`;
+
+      throw new AreiaError("VALUE_INVALID", `${said}. Rename it, then export again.`);
     }
 
     taken.add(path);
@@ -183,6 +192,13 @@ export const createWebsite = (
   const writes = new Map<string, FileContent>();
 
   for (const path of used) {
+    if (ADDED.has(path.toLowerCase())) {
+      throw new AreiaError(
+        "VALUE_INVALID",
+        `${path} has the name of a file the website adds. Rename it, then export again.`,
+      );
+    }
+
     // SAFETY: usedFiles only names files the project holds.
     const content = files.get(path) as FileContent;
 

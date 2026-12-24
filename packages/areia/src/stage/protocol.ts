@@ -367,7 +367,8 @@ const tracksOf = (value: unknown): AudioTrack[] | null => {
   for (const track of value) {
     if (
       !isRecord(track) ||
-      !isString(track.src, MAX_MODULE_BYTES) ||
+      // An imported sound arrives whole, as large as the file it came from.
+      !isString(track.src, MAX_ASSET_BYTES) ||
       !isTime(track.start) ||
       !isTime(track.offset) ||
       !isTime(track.fadeIn) ||

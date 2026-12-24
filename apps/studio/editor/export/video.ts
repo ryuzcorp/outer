@@ -29,6 +29,11 @@ const refusal = (error: AreiaError): string => {
 
   const said = error.message.charAt(0).toUpperCase() + error.message.slice(1);
 
+  // Something about the artboard itself, which another browser would not mend.
+  if (error.code === "VALUE_INVALID") {
+    return `${said}.`;
+  }
+
   return `${said}. Use a recent Chrome or Edge on a computer.`;
 };
 

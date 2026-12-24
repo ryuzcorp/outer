@@ -7,9 +7,9 @@ import { finishSignIn } from "../../server/oauth.ts";
 export const GET = defineHandler((context) =>
   respond(
     Effect.gen(function* steps() {
-      yield* requireStudioAccount(context);
+      const studio = yield* requireStudioAccount(context);
 
-      return yield* finishSignIn(context);
+      return yield* finishSignIn(context, studio);
     }),
   ),
 );

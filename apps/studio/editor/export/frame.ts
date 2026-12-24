@@ -7,7 +7,7 @@ import type { CompiledProject } from "areia/compiler";
 import type { Artboard, AudioTrack } from "areia/stage";
 
 import { FRAME_CSP, acquireFrameId, frameUrl, releaseFrameId } from "../studio/artboard.ts";
-import { FrameHost } from "../studio/frames.ts";
+import { FrameHost, HANG_RETIRED } from "../studio/frames.ts";
 import type { RenderRequest } from "../studio/frames.ts";
 import { ArtboardShotError } from "../studio/shot-error.ts";
 import { ExportError } from "./errors.ts";
@@ -26,6 +26,9 @@ export interface ExportFrame {
 
 const STOPPED =
   "This artboard stopped answering while it was drawn. Check it for an endless loop, then try again.";
+
+const FLOODED =
+  "This artboard kept flooding Studio with messages and was stopped. Check it for a loop that posts them, then try again.";
 
 const HIDDEN =
   "The export stopped because this tab was hidden. Keep Studio in front and try again.";
@@ -82,10 +85,15 @@ export const openExportFrame = async (
   document.body.append(holder);
   holder.showPopover();
 
+  /** Why the host gave up on the frame, once it has. */
+  let retired: string | null = null;
+
   const host = new FrameHost(iframe, {
     flood: "kill",
-    // Every request has its own deadline, and reports the failure itself.
-    onDead: () => null,
+    // Whatever was waiting fails with it, and reports the failure itself.
+    onDead: (message) => {
+      retired = message === HANG_RETIRED ? STOPPED : FLOODED;
+    },
     onFailed: () => null,
     watch: false,
   });
@@ -124,12 +132,12 @@ export const openExportFrame = async (
       // A frame that broke or went quiet may still be spinning.
       wedged = true;
 
-      throw new ExportError(
+      const said =
         error instanceof ArtboardShotError
           ? `This artboard could not be drawn: ${error.message}`
-          : STOPPED,
-        { cause: error },
-      );
+          : STOPPED;
+
+      throw new ExportError(retired ?? said, { cause: error });
     }
   };
 

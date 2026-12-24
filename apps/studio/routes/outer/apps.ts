@@ -7,9 +7,9 @@ import { account } from "../../server/outer.ts";
 export const GET = defineHandler((context) =>
   respond(
     Effect.gen(function* steps() {
-      yield* requireStudioAccount(context);
+      const studio = yield* requireStudioAccount(context);
 
-      return yield* account(context);
+      return yield* account(context, studio);
     }),
   ),
 );

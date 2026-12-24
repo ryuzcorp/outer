@@ -21,7 +21,7 @@ import { buildAndServe } from "./serve.ts";
 import type { Served } from "./serve.ts";
 import "./studio-probe.ts";
 
-const PORT = 5250;
+const PORT = 5258;
 
 const run = promisify(execFile);
 
@@ -317,6 +317,16 @@ window.createImageBitmap = () => real(small);\n${PLAIN}`,
     "stopped answering",
   ],
   [
+    "floods the editor while its fonts never load",
+    `let token;
+addEventListener("message", (event) => { token = event.data?.token ?? token; });
+Object.defineProperty(document, "fonts", { value: { ready: new Promise(() => {}) } });
+setInterval(() => {
+  for (let i = 0; i < 100; i += 1) parent.postMessage({ kind: "pong", requestId: 1e6, token }, "*");
+}, 10);\n${PLAIN}`,
+    "flooding Studio",
+  ],
+  [
     "stops being painted",
     `Object.defineProperty(HTMLCanvasElement.prototype, "onpaint", { set() {} });\n${PLAIN}`,
     "not painted",
@@ -600,6 +610,49 @@ test("a sound from an address is refused, and never fetched", async () => {
   expect(await failed.textContent()).toContain("will not fetch");
   expect(heard).toEqual([]);
 }, 60_000);
+
+/** 25 minutes of silence, built where the artboard runs: under 12 MB as a
+ * file, near 290 MB once decoded. */
+const LONG_SOUND = `import { Audio } from "areia";
+
+const rate = 8000;
+// One byte after the header and then whole triples, so the silence can be
+// repeated as base64 instead of encoded, which would stall the frame.
+const triples = (rate * 1500) / 3;
+const samples = 1 + triples * 3;
+const head = new Uint8Array(45).fill(128);
+const header = new DataView(head.buffer);
+const text = (at, value) => head.set([...value].map((c) => c.charCodeAt(0)), at);
+text(0, "RIFF");
+header.setUint32(4, 36 + samples, true);
+text(8, "WAVEfmt ");
+header.setUint32(16, 16, true);
+header.setUint16(20, 1, true);
+header.setUint16(22, 1, true);
+header.setUint32(24, rate, true);
+header.setUint32(28, rate, true);
+header.setUint16(32, 1, true);
+header.setUint16(34, 8, true);
+text(36, "data");
+header.setUint32(40, samples, true);
+const src =
+  "data:audio/wav;base64," + btoa(String.fromCharCode(...head)) + "gICA".repeat(triples);
+
+export default function Long() {
+  return <Audio src={src} />;
+}
+`;
+
+test("sounds too large to decode end in a sentence", async () => {
+  await motionArtboard();
+  expect(await replaceFile("motion/countdown.tsx", LONG_SOUND)).toBe(true);
+  await openVideo("seq-countdown");
+  await page.getByRole("button", { exact: true, name: "Download MP4" }).click();
+  const failed = page.locator("[data-export-status=failed]");
+  await failed.waitFor({ timeout: 60_000 });
+
+  expect(await failed.textContent()).toContain("more than 256 MB of memory");
+}, 120_000);
 
 /** A video large enough to still be running when the test steps in. */
 const longExport = async (): Promise<void> => {

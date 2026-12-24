@@ -206,7 +206,10 @@ test("a frame's sounds are bounded in count and range", () => {
   expect(answer([{ ...track, volume: -1 }])).toBeNull();
   expect(answer([{ ...track, start: Number.POSITIVE_INFINITY }])).toBeNull();
   expect(answer(Array.from({ length: 65 }, () => track))).toBeNull();
-  expect(answer([{ ...track, src: "x".repeat(2_000_001) }])).toBeNull();
+  // An imported sound of a few megabytes passes; together they stay under
+  // the bound of everything imported.
+  expect(answer([{ ...track, src: "x".repeat(6_000_000) }])?.kind).toBe("tracks");
+  expect(answer([{ ...track, src: "x".repeat(40_000_001) }])).toBeNull();
   // Without a real picture, a drawn frame is refused; a failure is heard.
   expect(
     parseFrameMessage({
