@@ -7,7 +7,7 @@ export interface Prefs {
 }
 
 const KEY = "studio.timeline";
-const DEFAULTS: Prefs = { height: 270, loop: true, open: true };
+const DEFAULTS: Prefs = { height: 290, loop: true, open: true };
 
 export const readPrefs = (): Prefs => {
   try {
