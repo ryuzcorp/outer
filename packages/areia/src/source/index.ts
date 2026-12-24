@@ -13,3 +13,13 @@ export type { StyleValue } from "./style.ts";
 export { findText, writeText } from "./text.ts";
 
 export type { TextSource } from "./text.ts";
+
+export {
+  duplicateElement,
+  insertElement,
+  moveElement,
+  readLayers,
+  removeElement,
+} from "./structure.ts";
+
+export type { ElementKind, Layer, Place, StructureEdit } from "./structure.ts";
