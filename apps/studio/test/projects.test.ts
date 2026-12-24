@@ -345,14 +345,17 @@ test("a project page opens only for its owner", async () => {
   const made = await post(store, mine, "mine");
   const created = await createdOf(made);
 
-  const page = (cookie: string, id: string): Promise<Response | null> =>
-    projectPageResponse(
+  const page = async (cookie: string, id: string): Promise<Response | null> => {
+    const answer = await projectPageResponse(
       new Request(`http://studio.test/p/${id}`, { headers: { cookie } }),
       env,
       store,
       id,
       ORIGIN,
     );
+
+    return answer instanceof Response ? answer : null;
+  };
 
   const signedOut = await page("", created.id);
   expect(signedOut?.status).toBe(302);
@@ -363,7 +366,7 @@ test("a project page opens only for its owner", async () => {
   expect(await page(mine, "0123456789abcdef")).not.toBe(null);
   expect(await page(signed("acct-9"), created.id)).not.toBe(null);
 
-  // Only the owner's own page opens: a null answer.
+  // Only the owner's own page opens: the record comes back.
   expect(await page(mine, created.id)).toBe(null);
 });
 

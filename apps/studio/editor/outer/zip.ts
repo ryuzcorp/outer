@@ -5,7 +5,7 @@ import { createWebsite, websitePages } from "areia/website";
 import type { PageArtboard } from "areia/website";
 import { strToU8, zipSync } from "fflate";
 
-const README = `# A website made with Areia
+const README = `# A website made with Outer Studio
 
 Run \`bun install\`, then \`bun run dev\`. \`bun run build\` makes the production version.
 

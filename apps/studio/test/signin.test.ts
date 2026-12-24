@@ -221,7 +221,8 @@ test("a first visit chains straight to the project, no page in between", async (
     new Request(`${STUDIO}/p/aaa0000000000001`, { headers: { cookie } });
 
   // No token: straight into the sign-in trip, keeping where to land.
-  const gated = await projectPageResponse(page(""), env, store, "aaa0000000000001", STUDIO);
+  const answer = await projectPageResponse(page(""), env, store, "aaa0000000000001", STUDIO);
+  const gated = answer instanceof Response ? answer : null;
 
   expect(gated?.status).toBe(302);
   expect(gated?.headers.get("location")).toBe("/auth/sign-in?next=%2Fp%2Faaa0000000000001");
@@ -263,7 +264,7 @@ test("a first visit chains straight to the project, no page in between", async (
     STUDIO,
   );
 
-  expect(open).toBe(null);
+  expect(open).toMatchObject({ id: "aaa0000000000001" });
   expect(outer.accountRequests.length).toBe(2);
 });
 

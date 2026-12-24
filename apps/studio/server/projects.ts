@@ -9,7 +9,7 @@ import { checkName } from "areia/live";
 import { Schema } from "effect";
 
 import { isProjectId, newProjectId, projectIdForKey } from "./accounts.ts";
-import type { StudioStore } from "./accounts.ts";
+import type { ProjectRecord, StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
 import { OuterFetchError } from "./oauth-client.ts";
 import { studioOrigin, unconfigured } from "./origin.ts";
@@ -428,7 +428,7 @@ export const projectPageResponse = async (
   store: StudioStore,
   id: string,
   origin: string,
-): Promise<Response | null> => {
+): Promise<Response | ProjectRecord> => {
   // Not a generated id, not an address: closed without proving anyone.
   if (!isProjectId(id)) {
     return notFound();
@@ -459,5 +459,5 @@ export const projectPageResponse = async (
     return notFound();
   }
 
-  return null;
+  return project;
 };
