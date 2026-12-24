@@ -449,3 +449,164 @@ export const setStyles = (
 
   return restyle(tree, restyleTarget(tree, start), new Declarations(tree), changes);
 };
+
+export type AnimationPreset = "fade" | "pulse" | "rise" | "slide" | "spin" | "zoom";
+
+interface Preset {
+  /** The keyframes' variable name. */
+  readonly name: string;
+  /** Each keyframe and its declarations. */
+  readonly frames: readonly (readonly [string, string])[];
+  readonly duration: string;
+  readonly easing: string;
+  readonly loops: boolean;
+}
+
+const PRESETS: Readonly<Record<AnimationPreset, Preset>> = {
+  fade: {
+    duration: "0.6s",
+    easing: "ease-out",
+    frames: [
+      ["from", "{ opacity: 0 }"],
+      ["to", "{ opacity: 1 }"],
+    ],
+    loops: false,
+    name: "fadeIn",
+  },
+  pulse: {
+    duration: "2s",
+    easing: "ease-in-out",
+    frames: [
+      ['"0%"', '{ transform: "scale(1)" }'],
+      ['"50%"', '{ transform: "scale(1.06)" }'],
+      ['"100%"', '{ transform: "scale(1)" }'],
+    ],
+    loops: true,
+    name: "pulse",
+  },
+  rise: {
+    duration: "0.6s",
+    easing: "ease-out",
+    frames: [
+      ["from", '{ opacity: 0, transform: "translateY(32px)" }'],
+      ["to", '{ opacity: 1, transform: "translateY(0)" }'],
+    ],
+    loops: false,
+    name: "rise",
+  },
+  slide: {
+    duration: "0.6s",
+    easing: "ease-out",
+    frames: [
+      ["from", '{ opacity: 0, transform: "translateX(-48px)" }'],
+      ["to", '{ opacity: 1, transform: "translateX(0)" }'],
+    ],
+    loops: false,
+    name: "slideIn",
+  },
+  spin: {
+    duration: "4s",
+    easing: "linear",
+    frames: [
+      ["from", '{ transform: "rotate(0deg)" }'],
+      ["to", '{ transform: "rotate(360deg)" }'],
+    ],
+    loops: true,
+    name: "spin",
+  },
+  zoom: {
+    duration: "0.5s",
+    easing: "ease-out",
+    frames: [
+      ["from", '{ opacity: 0, transform: "scale(0.9)" }'],
+      ["to", '{ opacity: 1, transform: "scale(1)" }'],
+    ],
+    loops: false,
+    name: "zoomIn",
+  },
+};
+
+const ANIMATION = [
+  "animationDelay",
+  "animationDuration",
+  "animationFillMode",
+  "animationIterationCount",
+  "animationName",
+  "animationTimingFunction",
+];
+
+/**
+ * Take the animation out of every style of the file's that animates this
+ * element, copying the ones others use.
+ */
+const stopAnimation = (tree: Tree, element: JSXElement): StructureEdit => {
+  const { source } = tree;
+  const declarations = new Declarations(tree);
+  const call = styleCalls(source, bareAttrs(source, tree.body), element).at(-1);
+  const inline = takeInline(tree, element, new Map(ANIMATION.map((name) => [name, null])));
+  const splices = [...inline.splices];
+  const used = new Set<string>();
+
+  for (const argument of call?.arguments ?? []) {
+    const style = argument.type === "LogicalExpression" ? argument.right : argument;
+    const entry = entryOf(tree, declarations, style);
+
+    if (!entry || !propertyOf(source, entry.object, "animationName")) {
+      continue;
+    }
+
+    const removal = new Map(ANIMATION.map((name) => [name, null]));
+
+    if (isOwn(tree, entry)) {
+      splices.push(...objectEdits(tree, entry.object, removal, used));
+      continue;
+    }
+
+    const spliced = splice(source, objectEdits(tree, entry.object, removal, new Set()));
+    const copy = spliced.source.slice(entry.object.start, spliced.at(entry.object.end));
+    const reference = declarations.addStyle(entry.key, () => copy, entry.sheet);
+    splices.push({ end: style.end, start: style.start, text: reference });
+  }
+
+  if (splices.length === 0) {
+    return { source, start: element.start };
+  }
+
+  const spliced = splice(source, [...splices, ...declarations.splices()]);
+  const swept = sweep(spliced.source, used, spliced.at(element.start));
+
+  return { source: swept.source, start: swept.at };
+};
+
+/** Give the element at `start` a preset animation; null stops its animation. */
+export const animate = (
+  source: string,
+  start: number,
+  preset: AnimationPreset | null,
+): StructureEdit => {
+  const tree = readTree(source);
+  const element = restyleTarget(tree, start);
+
+  if (preset === null) {
+    return stopAnimation(tree, element);
+  }
+
+  const { duration, easing, frames, loops, name } = PRESETS[preset];
+  const declarations = new Declarations(tree);
+  const unit = indentUnitOf(source);
+  const keyframes = declarations.keyframes(name, objectText(frames, "", unit, "\n"));
+
+  return restyle(
+    tree,
+    element,
+    declarations,
+    new Map([
+      ["animationDelay", '"0s"'],
+      ["animationDuration", `"${duration}"`],
+      ["animationFillMode", '"both"'],
+      ["animationIterationCount", loops ? '"infinite"' : "1"],
+      ["animationName", keyframes],
+      ["animationTimingFunction", `"${easing}"`],
+    ]),
+  );
+};

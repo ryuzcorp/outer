@@ -1,6 +1,7 @@
 import { expect, test } from "vite-plus/test";
 
 import { AreiaError } from "../src/runtime/error.ts";
+import { newArtboardSource } from "../src/source/artboard.ts";
 import { diffToEdit } from "../src/live/index.ts";
 import { readElements } from "../src/source/elements.ts";
 import {
@@ -452,11 +453,23 @@ const PLACES: readonly Place[] = ["after", "before", "inside"];
 test("random sequences of 200 structure edits always compile and undo by diff", () => {
   for (const seed of [1, 2]) {
     const pick = random(seed);
-    const files = new Map(sample);
+
+    const files = new Map([
+      ...sample,
+      ["new/page.tsx", newArtboardSource("page", "New page")],
+      ["new/image.tsx", newArtboardSource("image", "New image")],
+      ["new/video.tsx", newArtboardSource("video", "New video")],
+    ]);
+
+    const start = new Map(files);
     const history: { file: string; before: string; after: string }[] = [];
 
     while (history.length < 200) {
-      const file = pick([...files.keys()]);
+      // The new artboards are three files of thirty: give them their share.
+      const file = pick(
+        pick([[...files.keys()], [...files.keys()].filter((name) => name.startsWith("new/"))]),
+      );
+
       const before = files.get(file) ?? "";
 
       const starts = [
@@ -487,7 +500,7 @@ test("random sequences of 200 structure edits always compile and undo by diff", 
         throw error;
       }
 
-      expectSound(sample, file, before, edit.source);
+      expectSound(start, file, before, edit.source);
 
       if (edit.start !== null) {
         expect(edit.source[edit.start], `${operation} start in ${edit.source}`).toBe("<");
@@ -513,6 +526,6 @@ test("random sequences of 200 structure edits always compile and undo by diff", 
       }
     }
 
-    expect(files).toEqual(sample);
+    expect(files).toEqual(start);
   }
 });
