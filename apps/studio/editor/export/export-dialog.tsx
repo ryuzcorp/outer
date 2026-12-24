@@ -48,10 +48,11 @@ const TABS: readonly { readonly value: Tab; readonly label: string }[] = [
 
 /** The dialog's body: what the project can become. */
 const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonProps) => {
-  const tab = atom<Tab>("picture");
+  const board = artboards.find((entry) => entry.id === selected) ?? null;
+  // With nothing selected, the website is what can be exported right away.
+  const tab = atom<Tab>(board === null ? "website" : "picture");
   // Another tab would drop the panel that is exporting, so they wait.
   const busy = atom(false);
-  const board = artboards.find((entry) => entry.id === selected) ?? null;
   const { assets, compiled } = build.current;
   const source = board === null || compiled === null ? null : { artboard: board, assets, compiled };
   const current = tab();

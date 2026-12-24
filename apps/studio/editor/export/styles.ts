@@ -76,4 +76,13 @@ export const styles = stylex.create({
   },
   shot: { maxHeight: "100%", maxWidth: "100%", objectFit: "contain" },
   status: { margin: 0, minHeight: 18 },
+  textButton: {
+    backgroundColor: "transparent",
+    borderStyle: "none",
+    color: colors.foreground,
+    cursor: "pointer",
+    font: "inherit",
+    padding: 0,
+    textDecoration: "underline",
+  },
 });

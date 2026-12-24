@@ -784,3 +784,24 @@ test("publishing connects, makes an app, and the next publish updates it", async
   expect(published[0]?.files.map((file) => file.path)).toContain("pages/blog/ferry/index.tsx");
   await page.context().unrouteAll();
 }, 90_000);
+
+test("the dialog opens and closes from the keyboard", async () => {
+  await fresh();
+  const trigger = page.locator("[data-export]");
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Export" });
+  await dialog.waitFor();
+  expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  expect(await trigger.evaluate((element) => element === document.activeElement)).toBe(true);
+}, 30_000);
+
+test("a phone is not offered export", async () => {
+  const phone = await browser.newPage({ viewport: { height: 844, width: 390 } });
+  await phone.goto(`${app.url}/sample`);
+  await phone.getByText("Studio", { exact: true }).waitFor();
+  expect(await phone.locator("[data-export]").count()).toBe(0);
+  await phone.close();
+}, 30_000);

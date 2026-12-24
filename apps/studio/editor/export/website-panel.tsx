@@ -6,7 +6,6 @@ import type { ProjectFiles } from "areia/project";
 import type { Artboard } from "areia/stage";
 import { websitePages } from "areia/website";
 import type { WebsitePages } from "areia/website";
-import { button } from "coatx/button";
 import { atom, watch } from "ilha";
 
 import { OuterRefusalError, connect, disconnect, getOuter, publish } from "../outer/client.ts";
@@ -265,7 +264,7 @@ export const WebsitePanel = ({
           <p {...stylex.attrs(styles.note)}>
             Signed in as {connection.account.email}.{" "}
             <button
-              class={button({ size: "sm", variant: "link" })}
+              {...stylex.attrs(styles.textButton)}
               onclick={() => {
                 void disconnect().then(() => outer.set({ state: "out" }));
               }}
