@@ -1,8 +1,23 @@
 import { compileEntries } from "areia/compiler";
-import { StudioClient, diffToEdits, faultsIn } from "areia/live";
+import {
+  ARTBOARDS_KEY,
+  CANVAS_MAP,
+  FILES_MAP,
+  StudioClient,
+  applyCanvasOps,
+  decodeUpdate,
+  diffToEdits,
+  encodeUpdate,
+  faultsIn,
+  readManifest,
+  textOf,
+} from "areia/live";
 import { findText, removeElement, setStyles, writeText } from "areia/source";
 import { expect, test } from "vite-plus/test";
+import * as Y from "yjs";
 
+import { MemoryStore } from "../server/live/memory-store.ts";
+import { LivePool } from "../server/live/pool.ts";
 import { Sim, installFakes } from "./live-chaos-harness.ts";
 
 /**
@@ -295,4 +310,134 @@ test("two tabs undoing the same removal at once bring it back once", async () =>
     expect(first.notes).toEqual([]);
     expect(second.notes).toEqual([NOTE]);
   });
+});
+
+const BOARD = { height: 1080, name: "Image", width: 1080, y: 0 };
+
+/** A project with one artboard, `image`, on a file of its own. */
+const oneBoard = async () => {
+  const pool = new LivePool(() => new MemoryStore().fork("boards"));
+  await pool.agentCreate("boards", { file: "images/image.tsx", key: "file", text: "// first\n" });
+  await pool.agentCanvas("boards", {
+    key: "board",
+    ops: [{ ...BOARD, file: "images/image.tsx", id: "image", op: "add", x: 0 }],
+  });
+  const project = await pool.project("boards");
+
+  return { pool, project };
+};
+
+const artboardsOf = (doc: Y.Doc): Y.Array<Y.Map<unknown>> => {
+  const list = doc.getMap(CANVAS_MAP).get(ARTBOARDS_KEY);
+
+  if (!(list instanceof Y.Array)) {
+    throw new TypeError("the canvas has no artboards");
+  }
+
+  return list;
+};
+
+/** The update an author makes from `server` by running `work` on a copy of it. */
+const authored = (server: string, clientID: number, work: (doc: Y.Doc) => void): string => {
+  const doc = new Y.Doc();
+  doc.clientID = clientID;
+  Y.applyUpdate(doc, decodeUpdate(server));
+  const updates: Uint8Array[] = [];
+  doc.on("update", (update: Uint8Array) => updates.push(update));
+  work(doc);
+
+  return encodeUpdate(Y.mergeUpdates(updates));
+};
+
+// Which of two files at one path Yjs keeps depends on the authors' ids.
+test.each([100, 300])(
+  "a new artboard whose file was typed in pieces keeps its text (author %i)",
+  async (clientID) => {
+    const pool = new LivePool(() => new MemoryStore().fork("boards"));
+    await pool.agentCreate("boards", { file: "pages/a.tsx", key: "file", text: "// a\n" });
+    await pool.agentCanvas("boards", {
+      key: "board",
+      ops: [{ ...BOARD, file: "pages/a.tsx", id: "a", name: "A", op: "add", x: 0 }],
+    });
+    const project = await pool.project("boards");
+    const before = project.checkpoint();
+
+    const add = (words: (text: Y.Text) => void) => (doc: Y.Doc) => {
+      applyCanvasOps(
+        doc,
+        [{ ...BOARD, file: "images/image.tsx", id: "image", op: "add", x: 1200 }],
+        null,
+      );
+      words(textOf(doc, "images/image.tsx"));
+    };
+
+    const first = authored(
+      before,
+      200,
+      add((text) => text.insert(0, "// first\n")),
+    );
+
+    const second = authored(
+      before,
+      clientID,
+      add((text) => {
+        text.insert(0, "// second\n");
+        text.insert(3, "the ");
+        text.insert(text.length, "// wrong");
+        text.delete(text.length - 5, 5);
+        text.insert(text.length, "end\n");
+      }),
+    );
+
+    await pool.apply("boards", first, null);
+    await pool.apply("boards", second, null);
+
+    const boards = readManifest(project["doc"]).artboards;
+    expect(boards.map(({ id }) => id).toSorted()).toEqual(["a", "image", "image-2"]);
+    const renamed = boards.find(({ id }) => id === "image-2");
+    expect(project.file("images/image.tsx")).toBe("// first\n");
+    expect(project.file(renamed?.file ?? "")).toBe("// the second\n// end\n");
+  },
+);
+
+test("an update bringing many artboards under a taken id is refused without a copy", async () => {
+  const { pool, project } = await oneBoard();
+
+  const flood = authored(project.checkpoint(), 500, (doc) => {
+    const list = artboardsOf(doc);
+
+    for (let index = 0; index < 17; index += 1) {
+      const fields = { ...BOARD, file: "images/image.tsx", id: "image", x: 1200 * (index + 1) };
+      list.push([new Y.Map<unknown>(Object.entries(fields))]);
+    }
+  });
+
+  let most = 0;
+  project["doc"].on("afterTransaction", () => {
+    most = Math.max(most, project["doc"].getMap(FILES_MAP).size);
+  });
+
+  await expect(pool.apply("boards", flood, null)).rejects.toThrow();
+  expect(most).toBe(1);
+  expect(readManifest(project["doc"]).artboards).toHaveLength(1);
+});
+
+test("an artboard moved in the list keeps its id and file", async () => {
+  const { pool, project } = await oneBoard();
+
+  const moved = authored(project.checkpoint(), 500, (doc) => {
+    const list = artboardsOf(doc);
+    const [entry] = list.toArray();
+    const copy = new Y.Map<unknown>(Object.entries(entry?.toJSON() ?? {}));
+    doc.transact(() => {
+      list.delete(0, 1);
+      list.push([copy]);
+    });
+  });
+
+  await pool.apply("boards", moved, null);
+
+  expect(readManifest(project["doc"]).artboards).toMatchObject([
+    { file: "images/image.tsx", id: "image", name: "Image" },
+  ]);
 });

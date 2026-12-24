@@ -27,6 +27,12 @@ export const MAX_MESSAGE_BYTES = 512 * 1024;
 /** One update carries at most this many bytes once decoded. */
 export const MAX_UPDATE_BYTES = 512 * 1024;
 
+/**
+ * Artboards one update can bring under ids already taken that are renamed for
+ * it, each with a copy of its file; with more the update is refused.
+ */
+export const MAX_REPAIRED_ARTBOARDS = 16;
+
 /** An agent call carries at most this many canvas ops. */
 export const MAX_CANVAS_OPS = 200;
 

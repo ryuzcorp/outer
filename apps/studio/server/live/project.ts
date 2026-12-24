@@ -61,6 +61,7 @@ import {
   MAX_IDEMPOTENT_ANSWERS,
   MAX_MESSAGE_BYTES,
   MAX_PROJECT_SIZE,
+  MAX_REPAIRED_ARTBOARDS,
   MAX_SHOT_DIMENSION,
   PRESENCE_TTL_MS,
 } from "./limits.ts";
@@ -145,6 +146,12 @@ interface UpdateInspection {
   readonly fileKeys: readonly string[];
 }
 
+/** A file to write beside `from` for an artboard that must not share it. */
+interface FileCopy {
+  readonly from: string;
+  readonly text: string;
+}
+
 interface ArtboardSnapshot {
   readonly entries: Set<Y.Map<unknown>>;
   readonly ids: Set<string>;
@@ -194,50 +201,52 @@ const inspectUpdate = (update: Uint8Array): UpdateInspection => {
 };
 
 /**
- * Read the plain text of a newly created file directly from a decoded update,
- * even when an earlier struct in the same update depends on existing doc state.
+ * The text of each file `update` creates, as its author wrote it, even where it
+ * lost its path to a file already there. `prior` is the document before the
+ * update; the copy it is applied to here keeps what was removed.
  */
-const extractNewFileText = (update: Uint8Array, file: string): string | null => {
-  let structs: readonly (Y.GC | Y.Item | Y.Skip)[];
-
-  try {
-    ({ structs } = Y.decodeUpdate(update));
-  } catch {
-    return null;
-  }
-
-  let owner: Y.ID | null = null;
+const newFileTexts = (prior: Uint8Array, update: Uint8Array): ReadonlyMap<string, string> => {
+  const { ds, structs } = Y.decodeUpdate(update);
+  const scratch = new Y.Doc({ gc: false });
+  Y.applyUpdate(scratch, prior);
+  Y.applyUpdate(scratch, update);
+  const texts = new Map<string, string>();
 
   for (const struct of structs) {
     if (
-      struct instanceof Y.Item &&
-      !(struct.parent instanceof Y.ID) &&
-      String(struct.parent) === FILES_MAP &&
-      struct.parentSub === file
+      !(struct instanceof Y.Item) ||
+      struct.parent instanceof Y.ID ||
+      String(struct.parent) !== FILES_MAP ||
+      struct.parentSub === null
     ) {
-      owner = struct.id;
+      continue;
     }
-  }
 
-  if (owner === null) {
-    return null;
-  }
+    const { client, clock } = struct.id;
+    const held = scratch.store.clients.get(client);
+    const file = held?.[Y.findIndexSS(held, clock)];
 
-  const parts: string[] = [];
-
-  for (const struct of structs) {
-    if (
-      struct instanceof Y.Item &&
-      struct.parent instanceof Y.ID &&
-      struct.parent.client === owner.client &&
-      struct.parent.clock === owner.clock &&
-      struct.content instanceof Y.ContentString
-    ) {
-      parts.push(struct.content.str);
+    if (!(file instanceof Y.Item && file.content instanceof Y.ContentType)) {
+      continue;
     }
+
+    let text = "";
+
+    for (let item = file.content.type._start; item !== null; item = item.right) {
+      if (item.content instanceof Y.ContentString) {
+        // What the author typed and removed again is not part of the file.
+        for (let at = 0; at < item.length; at += 1) {
+          if (!Y.isDeleted(ds, Y.createID(item.id.client, item.id.clock + at))) {
+            text += item.content.str.charAt(at);
+          }
+        }
+      }
+    }
+
+    texts.set(struct.parentSub, text);
   }
 
-  return parts.length > 0 ? parts.join("") : null;
+  return texts;
 };
 
 /** The exact canvas fields a manifest artboard holds. */
@@ -586,15 +595,7 @@ export class LiveProject {
     // growth is judged on numbers, never on the estimate.
     const preExact = this.encodedBytes > MAX_ENCODED_BYTES ? this.measureEncoded() : null;
     const beforeArtboards = this.artboardEntries();
-    const beforeFiles = new Map<string, string>();
-
-    for (const key of fileKeys) {
-      const have = readText(this.doc, key);
-
-      if (have !== null) {
-        beforeFiles.set(key, have);
-      }
-    }
+    const { beforeFiles, prior } = this.standing(fileKeys);
 
     const before = authorship && this.concurrency(update, authorship);
     let observed;
@@ -625,6 +626,7 @@ export class LiveProject {
           beforeArtboards.ids,
           beforeFiles,
           observed.changedPaths,
+          prior,
         )
       : null;
 
@@ -681,6 +683,24 @@ export class LiveProject {
     return { changed, update: code, version: this.clock };
   }
 
+  /**
+   * The files an update would set anew where one stands, as they are, and the
+   * document to read the newcomers' own text from if one of them has to move.
+   */
+  private standing(keys: readonly string[]) {
+    const beforeFiles = new Map<string, string>();
+
+    for (const key of keys) {
+      const have = readText(this.doc, key);
+
+      if (have !== null) {
+        beforeFiles.set(key, have);
+      }
+    }
+
+    return { beforeFiles, prior: beforeFiles.size > 0 ? Y.encodeStateAsUpdate(this.doc) : null };
+  }
+
   /** Set up to settle an update whose author had not seen everything it touches. */
   private concurrency(
     update: Uint8Array,
@@ -722,6 +742,47 @@ export class LiveProject {
     };
   }
 
+  /** The file each colliding artboard needs of its own, with its author's text. */
+  private fileCopies(
+    colliding: readonly Y.Map<unknown>[],
+    shared: ReadonlySet<string>,
+    written: ReadonlyMap<string, string>,
+  ): ReadonlyMap<Y.Map<unknown>, FileCopy> {
+    return new Map(
+      colliding.flatMap((entry) => {
+        const from = stringField(entry, "file");
+
+        return from !== null && shared.has(from)
+          ? [[entry, { from, text: written.get(from) ?? readText(this.doc, from) ?? "" }] as const]
+          : [];
+      }),
+    );
+  }
+
+  /** Whether the copies fit every limit, so none is written past one. */
+  private roomForCopies(
+    copies: ReadonlyMap<Y.Map<unknown>, FileCopy>,
+    replacedFiles: ReadonlyMap<string, string>,
+    changedPaths: ReadonlySet<string>,
+    updateBytes: number,
+  ): boolean {
+    const added = [...copies.values()].map(({ text }) => text.length);
+    const bytes = added.reduce((sum, length) => sum + length, 0);
+    // A file the newcomer wrote over goes back to what it held.
+    const restored = new Set([...copies.values()].map(({ from }) => from));
+
+    const total = this.totalWith(
+      [...changedPaths].filter((path) => !restored.has(path) || !replacedFiles.has(path)),
+    );
+
+    return (
+      added.every((length) => length <= MAX_FILE_SIZE) &&
+      this.filesMap().size + copies.size <= MAX_FILES &&
+      total + bytes <= MAX_PROJECT_SIZE &&
+      this.encodedBytes + updateBytes + bytes <= MAX_ENCODED_BYTES
+    );
+  }
+
   /** Current artboard map entries and their ids before an update lands. */
   private artboardEntries(): ArtboardSnapshot {
     const entries = new Set<Y.Map<unknown>>();
@@ -756,6 +817,7 @@ export class LiveProject {
     beforeIds: ReadonlySet<string>,
     replacedFiles: ReadonlyMap<string, string>,
     changedPaths: Set<string>,
+    prior: Uint8Array | null,
   ): Uint8Array | null {
     if (beforeIds.size === 0) {
       return null;
@@ -769,7 +831,6 @@ export class LiveProject {
     }
 
     const all: Y.Map<unknown>[] = [];
-    const colliding: Y.Map<unknown>[] = [];
 
     for (const entry of raw) {
       if (!isPlainMap(entry)) {
@@ -777,18 +838,21 @@ export class LiveProject {
       }
 
       all.push(entry);
-      const id = stringField(entry, "id");
-
-      if (!beforeEntries.has(entry) && id !== null && beforeIds.has(id)) {
-        colliding.push(entry);
-      }
     }
 
-    if (colliding.length === 0) {
+    // Only a newcomer beside the artboard that holds its id is renamed: what
+    // stood before is never touched.
+    const taken = new Set(
+      all.flatMap((entry) => (beforeEntries.has(entry) ? [stringField(entry, "id")] : [])),
+    );
+
+    const colliding = all.filter(
+      (entry) => !beforeEntries.has(entry) && taken.has(stringField(entry, "id")),
+    );
+
+    if (colliding.length === 0 || colliding.length > MAX_REPAIRED_ARTBOARDS) {
       return null;
     }
-
-    const afterClient = Y.encodeStateVector(this.doc);
 
     const usedIds = new Set<string>(beforeIds);
     const usedNames = new Set<string>();
@@ -826,6 +890,18 @@ export class LiveProject {
 
       maxRight = Math.max(maxRight, x + width);
     }
+
+    const copies = this.fileCopies(
+      colliding,
+      beforeFiles,
+      prior === null ? new Map() : newFileTexts(prior, update),
+    );
+
+    if (!this.roomForCopies(copies, replacedFiles, changedPaths, update.length)) {
+      return null;
+    }
+
+    const afterClient = Y.encodeStateVector(this.doc);
 
     const freeSlug = (base: string): string => {
       let count = 2;
@@ -877,7 +953,6 @@ export class LiveProject {
       for (const entry of colliding) {
         const oldId = stringField(entry, "id") ?? "artboard";
         const oldName = stringField(entry, "name") ?? oldId;
-        const oldFile = stringField(entry, "file");
         const oldPath = entry.has("path") ? stringField(entry, "path") : null;
         const newId = freeSlug(oldId);
         const newName = freeName(oldName);
@@ -891,22 +966,22 @@ export class LiveProject {
           usedPaths.add(newPath);
         }
 
-        if (oldFile !== null && beforeFiles.has(oldFile)) {
-          const slash = oldFile.lastIndexOf("/");
-          const folder = slash === -1 ? "" : oldFile.slice(0, slash + 1);
+        const copy = copies.get(entry);
+
+        if (copy !== undefined) {
+          const slash = copy.from.lastIndexOf("/");
+          const folder = slash === -1 ? "" : copy.from.slice(0, slash + 1);
           const newFile = freeFile(folder, newId);
-          const incomingText = extractNewFileText(update, oldFile);
-          const replaced = replacedFiles.get(oldFile);
+          const replaced = replacedFiles.get(copy.from);
 
           if (replaced !== undefined) {
-            const existing = textOf(this.doc, oldFile);
+            const existing = textOf(this.doc, copy.from);
             existing.delete(0, existing.length);
             existing.insert(0, replaced);
-            changedPaths.add(oldFile);
+            changedPaths.add(copy.from);
           }
 
-          const copyText = incomingText ?? readText(this.doc, oldFile) ?? "";
-          textOf(this.doc, newFile).insert(0, copyText);
+          textOf(this.doc, newFile).insert(0, copy.text);
           changedPaths.add(newFile);
           entry.set("file", newFile);
         }
@@ -1490,22 +1565,12 @@ export class LiveProject {
       return `over ${MAX_FILES} files`;
     }
 
-    let total = this.totalBytes;
-    const next = new Map<string, number>();
-
-    for (const path of changed) {
-      const text = files.get(path);
-      const length = text instanceof Y.Text ? text.length : 0;
-      total += length - (this.sizes.get(path) ?? 0);
-      next.set(path, length);
-    }
-
-    if (total > MAX_PROJECT_SIZE) {
+    if (this.totalWith(changed) > MAX_PROJECT_SIZE) {
       return "over the project size bound";
     }
 
-    for (const [path, length] of next) {
-      if (files.get(path) !== undefined && length > MAX_FILE_SIZE) {
+    for (const path of changed) {
+      if (this.lengthOf(path) > MAX_FILE_SIZE) {
         return `${path} is over the file size bound`;
       }
     }
@@ -1893,19 +1958,30 @@ export class LiveProject {
     return null;
   }
 
+  private lengthOf(path: string): number {
+    const text = this.filesMap().get(path);
+
+    return text instanceof Y.Text ? text.length : 0;
+  }
+
+  /** The project's size with the `changed` paths counted as they now are. */
+  private totalWith(changed: readonly string[]): number {
+    return changed.reduce(
+      (total, path) => total + this.lengthOf(path) - (this.sizes.get(path) ?? 0),
+      this.totalBytes,
+    );
+  }
+
   /** Record the sizes the mutation left behind. */
   private commitSizes(changed: readonly string[]): void {
     const files = this.filesMap();
+    this.totalBytes = this.totalWith(changed);
 
     for (const path of changed) {
-      const text = files.get(path);
-      const length = text instanceof Y.Text ? text.length : 0;
-      this.totalBytes += length - (this.sizes.get(path) ?? 0);
-
-      if (text === undefined) {
-        this.sizes.delete(path);
+      if (files.has(path)) {
+        this.sizes.set(path, this.lengthOf(path));
       } else {
-        this.sizes.set(path, length);
+        this.sizes.delete(path);
       }
     }
   }
