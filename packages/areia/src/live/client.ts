@@ -140,6 +140,8 @@ const vectorsEqual = (left: Uint8Array, right: Uint8Array): boolean =>
 export class StudioClient {
   /** The shared document. Local edits land here first, at once. */
   readonly doc = new Y.Doc();
+  /** Short per-tab tag so concurrent authors never choose the same generated name. */
+  readonly tag: string;
 
   private socket: WebSocket | null = null;
   private attempt = 0;
@@ -197,6 +199,7 @@ export class StudioClient {
     this.url = url;
     this.project = project;
     this.events = events;
+    this.tag = crypto.randomUUID().replaceAll("-", "").slice(0, 6);
     this.retryDelay = options.retryDelay ?? backoff;
     this.heartbeatMs = options.heartbeatMs ?? 15_000;
     this.createSocket = options.createWebSocket ?? ((socketUrl) => new WebSocket(socketUrl));

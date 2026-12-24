@@ -32,6 +32,8 @@ export { animate, setStyles } from "./styling.ts";
 
 export type { AnimationPreset } from "./styling.ts";
 
+export type { EditOptions } from "./sheet.ts";
+
 export { newArtboardSource } from "./artboard.ts";
 
 export type { ArtboardKind } from "./artboard.ts";

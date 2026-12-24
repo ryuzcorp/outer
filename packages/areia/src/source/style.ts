@@ -16,6 +16,7 @@ import {
   sliceOf,
   styleNamespaces,
 } from "./parse.ts";
+import { invalidCssReason } from "./styling.ts";
 
 /** Escape a value for a JS string literal, keeping its quote style. */
 const escapeJs = (value: string, quote: string): string => {
@@ -138,11 +139,10 @@ export const readStyle = (source: string, id: string): StyleValue[] =>
   findEntries(source, id).map((entry) => entry.value);
 
 export const writeStyle = (source: string, id: string, property: string, value: string): string => {
-  if (/["'\\`\n\r]/u.test(value) || value.includes("${")) {
-    throw new AreiaError(
-      "VALUE_INVALID",
-      `cannot write ${JSON.stringify(value)} as a style literal`,
-    );
+  const reason = invalidCssReason(value);
+
+  if (reason !== null) {
+    throw new AreiaError("VALUE_INVALID", `${property} cannot be ${value} because ${reason}.`);
   }
 
   const entry = findEntries(source, id).find((candidate) => candidate.value.property === property);

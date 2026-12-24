@@ -27,7 +27,7 @@ import {
   sweep,
   usedBy,
 } from "./sheet.ts";
-import type { Sheet } from "./sheet.ts";
+import type { EditOptions, Sheet } from "./sheet.ts";
 import { indentUnitOf, listRemoval, newlineOf, splice } from "./splice.ts";
 import type { Splice } from "./splice.ts";
 import type { StructureEdit } from "./structure.ts";
@@ -403,8 +403,40 @@ export const restyle = (
 
 const PROPERTY = /^[A-Za-z][A-Za-z0-9]*$/u;
 
-/** The characters no single plain CSS value needs, and none could be written. */
-const UNWRITABLE = /["'\\`\n\r;{}]|\$\{/u;
+/** Quotes, escapes and line breaks that cannot sit inside a plain style literal. */
+const UNWRITABLE = /["'\\`\n\r\f\0]|\$\{/u;
+
+/** CSS delimiters that end a declaration or break out of a rule block. */
+const RULE_BREAK = /[;{}]/u;
+
+/** Why a string cannot be written as a plain CSS value, or null when it is safe. */
+export const invalidCssReason = (text: string): string | null => {
+  if (UNWRITABLE.test(text)) {
+    return "it contains a quote, backslash or line break";
+  }
+
+  if (RULE_BREAK.test(text)) {
+    return "it contains a character that ends a style rule";
+  }
+
+  if (text.includes("/*") || text.includes("*/") || text.includes("<!--") || text.includes("-->")) {
+    return "it contains a CSS comment marker";
+  }
+
+  const stack: string[] = [];
+
+  for (const ch of text) {
+    if (ch === "(") {
+      stack.push(")");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if ((ch === ")" || ch === "]") && stack.pop() !== ch) {
+      return "it has an unmatched bracket";
+    }
+  }
+
+  return stack.length === 0 ? null : "it has an unclosed bracket";
+};
 
 const literalOf = (name: string, value: string | number | null): string | null => {
   if (!PROPERTY.test(name)) {
@@ -422,11 +454,17 @@ const literalOf = (name: string, value: string | number | null): string | null =
   // Only a string equals its own text; NaN and Infinity do not.
   const text = String(value);
 
-  if (value !== text || UNWRITABLE.test(text)) {
+  if (value !== text) {
     throw new AreiaError(
       "VALUE_INVALID",
       `${name} cannot be ${text}. Use a number or a plain value without quotes.`,
     );
+  }
+
+  const reason = invalidCssReason(text);
+
+  if (reason !== null) {
+    throw new AreiaError("VALUE_INVALID", `${name} cannot be ${text} because ${reason}.`);
   }
 
   return `"${text}"`;
@@ -440,6 +478,7 @@ export const setStyles = (
   source: string,
   start: number,
   values: Readonly<Record<string, string | number | null>>,
+  options?: EditOptions,
 ): StructureEdit => {
   const changes = new Map(
     Object.entries(values).map(([name, value]) => [name, literalOf(name, value)]),
@@ -447,7 +486,7 @@ export const setStyles = (
 
   const tree = readTree(source);
 
-  return restyle(tree, restyleTarget(tree, start), new Declarations(tree), changes);
+  return restyle(tree, restyleTarget(tree, start), new Declarations(tree, options?.tag), changes);
 };
 
 export type AnimationPreset = "fade" | "pulse" | "rise" | "slide" | "spin" | "zoom";
@@ -539,9 +578,9 @@ const ANIMATION = [
  * Take the animation out of every style of the file's that animates this
  * element, copying the ones others use.
  */
-const stopAnimation = (tree: Tree, element: JSXElement): StructureEdit => {
+const stopAnimation = (tree: Tree, element: JSXElement, tag?: string): StructureEdit => {
   const { source } = tree;
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, tag);
   const call = styleCalls(source, bareAttrs(source, tree.body), element).at(-1);
   const inline = takeInline(tree, element, new Map(ANIMATION.map((name) => [name, null])));
   const splices = [...inline.splices];
@@ -583,16 +622,17 @@ export const animate = (
   source: string,
   start: number,
   preset: AnimationPreset | null,
+  options?: EditOptions,
 ): StructureEdit => {
   const tree = readTree(source);
   const element = restyleTarget(tree, start);
 
   if (preset === null) {
-    return stopAnimation(tree, element);
+    return stopAnimation(tree, element, options?.tag);
   }
 
   const { duration, easing, frames, loops, name } = PRESETS[preset];
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, options?.tag);
   const unit = indentUnitOf(source);
   const keyframes = declarations.keyframes(name, objectText(frames, "", unit, "\n"));
 

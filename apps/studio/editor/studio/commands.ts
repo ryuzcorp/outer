@@ -195,6 +195,12 @@ export const createCommands = (context: CommandContext): Commands => {
     return null;
   };
 
+  const options = () => {
+    const tag = studio.tag();
+
+    return tag === undefined ? undefined : { tag };
+  };
+
   const insert = (kind: ElementKind): void => {
     const board = context.board();
     const spots = board ? placements(board.file) : [];
@@ -206,7 +212,7 @@ export const createCommands = (context: CommandContext): Commands => {
     }
 
     const result = placeEdit(board.file, spots, (source, start, place) =>
-      insertElement(source, kind, start, place),
+      insertElement(source, kind, start, place, options()),
     );
 
     if (result) {
@@ -249,7 +255,7 @@ export const createCommands = (context: CommandContext): Commands => {
       return;
     }
 
-    const result = edit(board.file, (source) => duplicateElement(source, start));
+    const result = edit(board.file, (source) => duplicateElement(source, start, options()));
 
     if (result) {
       context.select(board.file, result.start);
@@ -292,7 +298,7 @@ export const createCommands = (context: CommandContext): Commands => {
     }
 
     const result = placeEdit(board.file, spots, (source, start, place) =>
-      pasteElement(source, board.file, clipping, start, place),
+      pasteElement(source, board.file, clipping, start, place, options()),
     );
 
     if (result) {
@@ -309,7 +315,7 @@ export const createCommands = (context: CommandContext): Commands => {
 
     const { file } = element;
     const { start } = element.source;
-    const result = edit(file, (source) => setStyles(source, start, change));
+    const result = edit(file, (source) => setStyles(source, start, change, options()));
 
     if (result) {
       context.select(file, result.start);

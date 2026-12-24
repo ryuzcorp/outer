@@ -1,10 +1,15 @@
 import { expect, test } from "vite-plus/test";
+import * as Y from "yjs";
 
+import { compileEntries } from "../src/compiler/index.ts";
+import { applyTextEdits, diffToEdits, textOf } from "../src/live/doc.ts";
 import { AreiaError } from "../src/runtime/error.ts";
 import { readElements } from "../src/source/elements.ts";
-import { readStyle } from "../src/source/style.ts";
+import { parseSource, styleNamespaces } from "../src/source/parse.ts";
+import { readStyle, writeStyle } from "../src/source/style.ts";
+import { insertElement } from "../src/source/structure.ts";
 import type { StructureEdit } from "../src/source/structure.ts";
-import { setStyles } from "../src/source/styling.ts";
+import { animate, setStyles } from "../src/source/styling.ts";
 import { expectSound, readSample } from "./source-invariants.ts";
 
 const sample = readSample();
@@ -165,6 +170,60 @@ test("what cannot be changed for sure is refused", () => {
   expect(refusal(() => setStyles(deploy, fill, { "a b": 1 }))).toContain("VALUE_INVALID");
 });
 
+test("refuses CSS values that would break the stylesheet in setStyles and writeStyle", () => {
+  const source = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  title: { color: "#000" },
+});
+
+export default () => <h1 {...stylex.attrs(styles.title)}>x</h1>;
+`;
+
+  const badValues = [
+    "red /*",
+    "a */",
+    "rgb(255 0 0",
+    "rgb(1))",
+    "url(x y",
+    "var(--a",
+    "[a",
+    "a]",
+    "([)]",
+    "'a",
+    '"a',
+    "`a",
+    "a\\",
+    "<!--",
+    "-->",
+    "a; b",
+    "a}",
+    "a{",
+    "a\nb",
+  ];
+
+  for (const value of badValues) {
+    expect(
+      refusal(() => setStyles(source, at(source, "<h1"), { color: value })),
+      value,
+    ).toContain("VALUE_INVALID");
+    expect(() => writeStyle(source, "styles.title", "color", value), value).toThrow(
+      expect.objectContaining({ code: "VALUE_INVALID" }),
+    );
+  }
+
+  for (const value of [
+    "#123456",
+    "rgb(255, 0, 0)",
+    "calc(100% - 24px)",
+    "linear-gradient(150deg, #0f172a, #4f46e5 70%, #0ea5e9)",
+    "var(--accent, #0f172a)",
+  ]) {
+    expect(() => setStyles(source, at(source, "<h1"), { color: value }), value).not.toThrow();
+    expect(() => writeStyle(source, "styles.title", "color", value), value).not.toThrow();
+  }
+});
+
 test("every host element of the sample takes a style that compiles", () => {
   for (const [file, source] of sample) {
     for (const element of readElements(source)) {
@@ -174,4 +233,84 @@ test("every host element of the sample takes a style that compiles", () => {
       expect(edit.source[edit.start ?? -1]).toBe("<");
     }
   }
+});
+
+const mergeConcurrent = (
+  base: string,
+  editA: (source: string) => string,
+  editB: (source: string) => string,
+): string => {
+  const docA = new Y.Doc();
+  textOf(docA, "a.tsx").insert(0, base);
+  const docB = new Y.Doc();
+  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+
+  applyTextEdits(docA, diffToEdits("a.tsx", base, editA(base)));
+  applyTextEdits(docB, diffToEdits("a.tsx", base, editB(base)));
+
+  const upA = Y.encodeStateAsUpdate(docA);
+  const upB = Y.encodeStateAsUpdate(docB);
+  Y.applyUpdate(docA, upB);
+  Y.applyUpdate(docB, upA);
+
+  const merged = textOf(docA, "a.tsx").toString();
+  expect(textOf(docB, "a.tsx").toString()).toBe(merged);
+
+  return merged;
+};
+
+const expectNoDuplicateStyleKeys = (source: string): void => {
+  const ids = styleNamespaces(source, parseSource(source)).map((entry) => entry.id);
+
+  expect(new Set(ids).size, `duplicate style keys in:\n${source}`).toBe(ids.length);
+};
+
+test("concurrent tagged style, insert, animate and first-sheet edits never duplicate keys", () => {
+  const landing = sample.get("pages/landing.tsx") ?? "";
+
+  const styled = mergeConcurrent(
+    landing,
+    (src) => setStyles(src, at(src, "<h1"), { opacity: 0.5 }, { tag: "tab1" }).source,
+    (src) => setStyles(src, at(src, "<h1"), { color: "#ff0000" }, { tag: "tab2" }).source,
+  );
+
+  expectNoDuplicateStyleKeys(styled);
+  expect(styled).toContain("opacity: 0.5");
+  expect(styled).toContain('color: "#ff0000"');
+  expect(() =>
+    compileEntries(new Map([...sample, ["pages/landing.tsx", styled]]), ["pages/landing.tsx"]),
+  ).not.toThrow();
+
+  const inserted = mergeConcurrent(
+    landing,
+    (src) => insertElement(src, "box", at(src, "<section"), "inside", { tag: "tab1" }).source,
+    (src) => insertElement(src, "box", at(src, "<section"), "inside", { tag: "tab2" }).source,
+  );
+
+  expectNoDuplicateStyleKeys(inserted);
+  expect(() =>
+    compileEntries(new Map([...sample, ["pages/landing.tsx", inserted]]), ["pages/landing.tsx"]),
+  ).not.toThrow();
+
+  const animated = mergeConcurrent(
+    landing,
+    (src) => animate(src, at(src, "<h1"), "fade", { tag: "tab1" }).source,
+    (src) => animate(src, at(src, "<p "), "rise", { tag: "tab2" }).source,
+  );
+
+  expectNoDuplicateStyleKeys(animated);
+  expect(() =>
+    compileEntries(new Map([...sample, ["pages/landing.tsx", animated]]), ["pages/landing.tsx"]),
+  ).not.toThrow();
+
+  const bare = "export default () => <div><h1>One</h1><p>Two</p></div>;\n";
+
+  const firstSheet = mergeConcurrent(
+    bare,
+    (src) => setStyles(src, at(src, "<h1"), { color: "#ff0000" }, { tag: "tab1" }).source,
+    (src) => setStyles(src, at(src, "<p>"), { fontSize: 20 }, { tag: "tab2" }).source,
+  );
+
+  expectNoDuplicateStyleKeys(firstSheet);
+  expect(() => compileEntries(new Map([["a.tsx", firstSheet]]), ["a.tsx"])).not.toThrow();
 });

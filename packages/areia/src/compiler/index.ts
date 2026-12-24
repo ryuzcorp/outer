@@ -14,6 +14,13 @@ export interface CompiledProject {
   readonly assets: readonly string[];
   readonly css: string;
   readonly entry: string;
+  /** Per-file compile errors when `isolate` keeps other artboards alive. */
+  readonly errors?: ReadonlyMap<string, string>;
+}
+
+export interface CompileOptions {
+  /** Isolate a broken file to its own module instead of aborting the build. */
+  readonly isolate?: boolean;
 }
 
 /** HTML and SVG elements, and the two `areia` components with a time. */
@@ -43,6 +50,104 @@ interface JsxPath {
 /** Babel's messages start with "/file.tsx: " and continue with a code frame. */
 const messageOf = (error: Error): string =>
   (error.message.split("\n")[0] ?? "").replace(/^\//u, "");
+
+/** Advance past a quoted CSS string starting at `start`; -1 when unclosed. */
+const scanCssString = (css: string, start: number, quote: string): number => {
+  for (let index = start + 1; index < css.length; index += 1) {
+    const ch = css[index] ?? "";
+
+    if (ch === "\\") {
+      if (index + 1 >= css.length) {
+        return -1;
+      }
+
+      index += 1;
+    } else if (ch === quote) {
+      return index;
+    } else if (ch === "\n" || ch === "\r" || ch === "\f") {
+      return -1;
+    }
+  }
+
+  return -1;
+};
+
+const CLOSERS = new Map([
+  ["(", ")"],
+  ["[", "]"],
+  ["{", "}"],
+]);
+
+const CLOSE_SET = new Set([")", "]", "}"]);
+
+const isForbiddenCssMarker = (css: string, index: number): boolean =>
+  css.startsWith("*/", index) || css.startsWith("<!--", index) || css.startsWith("-->", index);
+
+/**
+ * Whether a CSS chunk is structurally balanced so it cannot leak comments,
+ * strings or unclosed blocks into later rules of the shared stylesheet.
+ */
+const isSafeCssChunk = (css: string): boolean => {
+  const stack: string[] = [];
+
+  for (let index = 0; index < css.length; index += 1) {
+    const ch = css[index] ?? "";
+
+    if (ch === '"' || ch === "'") {
+      const end = scanCssString(css, index, ch);
+
+      if (end === -1) {
+        return false;
+      }
+
+      index = end;
+      continue;
+    }
+
+    if (css.startsWith("/*", index)) {
+      const close = css.indexOf("*/", index + 2);
+
+      if (close === -1) {
+        return false;
+      }
+
+      index = close + 1;
+      continue;
+    }
+
+    if (isForbiddenCssMarker(css, index)) {
+      return false;
+    }
+
+    if (ch === "\\") {
+      if (index + 1 >= css.length) {
+        return false;
+      }
+
+      index += 1;
+      continue;
+    }
+
+    const closer = CLOSERS.get(ch);
+
+    if (closer !== undefined) {
+      stack.push(closer);
+    } else if (CLOSE_SET.has(ch) && stack.pop() !== ch) {
+      return false;
+    }
+  }
+
+  return stack.length === 0;
+};
+
+const isSafeRule = (rule: Rule): boolean => {
+  const [, style] = rule;
+
+  return (
+    isSafeCssChunk(style.ltr) &&
+    (style.rtl === undefined || style.rtl === null || isSafeCssChunk(style.rtl))
+  );
+};
 
 /**
  * Compile a project for the editor's stage. The exported website is built from
@@ -79,12 +184,16 @@ let cache: {
 export const compileEntries = (
   project: ProjectFiles,
   entries: readonly string[],
+  options?: CompileOptions,
 ): CompiledProject => {
   const [first] = entries;
 
   if (first === undefined) {
     throw new AreiaError("COMPOSITION_INVALID", "a studio needs an entry");
   }
+
+  const isolate = options?.isolate === true;
+  const errors = new Map<string, string>();
 
   const files: ProjectFiles = new Map([
     ...project,
@@ -161,7 +270,12 @@ export const compileEntries = (
     modules.set(path, result?.code ?? "");
     // SAFETY: the StyleX plugin stores the rules it extracted under this key.
     const metadata = result?.metadata as { stylex?: Rule[] } | undefined;
-    rules.push(...(metadata?.stylex ?? []));
+
+    for (const rule of metadata?.stylex ?? []) {
+      if (isSafeRule(rule)) {
+        rules.push(rule);
+      }
+    }
   };
 
   // The file set (plus the entry order) decides resolutions, so it keys the
@@ -207,9 +321,25 @@ export const compileEntries = (
       const source = files.get(path) ?? "";
 
       if (/\.tsx?$/u.test(path)) {
-        compileCached(path, String(source));
+        if (isolate) {
+          try {
+            compileCached(path, String(source));
+          } catch (error) {
+            current = null;
+            const message = messageOf(error instanceof Error ? error : new Error(String(error)));
+            errors.set(path, message);
+            modules.set(path, `throw new Error(${JSON.stringify(message)});`);
+          }
+        } else {
+          compileCached(path, String(source));
+        }
       } else if (path.endsWith(".css")) {
-        styles.push(String(source));
+        const text = String(source);
+
+        if (isSafeCssChunk(text)) {
+          styles.push(text);
+        }
+
         modules.set(path, "");
       } else {
         assets.push(path);
@@ -227,10 +357,11 @@ export const compileEntries = (
     });
   }
 
-  return {
-    assets,
-    css: [...styles, stylex.processStylexRules(rules, { useLayers: true })].join("\n"),
-    entry: first,
-    modules,
-  };
+  const css = [...styles, stylex.processStylexRules(rules, { useLayers: true })].join("\n");
+
+  if (errors.size > 0) {
+    return { assets, css, entry: first, errors, modules };
+  }
+
+  return { assets, css, entry: first, modules };
 };

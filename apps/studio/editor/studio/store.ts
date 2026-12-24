@@ -126,6 +126,8 @@ export interface Studio {
   readonly select: (selection: LiveSelection) => void;
   /** This tab's own connection id, once the room welcomed it; null before. */
   readonly connectionId: () => string | null;
+  /** Short per-tab tag in live projects; undefined on the local sample. */
+  readonly tag: () => string | undefined;
   /**
    * Surface a frame failure in the header: the document holds no trace of
    * it, so the message sticks past refresh until an edit's own note or an
@@ -212,7 +214,11 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
     try {
       if (entries.length > 0) {
-        compiled = compileEntries(shown, entries);
+        compiled = compileEntries(shown, entries, { isolate: true });
+
+        if (note === "" && compiled.errors && compiled.errors.size > 0) {
+          note = [...compiled.errors.values()][0] ?? "";
+        }
       }
     } catch (error) {
       note = error instanceof Error ? error.message : String(error);
@@ -243,13 +249,13 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
     try {
       const manifest = readManifest(doc.doc);
+      const entries = manifest.artboards.map((artboard) => artboard.file);
 
-      compileEntries(
-        files,
-        manifest.artboards.map((artboard) => artboard.file),
-      );
+      const result = compileEntries(files, entries.includes(file) ? entries : [...entries, file], {
+        isolate: true,
+      });
 
-      return null;
+      return result.errors?.get(file) ?? null;
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
@@ -507,6 +513,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       refresh();
     },
     connectionId: () => session.client?.connectionId ?? null,
+    tag: () => session.client?.tag,
     presence: () => present(),
     provideShots: (provide: (maxBytes: number) => Promise<Shot>) => {
       current().provideShots(provide);

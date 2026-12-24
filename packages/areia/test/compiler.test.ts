@@ -1,6 +1,6 @@
 import { expect, test } from "vite-plus/test";
 
-import { compileProject } from "../src/compiler/index.ts";
+import { compileEntries, compileProject } from "../src/compiler/index.ts";
 import { resolveImport, SOURCE_ATTRIBUTE } from "../src/project.ts";
 import type { FileContent } from "../src/project.ts";
 import { readExample } from "./example.ts";
@@ -67,4 +67,54 @@ test("failures name the file and the reason", () => {
   expect(() => compileProject(new Map())).toThrow(
     "a project needs exactly one *.composition.tsx file, found 0",
   );
+});
+
+test("poisonous CSS values in one file do not corrupt other artboards in the shared sheet", () => {
+  const healthy = `import * as stylex from "@stylexjs/stylex";
+const styles = stylex.create({ card: { backgroundColor: "#14b8a6", padding: 24 } });
+export default () => <div {...stylex.attrs(styles.card)}>ok</div>;
+`;
+
+  for (const value of ["red /*", "a}", "a{", "[a", "a]", "rgb(1))", "a\\", "<!--"]) {
+    const broken = `import * as stylex from "@stylexjs/stylex";
+const styles = stylex.create({ bad: { color: ${JSON.stringify(value)} } });
+export default () => <h1 {...stylex.attrs(styles.bad)}>x</h1>;
+`;
+
+    const files = new Map<string, FileContent>([
+      ["a.tsx", broken],
+      ["b.tsx", healthy],
+    ]);
+
+    const compiled = compileEntries(files, ["a.tsx", "b.tsx"]);
+
+    expect(compiled.css, value).toContain("background-color:#14b8a6");
+    expect(compiled.css, value).not.toContain("/*");
+    expect(compiled.css, value).not.toContain("<!--");
+  }
+});
+
+test("isolated multi-entry compile keeps healthy artboards working when one file fails", () => {
+  const broken = `import * as stylex from "@stylexjs/stylex";
+const styles = stylex.create({ bad: { color: "rgb(255 0 0" } });
+export default () => <h1 {...stylex.attrs(styles.bad)}>x</h1>;
+`;
+
+  const healthy = `import * as stylex from "@stylexjs/stylex";
+const styles = stylex.create({ ok: { backgroundColor: "#f59e0b" } });
+export default () => <div {...stylex.attrs(styles.ok)}>ok</div>;
+`;
+
+  const files = new Map<string, FileContent>([
+    ["a.tsx", broken],
+    ["b.tsx", healthy],
+  ]);
+
+  const compiled = compileEntries(files, ["a.tsx", "b.tsx"], { isolate: true });
+
+  expect(compiled.errors?.get("a.tsx")).toContain("unclosed function");
+  expect(compiled.errors?.has("b.tsx")).toBe(false);
+  expect(compiled.css).toContain("background-color:#f59e0b");
+  expect(compiled.modules.get("b.tsx")).toContain("ok");
+  expect(compiled.modules.get("a.tsx")).toContain("throw new Error");
 });

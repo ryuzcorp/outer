@@ -27,7 +27,7 @@ export const showPreview = (
     .want({
       artboard,
       assets,
-      compiled: compileEntries(files, entries),
+      compiled: compileEntries(files, entries, { isolate: true }),
       conceal: null,
       time,
     })

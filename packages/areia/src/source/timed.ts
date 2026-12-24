@@ -8,6 +8,7 @@ import type { JSXElement, Node } from "oxc-parser";
 
 import {
   importedNames,
+  isStringLiteral,
   keyOf,
   moduleOf,
   parseSource,
@@ -17,6 +18,7 @@ import {
   tagOf,
   walk,
 } from "./parse.ts";
+import { decode } from "./text.ts";
 
 export interface TimedElement {
   /** UTF-16 offset of the element's `<`, matching the compiler's mark. */
@@ -70,12 +72,20 @@ const ownText = (source: string, element: JSXElement): string => {
 
   for (const child of element.children) {
     if (child.type === "JSXText") {
-      parts.push(sliceOf(source, child));
+      const raw = sliceOf(source, child);
+      parts.push(decode(raw) ?? raw);
     } else if (child.type === "JSXExpressionContainer") {
-      const literal = readLiteral(source, child.expression);
+      if (
+        child.expression.type !== "JSXEmptyExpression" &&
+        isStringLiteral(source, child.expression)
+      ) {
+        parts.push(child.expression.value);
+      } else {
+        const literal = readLiteral(source, child.expression);
 
-      if (literal && literal.quote !== "") {
-        parts.push(literal.text);
+        if (literal && literal.quote !== "") {
+          parts.push(literal.text);
+        }
       }
     }
   }

@@ -58,6 +58,8 @@ export interface TimelineProps {
   readonly onPreview: (change: SourceChange | null) => void;
   /** A sequence's length in ms. */
   readonly onDuration: (ms: number) => void;
+  /** Short per-tab tag in live projects so generated names never collide. */
+  readonly tag?: string;
 }
 
 const maxHeight = (): number => Math.max(MIN_HEIGHT, Math.round(window.innerHeight * 0.6));
@@ -585,7 +587,13 @@ export const Timeline = (props: TimelineProps) => {
       report(
         props.onWrite({
           file: at.file,
-          write: (source) => animate(source, at.start, preset).source,
+          write: (source) =>
+            animate(
+              source,
+              at.start,
+              preset,
+              props.tag === undefined ? undefined : { tag: props.tag },
+            ).source,
         }),
       );
     }

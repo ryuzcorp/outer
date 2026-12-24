@@ -9,6 +9,7 @@ import { AreiaError } from "../runtime/error.ts";
 import { bareAttrs, spreadStyles } from "./elements.ts";
 import { childNodes, importedNames, isStringLiteral, jsxName, sliceOf, walk } from "./parse.ts";
 import { Declarations, objectText, propertyOf, sweep, usedBy } from "./sheet.ts";
+import type { EditOptions } from "./sheet.ts";
 import {
   endsLine,
   indentOf,
@@ -226,6 +227,7 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
       ["backgroundColor", '"#f1f5f9"'],
       ...EDGE,
       ["borderRadius", "12"],
+      ["color", '"#0f172a"'],
       ["minHeight", "120"],
       // Empty, it has no width of its own to keep beside others in a row.
       ["minWidth", "120"],
@@ -237,10 +239,10 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
     attributes: ' type="button"',
     content: "Button",
     style: [
-      ["backgroundColor", '"#4f46e5"'],
+      ["backgroundColor", '"#14b8a6"'],
       ["borderRadius", "8"],
       ["borderStyle", '"none"'],
-      ["color", '"#ffffff"'],
+      ["color", '"#0f172a"'],
       ["cursor", '"pointer"'],
       ["fontFamily", '"inherit"'],
       ["fontSize", "16"],
@@ -253,7 +255,7 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
     attributes: "",
     content: null,
     style: [
-      ["backgroundColor", '"#4f46e5"'],
+      ["backgroundColor", '"#f59e0b"'],
       ["borderRadius", '"50%"'],
       ["flexShrink", "0"],
       ["height", "120"],
@@ -268,6 +270,7 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
       ["backgroundColor", '"#f8fafc"'],
       ...EDGE,
       ["borderRadius", "12"],
+      ["color", '"#0f172a"'],
       ["display", '"flex"'],
       ["flexDirection", '"column"'],
       ["gap", "16"],
@@ -305,9 +308,10 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
     attributes: ' href="#"',
     content: "Read more",
     style: [
-      ["color", '"#4f46e5"'],
+      ["color", '"inherit"'],
       ["fontSize", "16"],
       ["fontWeight", "600"],
+      ["textDecoration", '"underline"'],
     ],
     tag: "a",
   },
@@ -318,6 +322,7 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
       ["backgroundColor", '"#f8fafc"'],
       ...EDGE,
       ["borderRadius", "12"],
+      ["color", '"#0f172a"'],
       ["display", '"flex"'],
       ["flexDirection", '"row"'],
       ["gap", "16"],
@@ -563,11 +568,12 @@ export const insertElement = (
   kind: ElementKind,
   target: number,
   place: Place,
+  options?: EditOptions,
 ): StructureEdit => {
   const tree = readTree(source);
   const { attributes, content, style, tag } = KINDS[kind];
   const slot = destination(tree, elementAt(tree, target), place, tag);
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, options?.tag);
 
   const reference = declarations.addStyle(kind, (indent) =>
     objectText(style, indent, indentUnitOf(source), newlineOf(source)),
@@ -656,7 +662,11 @@ const keyEdit = (source: string, element: JSXElement): Splice[] =>
   });
 
 /** A copy right after the element, with styles of its own. */
-export const duplicateElement = (source: string, start: number): StructureEdit => {
+export const duplicateElement = (
+  source: string,
+  start: number,
+  options?: EditOptions,
+): StructureEdit => {
   const tree = readTree(source);
   const element = elementAt(tree, start);
   const parent = tree.parents.get(element);
@@ -665,7 +675,7 @@ export const duplicateElement = (source: string, start: number): StructureEdit =
     refuse(lockOf(tree, element));
   }
 
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, options?.tag);
   const copies = new Map<string, string>();
   const renames = keyEdit(source, element);
   const members: MemberExpression[] = [];

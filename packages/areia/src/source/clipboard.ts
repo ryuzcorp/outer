@@ -7,8 +7,8 @@ import type { Node, Span } from "oxc-parser";
 
 import { AreiaError } from "../runtime/error.ts";
 import { importedNames, keyOf, moduleOf, sliceOf, walk } from "./parse.ts";
-import { Declarations, freeKey, propertyOf, referencesIn, sheetsOf } from "./sheet.ts";
-import type { Sheet } from "./sheet.ts";
+import { Declarations, propertyOf, referencesIn, sheetsOf, taggedKey } from "./sheet.ts";
+import type { EditOptions, Sheet } from "./sheet.ts";
 import { newlineOf, reindent, splice } from "./splice.ts";
 import type { Splice } from "./splice.ts";
 import { destination, placement, stringsIn } from "./structure.ts";
@@ -333,6 +333,7 @@ const importsFor = (
   file: string,
   declarations: Declarations,
   clipping: Clipping,
+  tag?: string,
 ): Imports => {
   const present = importsOf(tree, file);
   const taken = [...boundNames(tree, null), ...present.keys()];
@@ -361,7 +362,7 @@ const importsFor = (
       continue;
     }
 
-    const name = freeKey(local, taken);
+    const name = taggedKey(local, taken, tag);
     taken.push(name);
     renames.set(local, name);
 
@@ -420,10 +421,11 @@ export const pasteElement = (
   clipping: Clipping,
   target: number,
   place: Place,
+  options?: EditOptions,
 ): StructureEdit => {
   const tree = readTree(source);
   const slot = destination(tree, elementAt(tree, target), place, clipping.tag);
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, options?.tag);
   const newline = newlineOf(source);
   const frames = new Map<string, string>();
 
@@ -431,7 +433,13 @@ export const pasteElement = (
     frames.set(name, declarations.keyframes(name, body));
   }
 
-  const { renames, splices: imports } = importsFor(tree, file, declarations, clipping);
+  const { renames, splices: imports } = importsFor(
+    tree,
+    file,
+    declarations,
+    clipping,
+    options?.tag,
+  );
 
   for (const [ref, { key, body }] of clipping.styles) {
     let text = body;
