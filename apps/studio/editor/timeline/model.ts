@@ -18,11 +18,13 @@ export interface ElementRef {
 }
 
 export interface Row {
-  /** `file#track`, stable while the track exists. */
+  /** `file#track`. Clips and sounds count in source order, so it can move. */
   readonly key: string;
   readonly file: string;
   /** The track id `writeTiming` takes. */
   readonly id: string;
+  /** Where the track is declared in its file. */
+  readonly start: number;
   readonly kind: Track["kind"];
   /** The element's or clip's own words, else its tag. */
   readonly name: string;
@@ -270,6 +272,7 @@ const rowOfTrack = (
       (animation && overridden(uses) ? "the element sets its own timing" : undefined),
     name: track.kind === "audio" ? track.label : words,
     offset: first?.offset ?? 0,
+    start: track.start,
   };
 };
 
@@ -311,6 +314,29 @@ export const readRows = (files: ProjectFiles, entry: string): Rows => {
   };
 };
 
+/** The row declared at `start` of `file`. */
+export const rowAt = (
+  rows: readonly Row[],
+  file: string | undefined,
+  start: number | null | undefined,
+): Row | undefined => rows.find((row) => row.file === file && row.start === start);
+
+/**
+ * The id of the track declared at `start` if it still reads as `row` did;
+ * null once it is gone or someone else retimed it.
+ */
+export const trackAt = (source: string, start: number, row: Row): string | null => {
+  const track = readTracks(source).find((entry) => entry.start === start);
+
+  return track &&
+    track.kind === row.kind &&
+    track.delay === row.delay &&
+    track.duration === row.duration &&
+    track.easing === row.easing
+    ? track.id
+    : null;
+};
+
 /** What a preset would animate, and the bar that goes with it. */
 export interface Target {
   readonly current: Row | undefined;
@@ -329,10 +355,9 @@ const uses = (row: Row, ref: ElementRef): boolean =>
  */
 export const animationTarget = (
   { names, root, rows }: Rows,
-  picked: string | null,
+  chosen: Row | undefined,
   selected: ElementRef | null,
 ): Target => {
-  const chosen = rows.find((row) => row.key === picked);
   const onCanvas = selected ? rows.find((row) => uses(row, selected)) : undefined;
   const current = chosen ?? onCanvas;
   const element = chosen?.elements[0] ?? selected ?? root;
@@ -426,7 +451,12 @@ export const layoutOf = (args: {
   readonly tail: number;
   /** Null shows everything. */
   readonly zoom: number | null;
-  readonly drag: { readonly key: string; readonly timing: Timing; readonly zoom: number } | null;
+  readonly drag: {
+    /** Absent once the dragged track is gone. */
+    readonly key: string | undefined;
+    readonly timing: Timing;
+    readonly zoom: number;
+  } | null;
 }): Layout => {
   const { drag, duration, rows, tail, width } = args;
   const last = timelineEnd(rows);

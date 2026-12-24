@@ -62,7 +62,11 @@ export const Length = ({
       max={3600}
       min={0.1}
       name="length"
-      onCommit={(value) => onDuration(Math.round(value * 1000))}
+      onCommit={(value) => {
+        onDuration(Math.round(value * 1000));
+
+        return true;
+      }}
       step={0.5}
       value={duration / 1000}
     />
@@ -95,7 +99,7 @@ export interface ToolbarProps {
 export const Toolbar = (props: ToolbarProps) => (
   <div {...stylex.attrs(styles.toolbar)}>
     <button
-      aria-expanded={props.open}
+      aria-expanded={props.open ? "true" : "false"}
       aria-label={props.open ? "Hide the timeline" : "Show the timeline"}
       class={iconButton}
       onclick={props.onOpen}
@@ -138,7 +142,7 @@ export const Toolbar = (props: ToolbarProps) => (
     {props.duration === undefined ? null : (
       <>
         <button
-          aria-checked={props.loop}
+          aria-checked={props.loop ? "true" : "false"}
           class={props.loop ? onButton : textButton}
           onclick={props.onLoop}
           role="switch"

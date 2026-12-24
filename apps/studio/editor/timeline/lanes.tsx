@@ -223,7 +223,7 @@ const styles = stylex.create({
 interface LaneProps {
   readonly end: number;
   readonly onGrab: (event: PointerEvent, row: Row, mode: "move" | "resize") => void;
-  readonly onPick: (key: string) => void;
+  readonly onPick: (row: Row) => void;
   readonly picked: boolean;
   readonly row: Row;
   /** Where the lane's content stops, in ms. */
@@ -267,9 +267,15 @@ const Lane = ({ end, onGrab, onPick, picked, row, until, zoom }: LaneProps) => {
             picked && styles.barPicked,
           )}
           aria-label={`${row.name}: starts at ${formatSeconds(start)}, ${length}${locked ? ", locked" : ""}`}
-          aria-pressed={picked}
+          aria-pressed={picked ? "true" : "false"}
           data-bar=""
-          onclick={() => onPick(row.key)}
+          // Keyboard only: a press already picked, and after an edit landed
+          // mid-drag this node may stand for another bar by release.
+          onclick={(event: MouseEvent) => {
+            if (event.detail === 0) {
+              onPick(row);
+            }
+          }}
           onpointerdown={(event: PointerEvent) => onGrab(event, row, "move")}
           style={{ left: `${String(start * zoom)}px`, width: `${String(lasts * zoom)}px` }}
           type="button"

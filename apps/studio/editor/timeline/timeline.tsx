@@ -15,6 +15,7 @@ import { atom, untrack, watch } from "ilha";
 import type { SelectedElement } from "../selection.ts";
 import { Presets, RowFields } from "./fields.tsx";
 import { followBar, followPointer } from "./gestures.ts";
+import type { Finish } from "./gestures.ts";
 import { Lanes, NAMES, paintPlayhead, TAIL, timeAt, wheelRuler } from "./lanes.tsx";
 import type { Surface } from "./lanes.tsx";
 import {
@@ -22,17 +23,20 @@ import {
   cycleEnd,
   layoutOf,
   readRows,
+  rowAt,
   rowStart,
   snapTargets,
   stepFrame,
+  trackAt,
 } from "./model.ts";
-import type { Row, Rows, Target } from "./model.ts";
+import type { ElementRef, Row, Rows, Target } from "./model.ts";
 import type { Playback } from "./playback.ts";
 import { readPrefs, savePrefs } from "./prefs.ts";
 import type { Prefs } from "./prefs.ts";
 import { Length, Status, Toolbar } from "./toolbar.tsx";
 
 const MIN_HEIGHT = 140;
+const CHANGED = "This bar changed while you were editing it. Try again.";
 
 /** One change of one file's source. */
 export interface SourceChange {
@@ -46,6 +50,8 @@ export interface TimelineProps {
   readonly files: ProjectFiles;
   readonly element: SelectedElement | null;
   readonly playback: Playback;
+  /** Follow one character of a file through every edit; null once it is gone. */
+  readonly onHold: (file: string, start: number) => () => number | null;
   /** Apply to the current source as one undo step; a sentence when it cannot. */
   readonly onWrite: (change: SourceChange) => string | null;
   /** Show the canvas with a change applied; null goes back to the document. */
@@ -115,8 +121,19 @@ const styles = stylex.create({
 
 const animateButton = button({ size: "sm", variant: "outline" });
 
-interface Drag {
-  readonly key: string;
+/** A place in a file, held through everyone's edits. */
+interface Place {
+  readonly file: string;
+  readonly at: () => number | null;
+}
+
+/** A bar as it read when it was taken hold of. */
+interface Held {
+  readonly row: Row;
+  readonly at: () => number | null;
+}
+
+interface Drag extends Place {
   readonly timing: Timing;
   /** The ruler's scale stays put under the pointer. */
   readonly zoom: number;
@@ -125,26 +142,31 @@ interface Drag {
 /** Everything handlers need that must not repaint anything. */
 interface Box {
   readonly surface: Surface;
-  gesture: AbortController | null;
+  gesture: Finish | null;
   resized: ResizeObserver | null;
   rows: { files: ProjectFiles; file: string; read: Rows } | null;
-  element: string;
+  /** The element selected on the canvas at the last render. */
+  element: Place | null;
+  /** The bar whose fields have the focus. */
+  opened: Held | null;
   /** The end and loop the frame is playing with. */
   played: string;
   files: ProjectFiles | null;
   paint: (() => void) | null;
   keys: ((event: KeyboardEvent) => void) | null;
-  repreview: (() => void) | null;
+  /** Someone else edited under a drag. */
+  outside: (() => void) | null;
 }
 
 const emptyBox = (): Box => ({
-  element: "",
+  element: null,
   files: null,
   gesture: null,
   keys: null,
+  opened: null,
+  outside: null,
   paint: null,
   played: "",
-  repreview: null,
   resized: null,
   rows: null,
   surface: { end: 0, playhead: null, readout: null, ruler: null, scroller: null, zoom: 1 },
@@ -204,6 +226,71 @@ const takesKey = (event: KeyboardEvent): boolean => {
   );
 };
 
+/**
+ * A new timing for the held bar, written only if its track is still there as
+ * it was: an id counts in source order and may have come to name another.
+ */
+const retiming = ({ at, row }: Held, timing: Timing): SourceChange => ({
+  file: row.file,
+  write: (source) => {
+    const start = at();
+    const id = start === null ? null : trackAt(source, start, row);
+
+    if (id === null) {
+      throw new Error(CHANGED);
+    }
+
+    return writeTiming(source, id, timing);
+  },
+});
+
+const holdRow = (onHold: TimelineProps["onHold"], row: Row): Held => ({
+  at: onHold(row.file, row.start),
+  row,
+});
+
+/** Where the dragged bar is drawn: on its own row, wherever it moved to. */
+const drawnDrag = (rows: readonly Row[], drag: Drag | null) =>
+  drag && {
+    key: rowAt(rows, drag.file, drag.at())?.key,
+    timing: drag.timing,
+    zoom: drag.zoom,
+  };
+
+/**
+ * A selection made on the canvas wins over a bar picked before it. Edits
+ * move the selected element without selecting anew; true when it is another.
+ */
+const reselected = (
+  box: Box,
+  selected: ElementRef | null,
+  onHold: TimelineProps["onHold"],
+): boolean => {
+  if (box.element?.file === selected?.file && box.element?.at() === selected?.start) {
+    return false;
+  }
+
+  box.element = selected && { at: onHold(selected.file, selected.start), file: selected.file };
+
+  return true;
+};
+
+/**
+ * Write a field's value for the bar as it was when the field was opened; the
+ * next value of an open field is meant for what this one leaves.
+ */
+const commitField = (
+  box: Box,
+  held: Held,
+  timing: Timing,
+  onWrite: TimelineProps["onWrite"],
+): string | null => {
+  const problem = onWrite(retiming(held, timing));
+  box.opened = problem === null ? { at: held.at, row: { ...held.row, ...timing } } : null;
+
+  return problem;
+};
+
 /** A press on a bar or its grip: drag it, preview it, write it once. */
 const grabBar = (args: {
   readonly event: PointerEvent;
@@ -213,6 +300,7 @@ const grabBar = (args: {
   readonly rows: readonly Row[];
   readonly end: number;
   readonly playback: Playback;
+  readonly onHold: TimelineProps["onHold"];
   readonly show: (drag: Drag | null) => void;
   readonly onPreview: TimelineProps["onPreview"];
   readonly onWrite: TimelineProps["onWrite"];
@@ -235,25 +323,21 @@ const grabBar = (args: {
   args.playback.pause();
 
   const { zoom } = surface;
+  const held = holdRow(args.onHold, row);
   let frame = 0;
   let latest: Timing | null = null;
-
-  const change = (timing: Timing): SourceChange => ({
-    file: row.file,
-    write: (source) => writeTiming(source, row.id, timing),
-  });
 
   const preview = (): void => {
     frame = 0;
 
     if (latest) {
-      args.onPreview(change(latest));
+      args.onPreview(retiming(held, latest));
     }
   };
 
   const finish = (timing: Timing | null, commit: boolean): void => {
     cancelAnimationFrame(frame);
-    box.repreview = null;
+    box.outside = null;
     show(null);
 
     if (timing === null) {
@@ -264,7 +348,7 @@ const grabBar = (args: {
       (timing.delay ?? row.delay) === row.delay &&
       (timing.duration ?? row.duration) === row.duration;
 
-    const problem = commit && !unchanged ? args.onWrite(change(timing)) : null;
+    const problem = commit && !unchanged ? args.onWrite(retiming(held, timing)) : null;
 
     if (!commit || unchanged || problem !== null) {
       args.onPreview(null);
@@ -273,12 +357,25 @@ const grabBar = (args: {
     args.report(problem);
   };
 
-  box.repreview = preview;
-  box.gesture?.abort();
+  // The frame reloaded with their edit: show the drag on it again, unless
+  // the edit took the bar away or retimed it.
+  box.outside = () => {
+    const source = box.files?.get(row.file);
+    const start = held.at();
+
+    if (source === undefined || start === null || trackAt(String(source), start, row) === null) {
+      box.gesture?.(false);
+      args.report(CHANGED);
+    } else {
+      preview();
+    }
+  };
+
+  box.gesture?.(false);
   box.gesture = followBar(event, {
     change: (timing) => {
       latest = timing;
-      show({ key: row.key, timing, zoom });
+      show({ at: held.at, file: row.file, timing, zoom });
       // One build per painted frame, however fast the pointer moves.
       frame ||= requestAnimationFrame(preview);
     },
@@ -315,9 +412,8 @@ const syncFrame = (args: {
 
   box.played = playing ? run : "";
 
-  // Someone else's edit reloads the frame under a drag: show the drag again.
   if (args.dragging && box.files !== args.files) {
-    queueMicrotask(() => box.repreview?.());
+    queueMicrotask(() => box.outside?.());
   }
 
   box.files = args.files;
@@ -376,7 +472,7 @@ const Still = (props: StillProps) => (
     <div {...stylex.attrs(styles.empty)}>
       Nothing on this artboard moves yet.
       <button
-        aria-expanded={props.choosing}
+        aria-expanded={props.choosing ? "true" : "false"}
         class={animateButton}
         disabled={!props.target.element}
         onclick={props.onChoose}
@@ -401,7 +497,7 @@ export const Timeline = (props: TimelineProps) => {
   const prefs = atom(stored(), { snapshot: false });
   const zoom = atom<number | null>(null);
   const laneWidth = atom(0);
-  const picked = atom<string | null>(null);
+  const picked = atom<Place | null>(null);
   const drag = atom<Drag | null>(null);
   const error = atom("");
   const choosing = atom(false);
@@ -423,7 +519,7 @@ export const Timeline = (props: TimelineProps) => {
   const dragged = drag();
 
   const layout = layoutOf({
-    drag: dragged,
+    drag: drawnDrag(rows, dragged),
     duration: artboard.duration,
     rows,
     tail: TAIL,
@@ -435,31 +531,39 @@ export const Timeline = (props: TimelineProps) => {
   surface.zoom = layout.zoom;
   surface.end = end;
 
-  // A selection made on the canvas wins over a bar picked before it.
-  const elementKey = element ? `${element.file}:${String(element.source.start)}` : "";
+  const selected = element ? { file: element.file, start: element.source.start } : null;
 
-  if (box.element !== elementKey) {
-    box.element = elementKey;
-
-    if (untrack(() => picked()) !== null) {
-      queueMicrotask(() => picked.set(null));
-    }
+  if (reselected(box, selected, props.onHold) && untrack(() => picked()) !== null) {
+    queueMicrotask(() => picked.set(null));
   }
+
+  const choice = picked();
 
   const target = animationTarget(
     { names, root, rows: layout.rows },
-    picked(),
-    element ? { file: element.file, start: element.source.start } : null,
+    rowAt(layout.rows, choice?.file, choice?.at()),
+    selected,
   );
+
+  const pick = (row: Row): void => {
+    picked.set({ at: props.onHold(row.file, row.start), file: row.file });
+  };
 
   const report = (problem: string | null): void => {
     error.set(problem ?? "");
   };
 
-  const retime = (row: Row, timing: Timing): void => {
-    report(
-      props.onWrite({ file: row.file, write: (source) => writeTiming(source, row.id, timing) }),
+  const retime = (row: Row, timing: Timing): boolean => {
+    const problem = commitField(
+      box,
+      box.opened ?? holdRow(props.onHold, row),
+      timing,
+      props.onWrite,
     );
+
+    report(problem);
+
+    return problem === null;
   };
 
   const applyPreset = (preset: AnimationPreset | null): void => {
@@ -517,8 +621,8 @@ export const Timeline = (props: TimelineProps) => {
     sequence,
   });
 
-  const follow = (gesture: AbortController): void => {
-    box.gesture?.abort();
+  const follow = (gesture: Finish): void => {
+    box.gesture?.(false);
     box.gesture = gesture;
   };
 
@@ -537,12 +641,13 @@ export const Timeline = (props: TimelineProps) => {
       return;
     }
 
-    picked.set(row.key);
+    pick(row);
     grabBar({
       box,
       end,
       event,
       mode,
+      onHold: props.onHold,
       onPreview: props.onPreview,
       onWrite: props.onWrite,
       playback,
@@ -600,7 +705,7 @@ export const Timeline = (props: TimelineProps) => {
     );
 
     signal.addEventListener("abort", () => {
-      box.gesture?.abort();
+      box.gesture?.(false);
       box.resized?.disconnect();
     });
   });
@@ -666,7 +771,7 @@ export const Timeline = (props: TimelineProps) => {
             end={end}
             measure={measure}
             onGrab={grab}
-            onPick={(key) => picked.set(key)}
+            onPick={pick}
             onScrub={scrub}
             onWheel={wheel}
             rows={layout.rows}
@@ -677,7 +782,9 @@ export const Timeline = (props: TimelineProps) => {
           <div {...stylex.attrs(styles.side)}>
             {current ? (
               <RowFields
-                key={current.key}
+                onOpen={() => {
+                  box.opened = holdRow(props.onHold, current);
+                }}
                 onTiming={(timing) => retime(current, timing)}
                 row={current}
               />

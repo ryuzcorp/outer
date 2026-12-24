@@ -1166,6 +1166,13 @@ export const Studio = () => {
     }
   };
 
+  /** Follow one character of a file through everyone's edits. */
+  const hold = (file: string, start: number): (() => number | null) => {
+    const anchor = studio.anchor(file, start);
+
+    return () => anchor && studio.locate(anchor);
+  };
+
   /** A timeline change to the current source, as an undo step of its own. */
   const writeSource = ({ file, write }: SourceChange): string | null => {
     const before = String(studio.state().files.get(file));
@@ -2008,6 +2015,7 @@ export const Studio = () => {
               element={picked}
               files={state.shown}
               onDuration={setDuration}
+              onHold={hold}
               onPreview={previewSource}
               onWrite={writeSource}
               playback={playback}

@@ -78,10 +78,22 @@ const field = input({ size: "sm" });
 const liveValue =
   (value: string) =>
   (element: HTMLInputElement | HTMLSelectElement | null): void => {
-    if (element !== null && element !== document.activeElement && element.value !== value) {
+    if (element !== null && element.dataset["typing"] === undefined && element.value !== value) {
       element.value = value;
     }
   };
+
+const typed = (event: Event, typing: boolean): void => {
+  const { currentTarget } = event;
+
+  if (currentTarget instanceof HTMLInputElement) {
+    if (typing) {
+      currentTarget.dataset["typing"] = "";
+    } else {
+      delete currentTarget.dataset["typing"];
+    }
+  }
+};
 
 interface NumberFieldProps {
   /** Label beside the field instead of above it. */
@@ -90,7 +102,8 @@ interface NumberFieldProps {
   readonly name: string;
   readonly max?: number;
   readonly min?: number;
-  readonly onCommit: (value: number) => void;
+  /** False when refused: the field goes back to what it showed. */
+  readonly onCommit: (value: number) => boolean;
   readonly placeholder?: string;
   readonly step: number;
   readonly value: number | undefined;
@@ -107,8 +120,10 @@ export const NumberField = (props: NumberFieldProps) => {
         max={props.max}
         min={props.min}
         name={props.name}
+        onblur={(event: Event) => typed(event, false)}
         onchange={(event: Event) => {
           const element = event.currentTarget;
+          typed(event, false);
 
           if (!(element instanceof HTMLInputElement)) {
             return;
@@ -116,12 +131,13 @@ export const NumberField = (props: NumberFieldProps) => {
 
           const value = element.value.trim() === "" ? Number.NaN : Number(element.value);
 
-          if (value >= (props.min ?? -Infinity) && value <= (props.max ?? Infinity)) {
-            props.onCommit(value);
-          } else {
+          const inside = value >= (props.min ?? -Infinity) && value <= (props.max ?? Infinity);
+
+          if (!inside || !props.onCommit(value)) {
             element.value = shown;
           }
         }}
+        oninput={(event: Event) => typed(event, true)}
         placeholder={props.placeholder}
         ref={liveValue(shown)}
         step={props.step}
@@ -160,7 +176,7 @@ const Easing = ({
   onChange,
 }: {
   readonly easing: string;
-  readonly onChange: (easing: string) => void;
+  readonly onChange: (easing: string) => boolean;
 }) => {
   const points = easingCurve(easing);
   let choice = points ? "custom" : "other";
@@ -169,12 +185,8 @@ const Easing = ({
     choice = easing;
   }
 
-  const setPoint = (index: number, value: number): void => {
-    if (points) {
-      const next = points.with(index, value);
-      onChange(`cubic-bezier(${next.join(", ")})`);
-    }
-  };
+  const setPoint = (index: number, value: number): boolean =>
+    points !== null && onChange(`cubic-bezier(${points.with(index, value).join(", ")})`);
 
   return (
     <div {...stylex.attrs(styles.section)}>
@@ -193,7 +205,11 @@ const Easing = ({
 
               // A custom curve starts from the one in place.
               const start = (points ?? easingCurve("ease") ?? []).join(", ");
-              onChange(element.value === "custom" ? `cubic-bezier(${start})` : element.value);
+              const next = element.value === "custom" ? `cubic-bezier(${start})` : element.value;
+
+              if (!onChange(next)) {
+                element.value = choice;
+              }
             }}
             ref={(element: HTMLSelectElement | null) => {
               // After its options are in place.
@@ -242,13 +258,16 @@ const because = ({ kind, locked = "" }: Row): string => {
 };
 
 export const RowFields = ({
+  onOpen,
   onTiming,
   row,
 }: {
-  readonly onTiming: (timing: Timing) => void;
+  /** A field took the focus: what it commits is meant for the bar as it is now. */
+  readonly onOpen: () => void;
+  readonly onTiming: (timing: Timing) => boolean;
   readonly row: Row;
 }) => (
-  <section {...stylex.attrs(styles.section)} aria-label="Selected bar">
+  <section {...stylex.attrs(styles.section)} aria-label="Selected bar" onfocusin={onOpen}>
     <div>
       <h3 {...stylex.attrs(styles.heading)} title={row.name}>
         {row.name}

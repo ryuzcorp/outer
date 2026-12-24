@@ -11,12 +11,15 @@ import type { Row } from "./model.ts";
 const SNAP_PIXELS = 6;
 const DRAG_PIXELS = 3;
 
-/** Follow the pointer until it lifts; Escape gives up. Abort to stop early. */
+/** Ends a gesture, keeping what it did or not; only the first call counts. */
+export type Finish = (commit: boolean) => void;
+
+/** Follow the pointer until it lifts; Escape gives up. */
 export const followPointer = (
   event: PointerEvent,
   move: (event: PointerEvent) => void,
-  done?: (commit: boolean) => void,
-): AbortController => {
+  done?: Finish,
+): Finish => {
   if (event.currentTarget instanceof Element) {
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -25,8 +28,10 @@ export const followPointer = (
   const { signal } = controller;
 
   const finish = (commit: boolean): void => {
-    controller.abort();
-    done?.(commit);
+    if (!signal.aborted) {
+      controller.abort();
+      done?.(commit);
+    }
   };
 
   window.addEventListener("pointermove", move, { signal });
@@ -43,7 +48,7 @@ export const followPointer = (
     { capture: true, signal },
   );
 
-  return controller;
+  return finish;
 };
 
 export interface BarGesture {
@@ -64,7 +69,7 @@ export interface BarGesture {
 export const followBar = (
   event: PointerEvent,
   { change, drawnEnd, finish, mode, row, scroller, targets, zoom }: BarGesture,
-): AbortController => {
+): Finish => {
   const x = event.clientX;
   const left = scroller?.scrollLeft ?? 0;
   let latest: Timing | null = null;

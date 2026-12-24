@@ -12,6 +12,7 @@ import {
   stepFrame,
   tickStep,
   timelineEnd,
+  trackAt,
   zoomScroll,
 } from "../editor/timeline/model.ts";
 import type { Row } from "../editor/timeline/model.ts";
@@ -96,6 +97,23 @@ test("an exported style is found where it is used; unrendered parts are left out
   expect(rows.some((entry) => entry.id === "styles.unused")).toBe(false);
 });
 
+test("an import that names no file leaves the timeline standing", () => {
+  const odd = new Map(files).set("motion/board.tsx", `import X from "./%";\n${BOARD}`);
+
+  expect(readRows(odd, "motion/board.tsx").rows).toHaveLength(rows.length);
+});
+
+test("a held track is found by where it is, and not once it was retimed", () => {
+  const clip = row("Clip#0");
+  const inserted = BOARD.replace("<div>", "<div>\n      <Clip start={5}>new</Clip>");
+  const moved = clip.start + inserted.length - BOARD.length;
+
+  // The inserted clip took the id `Clip#0`; the held one is now `Clip#1`.
+  expect(trackAt(inserted, moved, clip)).toBe("Clip#1");
+  expect(trackAt(inserted.replace("start={1000}", "start={900}"), moved, clip)).toBeNull();
+  expect(trackAt(inserted, moved + 1, clip)).toBeNull();
+});
+
 test("a timing the element overrides itself is locked", () => {
   expect(row("styles.dot").locked).toBeDefined();
   expect(row("styles.line").locked).toBeUndefined();
@@ -138,15 +156,15 @@ test("presets go to the picked bar, else the canvas selection, else the artboard
     throw new Error("the shared style has no element");
   }
 
-  expect(animationTarget(read, "motion/board.tsx#styles.spin", null)).toMatchObject({
+  expect(animationTarget(read, row("styles.spin"), null)).toMatchObject({
     removable: true,
     current: { id: "styles.spin" },
   });
-  expect(animationTarget(read, null, first)).toMatchObject({
+  expect(animationTarget(read, undefined, first)).toMatchObject({
     element: first,
     removable: true,
   });
-  expect(animationTarget(read, null, null)).toMatchObject({
+  expect(animationTarget(read, undefined, null)).toMatchObject({
     current: undefined,
     element: read.root,
     removable: false,

@@ -398,6 +398,84 @@ test("an outside edit during a drag survives the release", async () => {
   expect(await source("motion/hero.tsx")).toContain("Ahoy, coast");
 }, 180_000);
 
+/** Someone else adds a clip above the two in the hero sequence. */
+const insertClip = (): Promise<void> =>
+  page.evaluate(() => {
+    const file = "motion/hero.tsx";
+    const text = String(window.__studio.state().files.get(file));
+    const start = text.indexOf("<Clip start={0}");
+    window.__studio.agent([
+      {
+        end: start,
+        file,
+        insert: "<Clip start={100}>\n        <i>Theirs</i>\n      </Clip>\n      ",
+        start,
+      },
+    ]);
+  });
+
+test("a clip inserted above mid-drag does not take the drag", async () => {
+  await open("seq-hero");
+  const title = await boxOf(bar("motion/hero.tsx#Clip#1"));
+
+  await page.mouse.move(title.x + 8, title.y);
+  await page.mouse.down();
+  await page.mouse.move(title.x + 80, title.y, { steps: 4 });
+  // The bar being dragged is now the third clip of the file.
+  await insertClip();
+  await page.mouse.move(title.x + 160, title.y, { steps: 4 });
+  await page.mouse.up();
+
+  await expect.poll(startOfTitle).toBeGreaterThan(1200);
+  const after = await source("motion/hero.tsx");
+  expect(after).toContain("<Clip start={100}>");
+  expect(after).toContain("<Clip start={0} duration={2500}>");
+  await expect.poll(() => bar("motion/hero.tsx#Clip#2").getAttribute("aria-pressed")).toBe("true");
+}, 180_000);
+
+test("a drag ends unwritten when its clip is retimed, a field when its clip is", async () => {
+  await open("seq-hero");
+  const title = await boxOf(bar("motion/hero.tsx#Clip#1"));
+
+  const retime = (from: number, to: number): Promise<void> =>
+    page.evaluate(
+      ([before, after]) => {
+        const file = "motion/hero.tsx";
+        const text = String(window.__studio.state().files.get(file));
+        const start = text.indexOf(before);
+        window.__studio.agent([{ end: start + before.length, file, insert: after, start }]);
+      },
+      [`start={${String(from)}}`, `start={${String(to)}}`] as const,
+    );
+
+  await page.mouse.move(title.x + 8, title.y);
+  await page.mouse.down();
+  await page.mouse.move(title.x + 80, title.y, { steps: 4 });
+  await retime(1200, 900);
+  await expect.poll(() => timeline().locator('[role="status"]').textContent()).toContain("changed");
+  await page.mouse.move(title.x + 160, title.y, { steps: 4 });
+  await page.mouse.up();
+  expect(await startOfTitle()).toBe(900);
+
+  const delay = timeline().getByRole("region", { name: "Selected bar" }).getByLabel("Delay (s)");
+  await delay.fill("2");
+  await retime(900, 700);
+  await delay.press("Enter");
+  await expect.poll(() => timeline().locator('[role="status"]').textContent()).toContain("changed");
+  expect(await startOfTitle()).toBe(700);
+  // The refused field shows what the document says again.
+  await expect.poll(() => delay.inputValue()).toBe("0.7");
+
+  // Untouched by them, the same field writes to its clip wherever it now sits.
+  await delay.blur();
+  await delay.fill("2");
+  await insertClip();
+  await delay.press("Enter");
+  await expect.poll(startOfTitle).toBe(2000);
+  expect(await source("motion/hero.tsx")).toContain("<Clip start={100}>");
+  expect(problems).toEqual([]);
+}, 180_000);
+
 test("an artboard stuck in a loop does not freeze the timeline", async () => {
   await open("seq-hero");
 
