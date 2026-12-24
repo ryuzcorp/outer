@@ -81,9 +81,11 @@ pub fn terms_page(version: &str, request_id: &str, csrf: &str, error: Option<&st
 pub fn consent_page(client: &ClientDoc, scope: &str, request_id: &str, csrf: &str) -> Markup {
     let offline = scope.split(' ').any(|part| part == "offline_access");
     layout(
-        &format!("Allow {} to act as you?", client.name),
+        "Allow access?",
         html! {
-            p.quiet { strong { (client.name) } " (" (client.host) ") asks to use your Outer account. It could:" }
+            p {
+                strong { (client.name) } " (" strong { (client.host) } ") wants to act as you on Outer. It could:"
+            }
             ul {
                 li { "Read your apps' code, database rows, logs and live pages." }
                 li { "Create, change and deploy apps, and delete apps or your whole account." }
@@ -96,7 +98,7 @@ pub fn consent_page(client: &ClientDoc, scope: &str, request_id: &str, csrf: &st
             }
             p.quiet { "It cannot change your plan or pay for anything; billing stays in the console." }
             @if !client.verified {
-                p.quiet role="note" {
+                p role="note" {
                     "This app registered itself with Outer, so its name comes from the app. After you allow it, you return to " (client.host) "."
                 }
             }

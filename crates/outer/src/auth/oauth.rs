@@ -1381,9 +1381,7 @@ async fn register(
     let name = body
         .get("client_name")
         .and_then(|name| name.as_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| name.chars().take(200).collect::<String>());
+        .and_then(cimd::display_name);
     let host = redirect_uris
         .first()
         .and_then(|uri| Url::parse(uri).ok())

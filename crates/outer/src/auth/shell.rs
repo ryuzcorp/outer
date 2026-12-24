@@ -86,7 +86,7 @@ pub fn email_step(step: &Step<'_>, message: Option<&str>, password_error: Option
                 "Email"
                 input type="email" name="email" id="email" required autocomplete="email"
                     autofocus[password_error.is_none()]
-                    aria-invalid=[described.map(|_| "true")] aria-describedby=[described];
+                    aria-describedby=[described];
             }
             button type="submit" { "Send code" }
         }
@@ -105,7 +105,6 @@ pub fn email_step(step: &Step<'_>, message: Option<&str>, password_error: Option
                     "Password"
                     input type="password" name="password" id="password" required
                         autocomplete="current-password"
-                        aria-invalid=[password_described.map(|_| "true")]
                         aria-describedby=[password_described];
                 }
                 button.plain type="submit" { "Sign in" }
@@ -126,8 +125,8 @@ pub fn code_step(step: &Step<'_>, email: &str, message: Option<&str>) -> Markup 
             label for="code" {
                 "Code"
                 input type="text" name="code" id="code" required inputmode="numeric"
-                    autocomplete="one-time-code" minlength="6" maxlength="6" autofocus
-                    aria-invalid=[described.map(|_| "true")] aria-describedby=[described];
+                    autocomplete="one-time-code" pattern="\\s*[0-9]{6}\\s*" title="6 digits" autofocus
+                    aria-describedby=[described];
             }
             button type="submit" { "Continue" }
         }
@@ -143,7 +142,7 @@ pub fn terms_step(step: &Step<'_>, version: &str, message: Option<&str>) -> Mark
         form method="post" action=(step.action) {
             ((step.hidden)("terms"))
             label.check {
-                input type="checkbox" name="accept" value="yes" required
+                input type="checkbox" name="accept" value="yes" required autofocus
                     aria-describedby=[described];
                 span {
                     "I accept the "

@@ -146,7 +146,8 @@ fn key_form(error: Option<&str>, name: Option<&str>) -> Markup {
                 label for="name" {
                     "Key name (optional)"
                     input type="text" name="name" id="name" value=(name.unwrap_or("")) maxlength="100"
-                        autocomplete="off" aria-describedby=[described];
+                        autocomplete="off" autofocus[error.is_some()]
+                        aria-describedby=[described];
                 }
                 button type="submit" { "Create API key" }
             }

@@ -1483,7 +1483,7 @@ fn email_form(
     layout(
         "Sign in",
         html! {
-            p.quiet { "Enter your email to see your apps. New here? The same code creates your account." }
+            p.quiet { "Enter your email to see your apps." }
             (shell::email_step(&step, error, password_error))
         },
     )
