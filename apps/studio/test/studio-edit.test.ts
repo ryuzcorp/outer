@@ -536,8 +536,11 @@ test("copy, cut and paste move elements between artboards, and Delete removes el
   const secondChildren = readLayers(await sourceOf(second.file))[0]?.children ?? [];
   const pastedButton = secondChildren.find((layer) => layer.tag === "button");
   await click(secondTarget, pastedButton);
-  await page.keyboard.press("Delete");
+  // A second `down` without an `up` is the repeat of a held key.
+  await page.keyboard.down("Delete");
   await expect.poll(() => sourceOf(second.file)).not.toContain(">Buy ticket<");
+  await page.keyboard.down("Delete");
+  await page.keyboard.up("Delete");
   await expect
     .poll(() => page.evaluate(() => window.__studio.selected()))
     .toEqual({ element: null, id: second.id });
@@ -549,6 +552,11 @@ test("copy, cut and paste move elements between artboards, and Delete removes el
       second.id,
     );
 
+  await page.keyboard.press("Delete");
+  await expect
+    .poll(() => page.locator("header").textContent())
+    .toContain("Press Delete again to delete the artboard.");
+  expect(await hasSecond()).toBe(true);
   await page.keyboard.press("Delete");
   await expect.poll(hasSecond).toBe(false);
   expect(await sourceOf(second.file)).toBe("");

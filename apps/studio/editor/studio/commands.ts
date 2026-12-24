@@ -85,6 +85,8 @@ export interface Commands {
 export const createCommands = (context: CommandContext): Commands => {
   const { studio, model } = context;
   let clipboard: Clipping | null = null;
+  /** The artboard an element was just deleted from; its own deletion asks first. */
+  let spared: string | null = null;
 
   const sourceOf = (file: string): string => String(studio.state().files.get(file) ?? "");
 
@@ -203,7 +205,12 @@ export const createCommands = (context: CommandContext): Commands => {
     const chosen = start === undefined ? ownElement() : start;
 
     if (chosen === null) {
-      if (start === undefined) {
+      if (context.element() !== null) {
+        studio.note("This is part of a component, so it can't be deleted here.");
+      } else if (spared === board.id) {
+        spared = null;
+        studio.note("Press Delete again to delete the artboard.");
+      } else {
         removeArtboard(board.id);
       }
 
@@ -211,6 +218,7 @@ export const createCommands = (context: CommandContext): Commands => {
     }
 
     if (edit(board.file, (source) => removeElement(source, chosen))) {
+      spared = board.id;
       context.select(board.file, null);
     }
   };

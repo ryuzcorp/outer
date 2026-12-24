@@ -172,7 +172,10 @@ const plainKey = (event: KeyboardEvent, actions: ShortcutActions): boolean => {
   switch (event.key) {
     case "Delete":
     case "Backspace": {
-      actions.remove();
+      // A held key must not go on to delete the artboard.
+      if (!event.repeat) {
+        actions.remove();
+      }
 
       return true;
     }
