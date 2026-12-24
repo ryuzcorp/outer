@@ -25,6 +25,7 @@ import type {
   TextEdit,
 } from "areia/live";
 import { fillSampleDoc } from "../../sample.ts";
+import type { LostText } from "./lost-text.tsx";
 import { anchorAt, offsetOf } from "../selection.ts";
 import type { Anchor } from "../selection.ts";
 import { artboardsForFiles, readManifest } from "areia/live";
@@ -97,8 +98,11 @@ export interface Studio {
   readonly locate: (anchor: Anchor) => number | null;
   /** Artboard ids that read any of `files`: only these reload or reshoot. */
   readonly touchedBy: (files: readonly string[]) => string[];
-  /** Send text edits through the document. Never rejects. */
-  readonly text: (edits: readonly TextEdit[]) => void;
+  /**
+   * Send text edits through the document. `typed` is the words the person
+   * typed, offered to copy if the room leaves the change out. Never rejects.
+   */
+  readonly text: (edits: readonly TextEdit[], typed?: string) => void;
   /** Send canvas ops through the document. A refusal names why. */
   readonly canvas: (ops: readonly CanvasOp[]) => string | null;
   /** A new artboard and its file, in one undo step. */
@@ -158,8 +162,12 @@ interface Session {
  * the benchmark and the demo use the same path as real projects.
  * `arrived` hears genuinely remote files after the state already holds
  * them, so the canvas can reload and reshoot only what they touched.
+ * `lost` hears typed words the room left out of the document.
  */
-export const useStudio = (arrived?: (files: readonly string[]) => void): Studio => {
+export const useStudio = (
+  arrived?: (files: readonly string[]) => void,
+  lost?: (lost: LostText) => void,
+): Studio => {
   const state = atom.lazy<StudioState>(
     () => ({
       agentUndoable: false,
@@ -340,6 +348,9 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
         },
         onError: (reason) => {
           state.set({ ...state(), note: reason });
+        },
+        onLostText: (reason, text) => {
+          lost?.({ reason, text });
         },
         onPresence: (entries) => {
           present.set(entries);
@@ -537,8 +548,8 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     start,
     state,
     version: (): number => current().currentVersion,
-    text: (edits: readonly TextEdit[]): void => {
-      void current().submitEdits(edits);
+    text: (edits: readonly TextEdit[], typed?: string): void => {
+      void current().submitEdits(edits, typed);
       refresh();
     },
     touchedBy: (files: readonly string[]): string[] => artboardsForFiles(state().manifest, files),

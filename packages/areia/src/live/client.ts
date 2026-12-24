@@ -78,6 +78,11 @@ export interface ClientEvents {
    * without ever disconnecting us.
    */
   readonly onError?: (reason: string) => void;
+  /**
+   * The room left out a change that carried words the person typed: the
+   * editor offers them to copy, since the document no longer holds them.
+   */
+  readonly onLostText?: (reason: string, text: string) => void;
   /** The socket moved: the editor shows a line only while it is down. */
   readonly onStatus?: (status: ClientStatus) => void;
   /**
@@ -142,6 +147,8 @@ interface Outgoing {
   restores: boolean;
   /** The one text it changed, if it changed nothing else. */
   readonly text: Y.Text | null;
+  /** Words the person typed that this change carries. */
+  typed: readonly string[];
   /** The undo step it is part of; null for an undo or redo. */
   readonly step: object | null;
   /** Once sent: the room echoes exactly this. */
@@ -164,6 +171,7 @@ const join = (first: Outgoing, next: Outgoing): void => {
   first.update = Y.mergeUpdates([first.update, next.update]);
   first.restores ||= next.restores;
   first.held ||= next.held;
+  first.typed = [...first.typed, ...next.typed];
 };
 
 /** True when two state vectors name the same structs. */
@@ -190,6 +198,10 @@ export class StudioClient {
    * the network swallowed is not lost, deletions included.
    */
   private outbox: Outgoing[] = [];
+  /** The words the change being made carries. */
+  private typing: readonly string[] = [];
+  /** The words of the change last echoed: a left-out note is about that one. */
+  private echoedTyped: readonly string[] = [];
   /** Held changes allowed out right now, and when that was last counted. */
   private allowance = HELD_BURST;
   private countedAt = Date.now();
@@ -249,6 +261,7 @@ export class StudioClient {
           since: Y.encodeStateVector(transaction.beforeState),
           step: restores ? null : (this.localUndo.undoStack.at(-1) ?? null),
           text: others.length === 0 && only instanceof Y.Text ? only : null,
+          typed: this.typing,
           update,
         });
       }
@@ -387,6 +400,7 @@ export class StudioClient {
       since: null,
       step: null,
       text: null,
+      typed: [],
       update,
     });
     this.flush();
@@ -417,14 +431,22 @@ export class StudioClient {
   /**
    * Send edits against the current document. They apply locally at once,
    * inside one transaction, and the coded diff follows over the socket (or
-   * waits for the reconnect). The promise settles once sent, with the last
-   * version the server announced.
+   * waits for the reconnect). `typed` is the words the person typed, if the
+   * edits carry any. The promise settles once sent, with the last version the
+   * server announced.
    */
-  submitEdits(edits: readonly TextEdit[]): Promise<{ version: number }> {
+  submitEdits(edits: readonly TextEdit[], typed?: string): Promise<{ version: number }> {
     if (edits.length > 0) {
-      this.doc.transact(() => {
-        applyTextEdits(this.doc, this.whole(edits), this.origin);
-      }, this.origin);
+      this.typing = typed === undefined || typed === "" ? [] : [typed];
+
+      try {
+        this.doc.transact(() => {
+          applyTextEdits(this.doc, this.whole(edits), this.origin);
+        }, this.origin);
+      } finally {
+        this.typing = [];
+      }
+
       this.flush();
     }
 
@@ -859,20 +881,7 @@ export class StudioClient {
       }
 
       case "error": {
-        // The server refused an update and sent its state alongside:
-        // merge it, keep our text, and tell the editor why.
-        // A change left out is already settled. Otherwise the room refused
-        // one, and what went with it builds on it.
-        if (!message.left) {
-          this.outbox = this.outbox.filter(({ sent }) => !sent);
-        }
-
-        try {
-          this.events.onError?.(message.reason);
-        } catch (error) {
-          reportLiveError(error instanceof Error ? error : new Error(String(error)));
-        }
-
+        this.onRefused(message.reason, message.left ?? false);
         break;
       }
 
@@ -884,6 +893,31 @@ export class StudioClient {
   }
 
   /**
+   * The server refused an update and sent its state alongside: merge it, keep
+   * our text, and tell the editor why.
+   */
+  private onRefused(reason: string, leftOut: boolean): void {
+    const lost = leftOut ? this.echoedTyped.join("\n") : "";
+    this.echoedTyped = [];
+
+    // A change left out is already settled. Otherwise the room refused one,
+    // and what went with it builds on it.
+    if (!leftOut) {
+      this.outbox = this.outbox.filter(({ sent }) => !sent);
+    }
+
+    try {
+      this.events.onError?.(reason);
+
+      if (lost !== "") {
+        this.events.onLostText?.(reason, lost);
+      }
+    } catch (error) {
+      reportLiveError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  /**
    * One adopted update: version first, then the document. The room echoes
    * every adopted update back to its author, and the echo arrives silently
    * instead of reloading and reshooting the editor's own edit.
@@ -891,10 +925,13 @@ export class StudioClient {
   private onUpdate(update: string, version: number | undefined, origin: string | null): void {
     // The echo is the acknowledgement, so a matching echo confirms the
     // send and arrives silently: the editor already applied these changes.
-    const echo = this.outbox.some(({ coded }) => coded === update);
+    const echoed = this.outbox.filter(({ coded }) => coded === update);
+    const echo = echoed.length > 0;
 
     if (echo) {
       this.outbox = this.outbox.filter(({ coded }) => coded !== update);
+      // The room sends a left-out note right after the echo it is about.
+      this.echoedTyped = echoed.flatMap(({ typed }) => typed);
     }
 
     // The version lands before the update applies: the document's update
@@ -1078,7 +1115,9 @@ export class StudioClient {
     );
   }
 
-  private queue(change: Pick<Outgoing, "restores" | "since" | "step" | "text" | "update">): void {
+  private queue(
+    change: Pick<Outgoing, "restores" | "since" | "step" | "text" | "typed" | "update">,
+  ): void {
     const offline = this.socket?.readyState !== WebSocket.OPEN;
     const next: Outgoing = { ...change, coded: null, held: offline, sent: false };
     const last = this.outbox.at(-1);

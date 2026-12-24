@@ -416,19 +416,28 @@ interface StudioBox {
 }
 
 export const Studio = () => {
-  const studio = useStudio((files) => {
-    checkDrafts();
-    const ids = studio.touchedBy(files);
+  const lostText = atom<LostText | null>(null);
 
-    if (ids.length > 0) {
-      touchLive(ids);
-      changed(ids, liveSet());
-    } else {
-      // Only the canvas changed: an artboard someone added or resized
-      // needs its picture.
-      pump();
-    }
-  });
+  const studio = useStudio(
+    (files) => {
+      checkDrafts();
+      const ids = studio.touchedBy(files);
+
+      if (ids.length > 0) {
+        touchLive(ids);
+        changed(ids, liveSet());
+      } else {
+        // Only the canvas changed: an artboard someone added or resized
+        // needs its picture.
+        pump();
+      }
+    },
+    // Several can be left out before any is copied: keep them all.
+    ({ reason, text }) => {
+      const kept = lostText();
+      lostText.set({ reason, text: kept === null ? text : `${kept.text}\n${text}` });
+    },
+  );
 
   const selectedId = atom<string | null>(null);
   const hoveredRaw = atom<string | null>(null);
@@ -438,7 +447,6 @@ export const Studio = () => {
   const pan = atom({ x: 80, y: 60 });
   const recent = atom<readonly string[]>([]);
   const editing = atom<ReadonlySet<string>>(new Set());
-  const lostText = atom<LostText | null>(null);
 
   const screen = useScreen();
   const { viewOnly } = screen;
@@ -1436,7 +1444,7 @@ export const Studio = () => {
       );
 
       studio.beginDrag();
-      applyText(diffToEdits(file, String(state.files.get(file)), source));
+      applyText(diffToEdits(file, String(state.files.get(file)), source), value);
     } catch (error) {
       lostText.set({
         reason: error instanceof Error ? error.message : String(error),
@@ -1512,14 +1520,14 @@ export const Studio = () => {
   };
 
   /** Send text edits through the document and reshoot what they touched. */
-  const applyText = (edits: readonly TextEdit[]): void => {
+  const applyText = (edits: readonly TextEdit[], typed?: string): void => {
     if (edits.length === 0) {
       return;
     }
 
     const ids = studio.touchedBy(edits.map((edit) => edit.file));
 
-    studio.text(edits);
+    studio.text(edits, typed);
     touchLive(ids);
     void changed(ids, liveSet());
   };

@@ -10,7 +10,7 @@ import path from "node:path";
 import { readLayers } from "areia/source";
 import type { Layer } from "areia/source";
 import { chromium } from "playwright";
-import type { Browser, Page } from "playwright";
+import type { Browser, Page, WebSocketRoute } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { createTestApp } from "void/testing";
 
@@ -447,6 +447,55 @@ test("undo leaves what someone else changed since and says so", async () => {
     .toContain("Someone changed this since, so undo left it.");
   expect(await source()).toContain(">Ferry table<");
   await expect.poll(() => source(pageB)).toContain(">Ferry table<");
+}, 180_000);
+
+test("words left out because the agent changed the text first are offered to copy", async () => {
+  // Hold back what the room tells this tab, so it types over text already changed.
+  let held: (Buffer | string)[] | null = null;
+  const sockets: WebSocketRoute[] = [];
+
+  await pageA.routeWebSocket(/\/studio\/live\//u, (socket) => {
+    const room = socket.connectToServer();
+    sockets.push(socket);
+
+    room.onMessage((message) => {
+      if (held === null) {
+        socket.send(message);
+      } else {
+        held.push(message);
+      }
+    });
+  });
+
+  await open(pageA);
+  await zoomTo(onPage(pageA), 0.6);
+  const layer = await labelled("Ferry table");
+  await click(onPage(pageA), layer);
+  const box = await onCanvas(onPage(pageA), layer);
+  await pageA.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+
+  const overlay = boardOf(onPage(pageA)).locator("[data-text-overlay]");
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await pageA.keyboard.type("Sailing times");
+
+  held = [];
+  await agentCall(base, "edit", [project, FILE, ">Ferry table<", ">Agent table<"]);
+  await pageA.keyboard.press("Enter");
+  await expect.poll(() => source(pageA)).toContain(">Sailing times<");
+
+  for (const message of held) {
+    sockets.at(-1)?.send(message);
+  }
+
+  held = null;
+
+  const notice = pageA.locator("[data-lost-text]");
+  await expect.poll(() => notice.textContent(), { timeout: 30_000 }).toContain("Sailing times");
+  expect(await notice.textContent()).toContain("your change was left out");
+  await expect.poll(() => source(pageA)).toContain(">Agent table<");
+  await expect.poll(() => source(pageB)).toContain(">Agent table<");
+  expect(await source(pageA)).not.toContain("Sailing times");
+  await shot(pageA, "live-left-out");
 }, 180_000);
 
 test("neither tab threw", () => {
