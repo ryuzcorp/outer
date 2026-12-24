@@ -276,6 +276,24 @@ test("the keyboard duplicates, copies and removes", async () => {
   await page.keyboard.press("Control+x");
   await expect.poll(tags).toBe("h1 button h2 p div(div div)");
 
+  // Copies of a container go beside it, however often, never into it.
+  await row("div", 1).click();
+  await page.keyboard.press("Control+c");
+  await page.keyboard.press("Control+v");
+  await expect.poll(tags).toBe("h1 button h2 p div(div div) div(div div)");
+  await page.keyboard.press("Control+v");
+  await expect.poll(tags).toBe("h1 button h2 p div(div div) div(div div) div(div div)");
+  // Another container, here the first one inside it, takes the copy.
+  await row("div", 2).click();
+  await page.keyboard.press("Control+v");
+  await expect
+    .poll(tags)
+    .toBe("h1 button h2 p div(div(div(div div)) div) div(div div) div(div div)");
+  await page.keyboard.press("Control+z");
+  await page.keyboard.press("Control+z");
+  await page.keyboard.press("Control+z");
+  await expect.poll(tags).toBe("h1 button h2 p div(div div)");
+
   // Typing in a field never runs a shortcut.
   await click(target(), await child(2));
   const size = page.getByRole("region", { name: "Text style" }).locator('input[name="fontSize"]');

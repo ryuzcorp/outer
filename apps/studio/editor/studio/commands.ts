@@ -30,7 +30,7 @@ import type { Artboard } from "areia/stage";
 
 import { freeSpot, identityFor, newArtboard } from "../insert/placement.ts";
 import { isContainer } from "../layers/rows.ts";
-import type { SelectedElement } from "../selection.ts";
+import type { Anchor, SelectedElement } from "../selection.ts";
 import type { ArtboardActions } from "./artboard-form.tsx";
 import { locateLayer, pixels, styleValues } from "./model.ts";
 import type { SourceModel } from "./model.ts";
@@ -85,6 +85,8 @@ export interface Commands {
 export const createCommands = (context: CommandContext): Commands => {
   const { studio, model } = context;
   let clipboard: Clipping | null = null;
+  /** The copied element, or its last paste: the next copy goes beside it. */
+  let twin: Anchor | null = null;
   /** The artboard an element was just deleted from; its own deletion asks first. */
   let spared: string | null = null;
 
@@ -294,6 +296,7 @@ export const createCommands = (context: CommandContext): Commands => {
 
     try {
       clipboard = copyElement(sourceOf(board.file), board.file, start);
+      twin = studio.anchor(board.file, start);
 
       return true;
     } catch (error) {
@@ -313,10 +316,17 @@ export const createCommands = (context: CommandContext): Commands => {
   const paste = (): void => {
     const board = context.board();
     const clipping = clipboard;
-    const spots = board ? placements(board.file) : [];
 
-    if (!board || !clipping || spots.length === 0) {
+    if (!board || !clipping) {
       return;
+    }
+
+    const own = ownElement();
+    const beside = own !== null && twin?.file === board.file && studio.locate(twin) === own;
+    const spots = placements(board.file);
+
+    if (beside) {
+      spots.sort((a, b) => Number(b.place === "after") - Number(a.place === "after"));
     }
 
     const result = placeEdit(board.file, spots, (source, start, place) =>
@@ -324,6 +334,7 @@ export const createCommands = (context: CommandContext): Commands => {
     );
 
     if (result) {
+      twin = result.start === null ? null : studio.anchor(board.file, result.start);
       context.select(board.file, result.start);
     }
   };
