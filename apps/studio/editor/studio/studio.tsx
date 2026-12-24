@@ -179,7 +179,7 @@ const layerView = (
   const file = board?.file ?? "";
   const code = String(files.get(file) ?? "");
 
-  return { code, file, layout: layer !== null && isContainer(layer), own, tree };
+  return { code, file, layout: layer !== null && isContainer(layer, code), own, tree };
 };
 
 /** Static header button classes: one string each, shared by every render. */

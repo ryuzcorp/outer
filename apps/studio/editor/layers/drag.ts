@@ -16,6 +16,8 @@ export interface Drop {
 export interface RowDrag {
   readonly scroll: HTMLElement;
   readonly rows: () => readonly Row[];
+  /** Current source text, to tell shape divs from box containers. */
+  readonly code: () => string;
   /** Where the dragged element starts now; null once it is gone. */
   readonly held: () => number | null;
   readonly over: (drop: Drop | null) => void;
@@ -56,7 +58,7 @@ const dropAt = (drag: RowDrag, y: number): Drop | null => {
 
   return {
     index,
-    place: placeIn(row.layer, offset / ROW_HEIGHT - index),
+    place: placeIn(row.layer, offset / ROW_HEIGHT - index, drag.code()),
     target: row.layer.start,
   };
 };

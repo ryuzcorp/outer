@@ -414,6 +414,144 @@ test("resizing a padded bordered box matches the ghost at every zoom and agrees 
   }
 }, 180_000);
 
+test("inserting and pasting place elements after shapes, br headlines and childless components", async () => {
+  const insertMore = async (name: string): Promise<void> => {
+    await page.getByRole("button", { name: "More elements" }).click();
+    await page.getByRole("menuitem", { exact: true, name }).click();
+  };
+
+  const imgTarget: Target = { artboard: "image", file: "images/image.tsx", page };
+
+  const imgOutline = async (): Promise<string> => {
+    const code = await page.evaluate(() =>
+      String(window.__studio.state().files.get("images/image.tsx") ?? ""),
+    );
+
+    return outlineOf(readLayers(code)[0]?.children ?? []);
+  };
+
+  // Start clean on the Image artboard: select root, insert Circle then Text, then Line then Button.
+  await page.evaluate(() => {
+    window.__studio.setZoom(0.5);
+    window.__studio.center("image");
+  });
+  await expect.poll(() => boardOf(imgTarget).locator("iframe[title]").count()).toBe(1);
+
+  await insertMore("Circle");
+  await outlined(imgTarget);
+  await insert("text");
+  const overlay = boardOf(imgTarget).locator("[data-text-overlay]");
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => overlay.count()).toBe(0);
+  await outlined(imgTarget);
+  // Circle must stay empty: the paragraph goes after it, never inside it.
+  expect(await imgOutline()).not.toContain("div(p)");
+
+  await insertMore("Line");
+  await outlined(imgTarget);
+  await insert("button");
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => overlay.count()).toBe(0);
+  await outlined(imgTarget);
+  expect(await imgOutline()).not.toContain("div(button)");
+
+  // Paste with the Circle selected also goes after it, never inside it.
+  await page.keyboard.press("Control+c");
+
+  const circleLayer = readLayers(
+    await page.evaluate(() => String(window.__studio.state().files.get("images/image.tsx") ?? "")),
+  )[0]?.children.at(-4);
+
+  await click(imgTarget, circleLayer);
+  await page.keyboard.press("Control+v");
+  await outlined(imgTarget);
+  expect(await imgOutline()).not.toContain("div(button)");
+
+  // Bug 11: Poster: launch headline contains <br />. Insert Text, Box, Button and Paste go after it.
+  const launchTarget: Target = { artboard: "poster-launch", file: "posters/launch.tsx", page };
+
+  const launchOutline = async (): Promise<string> => {
+    const code = await page.evaluate(() =>
+      String(window.__studio.state().files.get("posters/launch.tsx") ?? ""),
+    );
+
+    return outlineOf(readLayers(code)[0]?.children ?? []);
+  };
+
+  await page.evaluate(() => {
+    window.__studio.setZoom(0.4);
+    window.__studio.center("poster-launch");
+  });
+  await expect.poll(() => boardOf(launchTarget).locator("iframe[title]").count()).toBe(1);
+
+  const selectHeadline = async (): Promise<void> => {
+    const code = await page.evaluate(() =>
+      String(window.__studio.state().files.get("posters/launch.tsx") ?? ""),
+    );
+
+    const headline = readLayers(code)[0]?.children.find((item) => item.children.length > 0);
+    await click(launchTarget, headline);
+  };
+
+  const launchOverlay = boardOf(launchTarget).locator("[data-text-overlay]");
+
+  await selectHeadline();
+  await insert("text");
+  await expect.poll(() => launchOverlay.count(), { timeout: 30_000 }).toBe(1);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => launchOverlay.count()).toBe(0);
+  await expect.poll(launchOutline).not.toContain("p(br p)");
+  expect(await launchOutline()).toContain("p(br) p");
+
+  await selectHeadline();
+  await insert("box");
+  await outlined(launchTarget);
+  await expect.poll(launchOutline).toContain("p(br) div");
+
+  await selectHeadline();
+  await insert("button");
+  await expect.poll(() => launchOverlay.count(), { timeout: 30_000 }).toBe(1);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => launchOverlay.count()).toBe(0);
+  expect(await launchOutline()).not.toContain("p(br button)");
+  expect(await launchOutline()).toContain("p(br) button");
+
+  // Paste while the <br> headline is selected also goes after it.
+  await page.keyboard.press("Control+c");
+  await selectHeadline();
+  await page.keyboard.press("Control+v");
+  await outlined(launchTarget);
+  expect(await launchOutline()).toContain("p(br) button button");
+
+  // Selecting the <br> child itself in Layers and inserting a Box falls back to the end of the artboard.
+  await page.locator('[data-layers] [role="treeitem"][data-row="br"]').first().click();
+  const beforeFallback = await launchOutline();
+  await insert("box");
+  await expect.poll(launchOutline).toBe(`${beforeFallback} div`);
+  expect(await page.evaluate(() => window.__studio.note())).toBe("");
+
+  // A component without children (such as Nav on Landing) is not a container: insert goes after it.
+  await page.evaluate(() => {
+    window.__studio.setZoom(0.4);
+    window.__studio.center("landing");
+  });
+
+  const landingOutline = async (): Promise<string> => {
+    const code = await page.evaluate(() =>
+      String(window.__studio.state().files.get("pages/landing.tsx") ?? ""),
+    );
+
+    return outlineOf(readLayers(code)[0]?.children ?? []);
+  };
+
+  await page.locator('[data-layers] [role="treeitem"][data-row="Nav"]').first().click();
+  await insert("box");
+  await expect.poll(landingOutline).toMatch(/^Nav div\b/u);
+  expect(await landingOutline()).not.toContain("Nav(div)");
+}, 180_000);
+
 test("the page never threw", () => {
   expect(problems).toEqual([]);
 });

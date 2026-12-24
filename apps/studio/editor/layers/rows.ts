@@ -1,6 +1,8 @@
 import type { Layer, Place } from "areia/source";
 import type { Artboard } from "areia/stage";
 
+import { pixels, styleValues } from "../studio/model.ts";
+
 interface RowBase {
   /** Stable while the tree keeps its shape: an artboard id or a path. */
   readonly key: string;
@@ -35,8 +37,40 @@ const CONTAINERS = new Set([
   "ul",
 ]);
 
-export const isContainer = (layer: Layer): boolean =>
-  layer.children.length > 0 || CONTAINERS.has(layer.tag);
+/** True when a `div` is styled as a circle or line graphic rather than a container. */
+const isGraphic = (layer: Layer, code: string): boolean => {
+  if (layer.tag !== "div" || code === "" || layer.styles.length === 0) {
+    return false;
+  }
+
+  const values = styleValues(code, layer.styles);
+  const display = values.get("display")?.value;
+
+  if (display === "grid" || display === "flex" || display === "inline-flex") {
+    return false;
+  }
+
+  if (values.get("borderRadius")?.value === "50%") {
+    return true;
+  }
+
+  const height = pixels(values.get("height"));
+
+  return height !== null && height <= 4;
+};
+
+/**
+ * Elements that can take new children inside them: structural containers
+ * (except circle/line graphics) and components that already render children.
+ * Text elements (with or without `<br>`), images and childless components are not.
+ */
+export const isContainer = (layer: Layer, code = ""): boolean => {
+  if (layer.component) {
+    return layer.children.length > 0;
+  }
+
+  return CONTAINERS.has(layer.tag) && !isGraphic(layer, code);
+};
 
 export const layerKey = (path: readonly number[]): string => `l:${path.join(".")}`;
 
@@ -103,8 +137,8 @@ export const buildRows = (
 };
 
 /** Where a drag over `row` would put the element, by the pointer's height in it. */
-export const placeIn = (layer: Layer, fraction: number): Place => {
-  if (isContainer(layer)) {
+export const placeIn = (layer: Layer, fraction: number, code = ""): Place => {
+  if (isContainer(layer, code)) {
     if (fraction < 0.25) {
       return "before";
     }

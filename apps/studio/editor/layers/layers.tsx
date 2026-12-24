@@ -332,6 +332,7 @@ export const Layers = (props: LayersProps) => {
 
       if (scroll && row.kind === "layer") {
         box().drag = startRowDrag(event, row, {
+          code: () => now().code,
           done: (from, to) => now().onMove(from, to.target, to.place),
           held: now().onHold(row.layer.start),
           over: (to) => drop.set(to),
