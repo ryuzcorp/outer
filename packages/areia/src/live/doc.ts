@@ -206,7 +206,7 @@ export const exportStudioJson = (doc: Y.Doc): string => {
   });
 };
 
-/** One canvas mutation: add, move, resize, rename or remove an artboard. */
+/** One canvas mutation: add, move, resize, rename, set or remove an artboard. */
 export type CanvasOp =
   | {
       readonly op: "add";
@@ -233,6 +233,16 @@ export type CanvasOp =
       readonly height: number;
     }
   | { readonly op: "rename"; readonly id: string; readonly name: string }
+  /**
+   * The page address or video length; null clears it. A page has no length
+   * and a video no address, so setting one clears the other.
+   */
+  | {
+      readonly op: "set";
+      readonly id: string;
+      readonly path?: string | null;
+      readonly duration?: number | null;
+    }
   | { readonly op: "remove"; readonly id: string };
 
 /**
@@ -479,6 +489,62 @@ const checkAddOp = (op: Extract<CanvasOp, { op: "add" }>): string | null => {
   return null;
 };
 
+/** Why a `set` op's values are not allowed, or null when they are. */
+export const checkSetOp = ({ duration, path }: Extract<CanvasOp, { op: "set" }>): string | null => {
+  if (path === undefined && duration === undefined) {
+    return "canvas set needs a path or a duration";
+  }
+
+  if (path !== undefined && path !== null) {
+    if (duration !== undefined && duration !== null) {
+      return "canvas set takes a path or a duration, not both";
+    }
+
+    const problem = checkPagePath(path);
+
+    return problem === null ? null : `canvas set ${problem}`;
+  }
+
+  if (duration !== undefined && duration !== null && !(Number.isFinite(duration) && duration > 0)) {
+    return "canvas set needs duration as a positive number of milliseconds";
+  }
+
+  return null;
+};
+
+/** Write a checked `set` op into its artboard. */
+export const setArtboard = (
+  entry: Y.Map<unknown>,
+  { duration, path }: Extract<CanvasOp, { op: "set" }>,
+): void => {
+  if (path === null) {
+    entry.delete("path");
+  } else if (path !== undefined) {
+    entry.set("path", path);
+    entry.delete("duration");
+  }
+
+  if (duration === null) {
+    entry.delete("duration");
+  } else if (duration !== undefined) {
+    entry.set("duration", duration);
+    entry.delete("path");
+  }
+};
+
+/** A removed artboard takes its connections along: they would dangle. */
+export const disconnect = (canvas: Y.Map<Y.Array<Y.Map<unknown>>>, id: string): void => {
+  const connections = canvas.get(CONNECTIONS_KEY);
+
+  for (let at = (connections?.length ?? 0) - 1; at >= 0; at -= 1) {
+    const link = connections?.get(at);
+
+    if (link?.get("from") === id || link?.get("to") === id) {
+      connections?.delete(at, 1);
+    }
+  }
+};
+
 const checkOneOp = (op: CanvasOp): string | null => {
   switch (op.op) {
     case "add": {
@@ -505,6 +571,10 @@ const checkOneOp = (op: CanvasOp): string | null => {
       const problem = checkName(op.name);
 
       return problem === null ? null : `canvas rename ${problem}`;
+    }
+
+    case "set": {
+      return checkSetOp(op);
     }
 
     case "remove": {
@@ -584,6 +654,7 @@ export const applyCanvasOps = (
       } else if (op.op === "remove") {
         const at = artboards.toArray().findIndex((entry) => entry.get("id") === op.id);
         artboards.delete(at, 1);
+        disconnect(canvas, op.id);
       } else {
         const entry = artboards.toArray().find((candidate) => candidate.get("id") === op.id);
 
@@ -593,8 +664,10 @@ export const applyCanvasOps = (
         } else if (op.op === "resize") {
           entry?.set("width", op.width);
           entry?.set("height", op.height);
-        } else {
+        } else if (op.op === "rename") {
           entry?.set("name", op.name);
+        } else if (entry) {
+          setArtboard(entry, op);
         }
       }
     }

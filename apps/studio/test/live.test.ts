@@ -464,6 +464,59 @@ test("a hostile file path refuses and the document stands", async () => {
   expect(project.file("../evil.ts")).toBe(null);
 });
 
+test("a hostile client writing a bad page address or length refuses", async () => {
+  const pool = poolOn(new MemoryStore());
+  const tab = new Y.Doc();
+  const entry = new Y.Map<unknown>();
+
+  for (const [key, value] of Object.entries({
+    file: "a.tsx",
+    height: 100,
+    id: "a",
+    name: "A",
+    width: 100,
+    x: 0,
+    y: 0,
+  })) {
+    entry.set(key, value);
+  }
+
+  const artboards = new Y.Array<Y.Map<unknown>>();
+  artboards.push([entry]);
+  tab.getMap("canvas").set("artboards", artboards);
+  const seed = encodeUpdate(Y.encodeStateAsUpdate(tab));
+
+  for (const [key, value] of [
+    ["path", "../x"],
+    ["path", 7],
+    ["path", null],
+    ["duration", -1],
+    ["duration", "5"],
+    ["duration", Number.NaN],
+  ] as const) {
+    const hostile = new Y.Doc();
+    Y.applyUpdate(hostile, Y.encodeStateAsUpdate(tab));
+    const before = Y.encodeStateVector(hostile);
+    const [copy] = hostile.getMap<Y.Array<Y.Map<unknown>>>("canvas").get("artboards") ?? [];
+    copy?.set(key, value);
+    const update = encodeUpdate(Y.encodeStateAsUpdate(hostile, before));
+
+    const reason = key === "path" ? "page address" : "duration";
+    // A room of its own, so no earlier refusal decides which write wins.
+    const room = `${key} ${String(value)}`;
+
+    // oxlint-disable-next-line no-await-in-loop -- each room is seeded before its refusal.
+    await pool.apply(room, seed);
+    // oxlint-disable-next-line no-await-in-loop -- as above.
+    await expect(pool.apply(room, update), room).rejects.toThrow(reason);
+    // oxlint-disable-next-line no-await-in-loop -- as above.
+    const project = await pool.project(room);
+    expect(project.manifest().artboards).toEqual([
+      { file: "a.tsx", height: 100, id: "a", name: "A", width: 100, x: 0, y: 0 },
+    ]);
+  }
+});
+
 test("two paths that differ only in case refuse together", async () => {
   const pool = poolOn(new MemoryStore());
 
