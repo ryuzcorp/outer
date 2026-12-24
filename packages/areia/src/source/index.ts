@@ -23,3 +23,11 @@ export {
 } from "./structure.ts";
 
 export type { ElementKind, Layer, Place, StructureEdit } from "./structure.ts";
+
+export { copyElement, pasteElement } from "./clipboard.ts";
+
+export type { Clipping } from "./clipboard.ts";
+
+export { readRendered } from "./render.ts";
+
+export type { Rendered } from "./render.ts";

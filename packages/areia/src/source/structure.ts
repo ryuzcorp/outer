@@ -77,7 +77,7 @@ export interface StructureEdit {
 const LABEL_LENGTH = 40;
 
 /** The outermost elements in `node`, in source order. */
-const topElements = (node: Node): JSXElement[] =>
+export const topElements = (node: Node): JSXElement[] =>
   node.type === "JSXElement" ? [node] : childNodes(node).flatMap(topElements);
 
 /** What a component function returns, not counting functions inside it. */
@@ -97,29 +97,32 @@ const defaultRender = ({ body }: Tree): Node[] => {
     return [];
   }
 
-  let component: Node | null | undefined = statement.declaration;
+  const component: Node = statement.declaration;
 
-  if (component.type === "Identifier") {
-    const { name } = component;
+  return renderedBy(component.type === "Identifier" ? declaredAs(body, component.name) : component);
+};
 
-    component = body
-      .flatMap((candidate): (Node | null | undefined)[] => {
-        const declaration =
-          candidate.type === "ExportNamedDeclaration" ? candidate.declaration : candidate;
+/** What the top-level `name` of a module is: a function or its value. */
+export const declaredAs = (body: Tree["body"], name: string): Node | undefined =>
+  body
+    .flatMap((candidate): (Node | null | undefined)[] => {
+      const declaration =
+        candidate.type === "ExportNamedDeclaration" ? candidate.declaration : candidate;
 
-        if (declaration?.type === "FunctionDeclaration") {
-          return declaration.id?.name === name ? [declaration] : [];
-        }
+      if (declaration?.type === "FunctionDeclaration") {
+        return declaration.id?.name === name ? [declaration] : [];
+      }
 
-        return declaration?.type === "VariableDeclaration"
-          ? declaration.declarations
-              .filter(({ id }) => id.type === "Identifier" && id.name === name)
-              .map(({ init }) => init)
-          : [];
-      })
-      .at(0);
-  }
+      return declaration?.type === "VariableDeclaration"
+        ? declaration.declarations
+            .filter(({ id }) => id.type === "Identifier" && id.name === name)
+            .map(({ init }) => init)
+        : [];
+    })
+    .find((found) => found !== null && found !== undefined) ?? undefined;
 
+/** What a component renders: its return values, as nodes. */
+export const renderedBy = (component: Node | undefined): Node[] => {
   if (!component) {
     return [];
   }
@@ -391,12 +394,17 @@ const refuse = (reason: string | undefined): void => {
 };
 
 /** Where new markup goes: beside `node`, or as its first or last child. */
-interface Slot {
+export interface Slot {
   readonly mode: "after" | "before" | "first" | "last";
   readonly node: JSXElement;
 }
 
-const destination = (tree: Tree, target: JSXElement, place: Place, childTag: string): Slot => {
+export const destination = (
+  tree: Tree,
+  target: JSXElement,
+  place: Place,
+  childTag: string,
+): Slot => {
   if (place === "inside") {
     refuse(cannotHold(tree, target, childTag));
 
@@ -430,7 +438,7 @@ const destination = (tree: Tree, target: JSXElement, place: Place, childTag: str
 };
 
 /** The splices that put markup, rendered for its indentation, into a slot. */
-const placement = (
+export const placement = (
   tree: Tree,
   { mode, node }: Slot,
   render: (indent: string) => string,
@@ -553,7 +561,7 @@ export const insertElement = (
 };
 
 /** Spans whose line breaks are part of a string. */
-const stringsIn = (source: string, element: JSXElement): Span[] => {
+export const stringsIn = (source: string, element: JSXElement): Span[] => {
   const spans: Span[] = [];
 
   walk([element], (node) => {
