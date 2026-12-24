@@ -24,9 +24,9 @@ import { wholeValues } from "./values.ts";
 /**
  * The browser side of a live project, with no framework: one `Y.Doc` per
  * project, standard Yjs sync (state vectors and updates) over the existing
- * WebSocket, and local edits that apply at once. After a reconnect both
- * sides exchange state vectors and converge: no pending lists, no ids, no
- * revisions to track, no salvage.
+ * WebSocket, and local edits that apply at once. Each local change stays in
+ * an outbox until the room echoes it, and is sent with what its author had
+ * seen; a reconnect exchanges state vectors and sends the outbox again.
  *
  * Undo and redo run through `Y.UndoManager`: one tracks only this client's
  * transactions, so undo never touches anyone else's typing, and a second
@@ -34,15 +34,10 @@ import { wholeValues } from "./values.ts";
  * the agent did". Presence travels on the existing messages, with the
  * caret as a relative position so it stays put while others edit.
  *
- * Character merges are the known limit of any CRDT text: two people
- * replacing the same value at the same moment keep both inserts (typing
- * `12px` over a selected `10px` while the agent writes `10px` can land
- * `10px12px`). With one person and one agent that moment needs both to
- * rewrite the same value within one sync round trip, and the property
- * panel reads the current text before writing a whole value, so it lands
- * as one replacement the person can see and undo. When the merged source
- * no longer parses, the compile guard below keeps the last version that
- * compiled and says so, instead of flashing a broken canvas.
+ * A change inside a value replaces the whole value, so the room can tell two
+ * changes of one value apart and leaves the later one out. When the merged
+ * source no longer parses, the compile guard below keeps the last version
+ * that compiled and says so, instead of flashing a broken canvas.
  */
 import * as Y from "yjs";
 

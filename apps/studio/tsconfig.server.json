@@ -12,6 +12,7 @@
     "middleware",
     "test/live.test.ts",
     "test/live-mix.test.ts",
+    "test/live-conflicts.test.ts",
     "../../packages/areia/src/**/*.d.ts"
   ]
 }
