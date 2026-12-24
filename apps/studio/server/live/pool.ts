@@ -114,8 +114,9 @@ export class LivePool {
     name: string,
     update: string,
     origin: TransactionOrigin = null,
+    authorship?: { readonly since: string; readonly restores: boolean },
   ): Promise<{ project: LiveProject } & AppliedUpdate> {
-    return this.serial(name, (entry) => entry.project.applyUpdate(update, origin));
+    return this.serial(name, (entry) => entry.project.applyUpdate(update, origin, authorship));
   }
 
   /** An exact agent replacement against the current text. */

@@ -35,6 +35,10 @@ const SyncVector = Schema.Struct({
 
 /** An edit from a tab. It cannot name an origin: only the room can. */
 const ClientUpdate = Schema.Struct({
+  /** An undo or redo: it puts earlier text back. */
+  restores: Schema.optional(Schema.Boolean),
+  /** The state vector the author had seen, so the room can tell what was concurrent. */
+  since: Schema.optional(Schema.String),
   type: Schema.Literal("sync.update"),
   update: Schema.String,
 });

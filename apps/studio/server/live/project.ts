@@ -31,6 +31,7 @@ import {
   readText,
   setArtboard,
   textOf,
+  wholeValues,
 } from "areia/live";
 import type { CanvasOp, Manifest, Selection, TransactionOrigin } from "areia/live";
 import { Schema } from "effect";
@@ -50,6 +51,8 @@ import { Schema } from "effect";
  */
 import * as Y from "yjs";
 
+import { beforeUpdate, settle } from "./conflicts.ts";
+import type { Before } from "./conflicts.ts";
 import {
   MAX_ENCODED_BYTES,
   MAX_FILES,
@@ -96,7 +99,25 @@ export interface AppliedUpdate {
   readonly update: string | null;
   /** Server-side conflict repair to broadcast after the client's update, if any. */
   readonly repair?: string | null;
+  /** What to tell the author when their change could not be kept. */
+  readonly note?: string;
 }
+
+interface Settled {
+  /** What settling changed, for everyone who already has the update. */
+  readonly repair: Uint8Array | null;
+  /** What to tell the author when their change was left out. */
+  readonly note?: string;
+}
+
+const NOTHING_SETTLED: Settled = { repair: null };
+
+/** Several updates as one, or null when there is none. */
+const joined = (...updates: readonly (Uint8Array | null)[]): Uint8Array | null => {
+  const some = updates.filter((update) => update !== null);
+
+  return some.length === 0 ? null : Y.mergeUpdates(some);
+};
 
 interface PendingShot {
   readonly provider: string;
@@ -530,7 +551,11 @@ export class LiveProject {
    * keystroke would burn the room's whole thread. Malformed, foreign or
    * oversize updates throw and leave the document untouched.
    */
-  applyUpdate(code: string, origin: TransactionOrigin = null): AppliedUpdate {
+  applyUpdate(
+    code: string,
+    origin: TransactionOrigin = null,
+    authorship?: { readonly since: string; readonly restores: boolean },
+  ): AppliedUpdate {
     let update: Uint8Array;
 
     try {
@@ -570,6 +595,7 @@ export class LiveProject {
       }
     }
 
+    const before = authorship && this.concurrency(update, authorship);
     let observed;
 
     try {
@@ -591,7 +617,7 @@ export class LiveProject {
       return { changed: [], update: null, version: this.clock };
     }
 
-    const repairBytes = observed.canvasTouched
+    const boards = observed.canvasTouched
       ? this.repairDuplicateArtboards(
           update,
           beforeArtboards.entries,
@@ -600,6 +626,9 @@ export class LiveProject {
           observed.changedPaths,
         )
       : null;
+
+    const merged = before ? this.settleWriters(before, observed.changedPaths) : NOTHING_SETTLED;
+    const repairBytes = joined(boards, merged.repair);
 
     // Browser updates are never judged on syntax: two valid edits can
     // merge into broken code, and resending the same update after every
@@ -641,6 +670,7 @@ export class LiveProject {
     if (repairBytes !== null) {
       return {
         changed,
+        note: merged.note,
         repair: encodeUpdate(repairBytes),
         update: encodeUpdate(Y.mergeUpdates([update, repairBytes])),
         version: this.clock,
@@ -648,6 +678,54 @@ export class LiveProject {
     }
 
     return { changed, update: code, version: this.clock };
+  }
+
+  /** Set up to settle an update whose author had not seen everything it touches. */
+  private concurrency(
+    update: Uint8Array,
+    { restores, since }: { readonly since: string; readonly restores: boolean },
+  ): Before | null {
+    try {
+      const seen = Y.decodeStateVector(decodeUpdate(since));
+
+      return beforeUpdate(this.doc, update, { restores, since: seen });
+    } catch {
+      // Garbage: applying the update is what refuses it.
+      return null;
+    }
+  }
+
+  /**
+   * Merge the arriving author's change with what others wrote meanwhile. A
+   * change that would leave a file less sound than it was is taken back.
+   */
+  private settleWriters(before: Before, changed: ReadonlySet<string>): Settled {
+    const files = this.filesMap();
+
+    const texts = new Map(
+      [...changed].flatMap((path) => {
+        const text = files.get(path);
+
+        return text instanceof Y.Text ? [[path, text] as const] : [];
+      }),
+    );
+
+    const applied = Y.encodeStateVector(this.doc);
+    const { landed, result: whole } = this.observe(() => settle(this.doc, texts, before));
+    const repair = landed ? Y.encodeStateAsUpdate(this.doc, applied) : null;
+
+    if (whole) {
+      return { repair };
+    }
+
+    while (this.rebounder.canUndo()) {
+      this.rebounder.undo();
+    }
+
+    return {
+      note: "Someone changed this at the same moment, so your change was left out.",
+      repair: Y.encodeStateAsUpdate(this.doc, applied),
+    };
   }
 
   /** Current artboard map entries and their ids before an update lands. */
@@ -1247,7 +1325,7 @@ export class LiveProject {
 
     // The smallest changes between the two texts, so a person's selection,
     // caret and nearby typing survive as the smallest possible disruption.
-    const edits = diffToEdits(file, current, after);
+    const edits = wholeValues(file, current, diffToEdits(file, current, after));
 
     const update =
       edits.length === 0

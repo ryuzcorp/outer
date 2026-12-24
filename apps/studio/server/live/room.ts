@@ -256,7 +256,8 @@ export const onMessage = async (
       let result;
 
       try {
-        result = await pool.apply(name, message.update);
+        const { restores = false, since, update } = message;
+        result = await pool.apply(name, update, null, since ? { restores, since } : undefined);
       } catch (error) {
         sender.send({
           type: "sync.update",
@@ -292,6 +293,10 @@ export const onMessage = async (
             update: result.repair,
             version: result.version,
           });
+        }
+
+        if (result.note !== undefined) {
+          sender.send({ reason: result.note, type: "error" });
         }
       }
 

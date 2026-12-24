@@ -20,6 +20,7 @@ import { checkProjectPath } from "./paths.ts";
 import type { Artboard, Selection, TextEdit } from "./types.ts";
 import { takeBack } from "./undo-guard.ts";
 import { undoManager } from "./undo-manager.ts";
+import { wholeValues } from "./values.ts";
 /**
  * The browser side of a live project, with no framework: one `Y.Doc` per
  * project, standard Yjs sync (state vectors and updates) over the existing
@@ -132,8 +133,16 @@ const hashText = (text: string): number => {
 /** The relative modules a file imports or re-exports. */
 const RELATIVE_IMPORT = /\b(?:from|import)\s*\(?\s*["'](?<specifier>\.[^"']*)["']/gu;
 
-/** The coded form of an empty update: nothing to send. */
-const EMPTY_UPDATE = "AAA=";
+/** One local change on its way to the room. */
+interface Outgoing {
+  update: Uint8Array;
+  /** What the author had seen; null when the change is older than the tab. */
+  readonly since: Uint8Array | null;
+  /** An undo or redo puts earlier text back rather than writing new text. */
+  restores: boolean;
+  /** Set once sent: the room echoes exactly this. */
+  coded: string | null;
+}
 
 /** True when two state vectors name the same structs. */
 const vectorsEqual = (left: Uint8Array, right: Uint8Array): boolean =>
@@ -153,19 +162,14 @@ export class StudioClient {
   private readonly localUndo: Y.UndoManager;
   private readonly agentUndo: Y.UndoManager;
   private lastUndoNote: string | null = null;
-  /** The vector the server has acknowledged, as far as we know. */
-  private sentVector: Uint8Array = Y.encodeStateVector(this.doc);
   /**
-   * The last update sent but not yet echoed back. State vectors count
-   * insertions only, so a delete the network swallowed leaves no trace in
-   * either vector: until its echo arrives the heartbeat resends it
-   * verbatim, even when the vectors match.
+   * Local changes the room has not echoed back, oldest first. Each is one
+   * change as its author made it, resent until it comes back, so a message
+   * the network swallowed is not lost, deletions included.
    */
-  private lastSent: string | null = null;
+  private outbox: Outgoing[] = [];
   /** True while applying the echo of our own send: not a remote change. */
   private echoing = false;
-  /** Local edits made while the socket is down. Flushed on reconnect. */
-  private dirtyWhileDown = false;
   /** True once a socket has opened: a later 4001 ended a live session. */
   private everOpen = false;
   /**
@@ -208,7 +212,13 @@ export class StudioClient {
     this.createSocket = options.createWebSocket ?? ((socketUrl) => new WebSocket(socketUrl));
     this.localUndo = undoManager(this.doc, new Set([this.origin]));
     this.agentUndo = undoManager(this.doc, new Set([AGENT_ORIGIN]));
-    this.doc.on("update", (update: Uint8Array, origin) => {
+    this.doc.on("update", (update: Uint8Array, origin, _doc, transaction) => {
+      // Agent changes applied here stand for the room's; nothing to send.
+      if (transaction.local && origin !== AGENT_ORIGIN) {
+        const restores = origin === this.localUndo || origin === this.agentUndo;
+        this.queue(update, Y.encodeStateVector(transaction.beforeState), restores);
+      }
+
       this.afterUpdate(update, origin);
     });
     this.refreshGuard();
@@ -226,7 +236,7 @@ export class StudioClient {
 
   /** Updates made offline and not yet synced. */
   get pendingCount(): number {
-    return this.dirtyWhileDown ? 1 : 0;
+    return this.outbox.some(({ coded }) => coded === null) ? 1 : 0;
   }
 
   /** The current files, for rendering. */
@@ -308,30 +318,14 @@ export class StudioClient {
 
   /**
    * The coded update the server has not confirmed, or null when fully
-   * synced. `sentVector` advances when an edit is sent, so the unacked
-   * part is the last send (cleared by its echo) plus anything newer.
-   * After a 4001 the page stashes this and signs in again; the fresh page
-   * applies it back, so no typed text dies with the session. Merging is
-   * idempotent, so an echo lost in flight applies twice harmlessly.
+   * synced. After a 4001 the page stashes this and signs in again; the
+   * fresh page applies it back, so no typed text dies with the session.
+   * Merging is idempotent, so an echo lost in flight applies twice harmlessly.
    */
   unsentUpdate(): string | null {
-    const updates: Uint8Array[] = [];
-
-    if (this.lastSent !== null) {
-      updates.push(decodeUpdate(this.lastSent));
-    }
-
-    const diff = encodeDiff(this.doc, this.sentVector);
-
-    if (diff !== EMPTY_UPDATE && diff !== this.lastSent) {
-      updates.push(decodeUpdate(diff));
-    }
-
-    if (updates.length === 0) {
-      return null;
-    }
-
-    return encodeUpdate(Y.mergeUpdates(updates));
+    return this.outbox.length === 0
+      ? null
+      : encodeUpdate(Y.mergeUpdates(this.outbox.map(({ update }) => update)));
   }
 
   /**
@@ -340,12 +334,16 @@ export class StudioClient {
    * drop it, then apply.
    */
   applyUnsent(coded: string): boolean {
+    let update: Uint8Array;
+
     try {
-      Y.applyUpdate(this.doc, decodeUpdate(coded), this.origin);
+      update = decodeUpdate(coded);
+      Y.applyUpdate(this.doc, update, this.origin);
     } catch {
       return false;
     }
 
+    this.outbox.push({ coded: null, restores: true, since: null, update });
     this.flush();
 
     return true;
@@ -380,7 +378,7 @@ export class StudioClient {
   submitEdits(edits: readonly TextEdit[]): Promise<{ version: number }> {
     if (edits.length > 0) {
       this.doc.transact(() => {
-        applyTextEdits(this.doc, edits, this.origin);
+        applyTextEdits(this.doc, this.whole(edits), this.origin);
       }, this.origin);
       this.flush();
     }
@@ -687,6 +685,7 @@ export class StudioClient {
       this.everOpen = true;
       this.send({ sv: this.codedVector(), type: "sync.sv" });
       this.sendPresence();
+      this.resend();
       this.flush();
       this.beat();
       this.setStatus("open");
@@ -752,10 +751,13 @@ export class StudioClient {
   private async onServer(message: ServerMessage): Promise<void> {
     switch (message.type) {
       case "sync.sv": {
-        const diff = encodeDiff(this.doc, decodeUpdate(message.sv));
-
-        if (diff !== EMPTY_UPDATE) {
-          this.send({ type: "sync.update", update: diff });
+        // What is on its way is resent until echoed. Anything else the room
+        // lacks, like a refused change since fixed, goes as one difference.
+        if (this.outbox.length === 0 && this.roomLacks(decodeUpdate(message.sv))) {
+          this.send({
+            type: "sync.update",
+            update: encodeDiff(this.doc, decodeUpdate(message.sv)),
+          });
         }
 
         break;
@@ -810,6 +812,8 @@ export class StudioClient {
       case "error": {
         // The server refused an update and sent its state alongside:
         // merge it, keep our text, and tell the editor why.
+        this.outbox = this.outbox.filter(({ coded }) => coded === null);
+
         try {
           this.events.onError?.(message.reason);
         } catch (error) {
@@ -834,10 +838,10 @@ export class StudioClient {
   private onUpdate(update: string, version: number | undefined, origin: string | null): void {
     // The echo is the acknowledgement, so a matching echo confirms the
     // send and arrives silently: the editor already applied these changes.
-    const echo = update === this.lastSent;
+    const echo = this.outbox.some(({ coded }) => coded === update);
 
     if (echo) {
-      this.lastSent = null;
+      this.outbox = this.outbox.filter(({ coded }) => coded !== update);
     }
 
     // The version lands before the update applies: the document's update
@@ -864,11 +868,6 @@ export class StudioClient {
     } finally {
       this.echoing = false;
     }
-
-    // What just landed no longer needs sending: the next flush diffs
-    // against this vector, so an idle tab stays silent instead of
-    // re-sending its own echoes on every beat.
-    this.sentVector = Y.encodeStateVector(this.doc);
   }
 
   private afterUpdate(_update: Uint8Array, origin: TransactionOrigin): void {
@@ -1015,42 +1014,78 @@ export class StudioClient {
     });
   }
 
+  /** `edits` with every change inside a value widened to the whole value. */
+  private whole(edits: readonly TextEdit[]): TextEdit[] {
+    return [...new Set(edits.map(({ file }) => file))].flatMap((file) =>
+      wholeValues(
+        file,
+        filesOf(this.doc).get(file)?.toString() ?? "",
+        edits.filter((edit) => edit.file === file),
+      ),
+    );
+  }
+
+  private queue(update: Uint8Array, since: Uint8Array, restores: boolean): void {
+    const last = this.outbox.at(-1);
+
+    // Offline typing gathers into one change instead of one per keystroke.
+    if (last?.coded === null && this.socket?.readyState !== WebSocket.OPEN) {
+      last.update = Y.mergeUpdates([last.update, update]);
+      last.restores ||= restores;
+    } else {
+      this.outbox.push({ coded: null, restores, since, update });
+    }
+  }
+
+  /** Send what has not gone yet, as one change per author step. */
   private flush(): void {
     if (this.socket === null || this.socket.readyState !== WebSocket.OPEN) {
-      this.dirtyWhileDown = true;
-
       return;
     }
 
-    try {
-      // The unacked update goes first, verbatim: the fresh diff below is
-      // coded against vectors that advanced past it at send time, so it no
-      // longer names its inserts, while the delete set rides along either
-      // way. Resends merge idempotently; the echo clears them. A refused
-      // update the sender never hears back about can only land through
-      // this resend, never through a vector round trip.
-      if (this.lastSent !== null) {
-        this.send({ type: "sync.update", update: this.lastSent });
-      }
+    const fresh = this.outbox.filter(({ coded }) => coded === null);
+    const [first] = fresh;
 
-      const diff = encodeDiff(this.doc, this.sentVector);
-
-      if (diff === EMPTY_UPDATE) {
-        this.dirtyWhileDown = false;
-
-        return;
-      }
-
-      if (diff !== this.lastSent) {
-        this.send({ type: "sync.update", update: diff });
-      }
-
-      this.sentVector = Y.encodeStateVector(this.doc);
-      this.lastSent = diff;
-      this.dirtyWhileDown = false;
-    } catch {
-      this.dirtyWhileDown = true;
+    if (first === undefined) {
+      return;
     }
+
+    // An undo that had to be put back goes as one change, never half.
+    first.update = Y.mergeUpdates(fresh.map(({ update }) => update));
+    first.restores = fresh.some(({ restores }) => restores);
+    this.outbox = this.outbox.filter((entry) => entry === first || entry.coded !== null);
+    first.coded = encodeUpdate(first.update);
+    this.sendChange(first);
+  }
+
+  private resend(): void {
+    for (const entry of this.outbox) {
+      if (entry.coded !== null) {
+        this.sendChange(entry);
+      }
+    }
+  }
+
+  private sendChange({ coded, restores, since }: Outgoing): void {
+    try {
+      this.send({
+        restores: restores || undefined,
+        since: since === null ? undefined : encodeUpdate(since),
+        type: "sync.update",
+        update: coded ?? "",
+      });
+    } catch {
+      // The socket is closing: the next open resends it.
+    }
+  }
+
+  /** Whether the room is missing anything this document has. */
+  private roomLacks(vector: Uint8Array): boolean {
+    const theirs = Y.decodeStateVector(vector);
+
+    return [...Y.decodeStateVector(Y.encodeStateVector(this.doc))].some(
+      ([client, clock]) => (theirs.get(client) ?? 0) < clock,
+    );
   }
 
   private codedVector(): string {
@@ -1069,12 +1104,9 @@ export class StudioClient {
       if (this.wanted && this.socket?.readyState === WebSocket.OPEN) {
         this.send({ sv: this.codedVector(), type: "sync.sv" });
 
-        // After unconfirmed edits the beat carries the full diff, not just
-        // the vector: a delete the server never adopted is invisible to a
-        // vector comparison, and its echo may itself have been lost.
-        if (this.lastSent !== null) {
-          this.flush();
-        }
+        // A delete the server never adopted is invisible to a vector
+        // comparison, and its echo may itself have been lost.
+        this.resend();
       }
 
       this.beat();

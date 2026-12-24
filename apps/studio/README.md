@@ -48,7 +48,7 @@ Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (n
 
 ## Accepted limits
 
-2,000 files / 16 MB total / 256 KB per file; one message or update 512 KB (wire frames 1 MB); 200 canvas ops per agent call; 30 updates/s sustained per connection (burst 100); 500 unsent events per slow connection; 300 connections per project and 30 per account; 100 projects per account (one atomic insert, so concurrent creates cannot pass it together); 600 agent calls/min per account. Past 16 MB the room refuses instead of growing. Character merges are the known CRDT limit (concurrent replacements of one value keep both inserts).
+2,000 files / 16 MB total / 256 KB per file; one message or update 512 KB (wire frames 1 MB); 200 canvas ops per agent call; 30 updates/s sustained per connection (burst 100); 500 unsent events per slow connection; 300 connections per project and 30 per account; 100 projects per account (one atomic insert, so concurrent creates cannot pass it together); 600 agent calls/min per account. Past 16 MB the room refuses instead of growing. When two writers change one value at once, the one whose change arrives second wins it whole; typing at different places in one text merges. A change the room cannot put together with another into a sound file is left out, and its author is told.
 
 ## REQUIRED before real users
 

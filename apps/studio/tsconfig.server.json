@@ -10,6 +10,8 @@
     "pages/*.server.ts",
     "test/outer.test.ts",
     "middleware",
-    "test/live.test.ts"
+    "test/live.test.ts",
+    "test/live-mix.test.ts",
+    "../../packages/areia/src/**/*.d.ts"
   ]
 }

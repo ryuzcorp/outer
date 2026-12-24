@@ -58,6 +58,12 @@ export type { ClientMessage, PresenceSelection, ServerMessage } from "./protocol
 
 export { checkArtboard, checkManifestFile } from "./validate.ts";
 
+export { isCode, wholeValues } from "./values.ts";
+
+export { faultsIn, leftoversIn, parseCode, valuesIn, walkCode } from "./merge.ts";
+
+export type { Standing, Value } from "./merge.ts";
+
 export {
   MAX_ARTBOARDS,
   MAX_CONNECTIONS,
