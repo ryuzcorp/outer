@@ -1,7 +1,8 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
-import { readLayers } from "areia/source";
+import { diffToEdits } from "areia/live";
+import { readLayers, readStyle, setStyles } from "areia/source";
 import type { Layer } from "areia/source";
 import { chromium } from "playwright";
 import type { Browser, Locator, Page } from "playwright";
@@ -43,8 +44,10 @@ afterAll(async () => {
   app?.stop();
 });
 
-const source = (): Promise<string> =>
-  page.evaluate((file) => String(window.__studio.state().files.get(file) ?? ""), FILE);
+const sourceOf = (file: string): Promise<string> =>
+  page.evaluate((name) => String(window.__studio.state().files.get(name) ?? ""), file);
+
+const source = (): Promise<string> => sourceOf(FILE);
 
 /** Every file and the canvas, as one comparable string. */
 const project = (): Promise<string> =>
@@ -288,13 +291,288 @@ test("the keyboard duplicates, copies and removes", async () => {
   await page.keyboard.press("Escape");
 }, 180_000);
 
+test("Escape steps up to the parent element and then deselects", async () => {
+  const [pageRoot] = readLayers(await source());
+  const container = pageRoot?.children[4];
+  const inner = container?.children[0];
+  await click(target(), inner);
+
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(() => page.evaluate(() => window.__studio.selected().element?.source.start))
+    .toBe(container?.start);
+  await outlined(target());
+
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(() => page.evaluate(() => window.__studio.selected().element?.source.start))
+    .toBe(pageRoot?.start);
+  await outlined(target());
+
+  await page.keyboard.press("Escape");
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().element)).toBeNull();
+  await expect.poll(() => board().locator("[data-selection]").count()).toBe(0);
+  expect(await page.evaluate(() => window.__studio.selected().id)).toBe("page");
+}, 120_000);
+
+test("Enter edits the selected text element", async () => {
+  await click(target(), await child(3));
+  expect(await board().locator("[data-text-overlay]").count()).toBe(0);
+
+  await page.keyboard.press("Enter");
+  await type("Ferries run all night.");
+  expect(await board().locator("[data-text-overlay]").count()).toBe(0);
+}, 120_000);
+
+test("Shift-resize keeps the element's proportions", async () => {
+  const container = await child(4);
+  const box = container?.children[1];
+  await click(target(), box);
+
+  // Give the box a clear 2:1 starting size with no padding so the ratio is unambiguous.
+  const sizeRegion = page.getByRole("region", { name: "Size" });
+  const widthInput = sizeRegion.locator('input[name="width"]');
+  const heightInput = sizeRegion.locator('input[name="height"]');
+  const layoutRegion = page.getByRole("region", { name: "Layout" });
+  const paddingInput = layoutRegion.locator('input[name="padding"]');
+  await widthInput.fill("200");
+  await widthInput.press("Tab");
+  await heightInput.fill("100");
+  await heightInput.press("Tab");
+  await paddingInput.fill("0");
+  await paddingInput.press("Tab");
+  await expect.poll(source).toContain("width: 200");
+  await expect.poll(source).toContain("height: 100");
+
+  const updatedContainer = await child(4);
+  const updated = updatedContainer?.children[1];
+  await click(target(), updated);
+  const before = await onCanvas(target(), updated);
+  const beforeRatio = before.width / before.height;
+
+  const handle = await board().locator('[data-handle-edge="se"]').boundingBox();
+  await page.mouse.move((handle?.x ?? 0) + 4, (handle?.y ?? 0) + 4);
+  await page.mouse.down();
+  await page.keyboard.down("Shift");
+  // Asymmetric drag: much further horizontally than vertically.
+  await page.mouse.move((handle?.x ?? 0) + 94, (handle?.y ?? 0) + 14, { steps: 8 });
+  await expect.poll(() => board().locator("[data-ghost]").count()).toBe(1);
+  const ghost = await board().locator("[data-ghost]").boundingBox();
+  expect(Math.abs((ghost?.width ?? 0) / (ghost?.height ?? 1) - beforeRatio)).toBeLessThan(0.05);
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+
+  const readSize = async (): Promise<{ width: number; height: number }> => {
+    const code = await source();
+    const layer = readLayers(code)[0]?.children[4]?.children[1];
+    let width = 0;
+    let height = 0;
+
+    for (const id of layer?.styles ?? []) {
+      for (const entry of readStyle(code, id)) {
+        if (entry.property === "width") {
+          width = Number(entry.value);
+        } else if (entry.property === "height") {
+          height = Number(entry.value);
+        }
+      }
+    }
+
+    return { height, width };
+  };
+
+  await expect
+    .poll(async () => {
+      const size = await readSize();
+
+      return size.width;
+    })
+    .toBeGreaterThan(220);
+  const after = await readSize();
+  expect(after.height).toBeGreaterThan(110);
+  expect(Math.abs(after.width / after.height - beforeRatio)).toBeLessThan(0.05);
+  await outlined(target());
+}, 180_000);
+
+test("arrow keys nudge a positioned element by 1 and by 10 with Shift", async () => {
+  // Position the second box absolutely so arrow nudging applies to it.
+  const before = await source();
+  const rowContainer = await child(4);
+  const boxLayer = rowContainer?.children[1];
+
+  if (!boxLayer) {
+    throw new Error("missing box to position");
+  }
+
+  const next = setStyles(before, boxLayer.start, {
+    left: 600,
+    position: "absolute",
+    top: 400,
+  }).source;
+
+  const edits = diffToEdits(FILE, before, next);
+  await page.evaluate((pending) => window.__studio.text(pending), edits);
+  await expect.poll(source).toContain('position: "absolute"');
+
+  const positionedRow = await child(4);
+  const positioned = positionedRow?.children[1];
+  await click(target(), positioned);
+
+  const pos = async (): Promise<{ left: number; top: number }> => {
+    const code = await source();
+    const layer = readLayers(code)[0]?.children[4]?.children[1];
+    let left = Number.NaN;
+    let top = Number.NaN;
+
+    for (const id of layer?.styles ?? []) {
+      for (const entry of readStyle(code, id)) {
+        if (entry.property === "left") {
+          left = Number(entry.value);
+        } else if (entry.property === "top") {
+          top = Number(entry.value);
+        }
+      }
+    }
+
+    return { left, top };
+  };
+
+  expect(await pos()).toEqual({ left: 600, top: 400 });
+
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(pos).toEqual({ left: 601, top: 400 });
+
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(pos).toEqual({ left: 601, top: 401 });
+
+  await page.keyboard.press("Shift+ArrowRight");
+  await expect.poll(pos).toEqual({ left: 611, top: 401 });
+
+  await page.keyboard.press("Shift+ArrowUp");
+  await expect.poll(pos).toEqual({ left: 611, top: 391 });
+
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(pos).toEqual({ left: 610, top: 391 });
+
+  await page.keyboard.press("Shift+ArrowDown");
+  await expect.poll(pos).toEqual({ left: 610, top: 401 });
+
+  await page.keyboard.press("Shift+ArrowLeft");
+  await expect.poll(pos).toEqual({ left: 600, top: 401 });
+
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(pos).toEqual({ left: 600, top: 400 });
+
+  // Flowing elements ignore arrow nudges.
+  await click(target(), await child(2));
+  const snapshot = await source();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Shift+ArrowDown");
+  expect(await source()).toBe(snapshot);
+}, 180_000);
+
+test("copy, cut and paste move elements between artboards, and Delete removes elements and artboards", async () => {
+  await page.getByRole("button", { name: "Artboard" }).click();
+  await page.getByRole("menuitem", { name: /^Page/u }).click();
+
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).not.toBe("page");
+
+  const second = await page.evaluate(() => {
+    const { id } = window.__studio.selected();
+    const entry = window.__studio.state().manifest.artboards.find((item) => item.id === id);
+
+    return entry ? { file: entry.file, id: entry.id } : null;
+  });
+
+  if (!second) {
+    throw new Error("second artboard was not created");
+  }
+
+  const secondTarget: Target = { artboard: second.id, file: second.file, page };
+  await expect.poll(() => boardOf(secondTarget).locator("iframe[title]").count()).toBe(1);
+  await zoomTo(secondTarget, 0.6);
+
+  // Switch back to the first artboard, copy its styled heading, and paste it on the second.
+  await page
+    .locator('[data-layers] [role="treeitem"]', { hasText: /^Page$/u })
+    .first()
+    .click();
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).toBe("page");
+  await click(target(), await child(2));
+  await page.keyboard.press("Control+c");
+
+  await page
+    .locator('[data-layers] [role="treeitem"]', { hasText: /^Page 2$/u })
+    .first()
+    .click();
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).toBe(second.id);
+  await expect.poll(() => boardOf(secondTarget).locator("iframe[title]").count()).toBe(1);
+  await page.keyboard.press("Control+v");
+  await expect.poll(() => sourceOf(second.file)).toContain(">Fjord news<");
+  await expect.poll(() => sourceOf(second.file)).toContain("fontSize: 56");
+  // Copy left the original on the first artboard.
+  expect(await source()).toContain(">Fjord news<");
+
+  // Cut the button from the first artboard and paste it onto the second.
+  await page
+    .locator('[data-layers] [role="treeitem"]', { hasText: /^Page$/u })
+    .first()
+    .click();
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).toBe("page");
+  await click(target(), await child(1));
+  await page.keyboard.press("Control+x");
+  await expect.poll(source).not.toContain(">Buy ticket<");
+
+  await page
+    .locator('[data-layers] [role="treeitem"]', { hasText: /^Page 2$/u })
+    .first()
+    .click();
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).toBe(second.id);
+  await expect.poll(() => boardOf(secondTarget).locator("iframe[title]").count()).toBe(1);
+  await page.keyboard.press("Control+v");
+  await expect.poll(() => sourceOf(second.file)).toContain(">Buy ticket<");
+
+  // Delete removes the selected element, keeping the artboard.
+  const secondChildren = readLayers(await sourceOf(second.file))[0]?.children ?? [];
+  const pastedButton = secondChildren.find((layer) => layer.tag === "button");
+  await click(secondTarget, pastedButton);
+  await page.keyboard.press("Delete");
+  await expect.poll(() => sourceOf(second.file)).not.toContain(">Buy ticket<");
+  await expect
+    .poll(() => page.evaluate(() => window.__studio.selected()))
+    .toEqual({ element: null, id: second.id });
+
+  // Delete with only the artboard selected removes the artboard itself.
+  const hasSecond = (): Promise<boolean> =>
+    page.evaluate(
+      (id) => window.__studio.state().manifest.artboards.some((item) => item.id === id),
+      second.id,
+    );
+
+  await page.keyboard.press("Delete");
+  await expect.poll(hasSecond).toBe(false);
+  expect(await sourceOf(second.file)).toBe("");
+
+  // Undo restores the artboard, and Delete on its row in Layers removes it too.
+  await page.keyboard.press("Control+z");
+  await expect.poll(hasSecond).toBe(true);
+
+  const secondRow = page
+    .locator('[data-layers] [role="treeitem"]', { hasText: /^Page 2$/u })
+    .first();
+
+  await secondRow.focus();
+  await page.keyboard.press("Delete");
+  await expect.poll(hasSecond).toBe(false);
+}, 180_000);
+
 test("undo returns the project to the bytes it started from", async () => {
   const undo = page.locator("[data-undo]");
 
   await page.locator("h1").first().click();
 
   /* oxlint-disable eslint/no-await-in-loop -- one undo at a time, as a person does. */
-  for (let step = 0; step < 80 && (await undo.isEnabled()); step += 1) {
+  for (let step = 0; step < 140 && (await undo.isEnabled()); step += 1) {
     await page.keyboard.press("Control+z");
   }
   /* oxlint-enable eslint/no-await-in-loop */

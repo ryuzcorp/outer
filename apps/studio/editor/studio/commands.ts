@@ -64,7 +64,7 @@ export interface Commands {
   };
   readonly insert: (kind: ElementKind) => void;
   readonly move: (start: number, to: number, place: Place) => void;
-  /** Remove the element at `start`, or the selected one. */
+  /** Remove the element at `start`, or the selected element or artboard. */
   readonly remove: (start?: number | null) => void;
   readonly duplicate: () => void;
   readonly copy: () => boolean;
@@ -193,10 +193,24 @@ export const createCommands = (context: CommandContext): Commands => {
     }
   };
 
-  const remove = (start: number | null = ownElement()): void => {
+  const remove = (start?: number | null): void => {
     const board = context.board();
 
-    if (board && start !== null && edit(board.file, (source) => removeElement(source, start))) {
+    if (!board) {
+      return;
+    }
+
+    const chosen = start === undefined ? ownElement() : start;
+
+    if (chosen === null) {
+      if (start === undefined) {
+        removeArtboard(board.id);
+      }
+
+      return;
+    }
+
+    if (edit(board.file, (source) => removeElement(source, chosen))) {
       context.select(board.file, null);
     }
   };
@@ -355,6 +369,14 @@ export const createCommands = (context: CommandContext): Commands => {
     }
   };
 
+  const removeArtboard = (id: string): void => {
+    studio.beginDrag();
+
+    if (report(studio.removeArtboard(id)) && context.board() === null) {
+      context.selectBoard(null);
+    }
+  };
+
   const boardOf = (id: string): Artboard | undefined =>
     studio.state().manifest.artboards.find((entry) => entry.id === id);
 
@@ -395,13 +417,7 @@ export const createCommands = (context: CommandContext): Commands => {
       length: (id: string, milliseconds: number): void => {
         studio.canvas([{ duration: milliseconds === 0 ? null : milliseconds, id, op: "set" }]);
       },
-      remove: (id: string): void => {
-        studio.beginDrag();
-
-        if (report(studio.removeArtboard(id)) && context.board() === null) {
-          context.selectBoard(null);
-        }
-      },
+      remove: removeArtboard,
       rename: (id: string, name: string): void => {
         studio.beginDrag();
         studio.canvas([{ id, name, op: "rename" }]);

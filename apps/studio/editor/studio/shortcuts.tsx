@@ -36,7 +36,7 @@ const styles = stylex.create({
 });
 
 const SHORTCUTS = [
-  ["Delete", "Remove the element"],
+  ["Delete", "Remove the selection"],
   ["Ctrl D", "Duplicate"],
   ["Ctrl C / X / V", "Copy, cut, paste"],
   ["Enter", "Edit text"],
