@@ -3,12 +3,14 @@ import { readFile } from "node:fs/promises";
 import {
   LiveError,
   decodeUpdate,
+  diffToEdits,
   encodeUpdate,
   parseClient,
   parseServer,
   readManifest,
 } from "areia/live";
-import { newArtboardSource } from "areia/source";
+import { compileEntries } from "areia/compiler";
+import { findText, newArtboardSource, setStyles, writeText } from "areia/source";
 import type { JsonValue, ServerMessage, TransactionOrigin } from "areia/live";
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import * as Y from "yjs";
@@ -2070,6 +2072,173 @@ test("two tabs adding an artboard of the same kind at once keep both", async () 
     const texts = serverBoards.map((b) => tabA.view.get(b.file) ?? "");
     expect(texts.some((t) => t.includes("Image A"))).toBe(true);
     expect(texts.some((t) => t.includes("Image B"))).toBe(true);
+
+    tabA.close();
+    tabB.close();
+  } finally {
+    restore();
+  }
+}, 30_000);
+
+test("concurrent edits to the same value converge to the later writer's whole value while disjoint text edits merge", async () => {
+  const base = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  box: { margin: 0 },
+  title: { opacity: 0.5 },
+});
+
+export default () => (
+  <div {...stylex.attrs(styles.box)}>
+    <h1 {...stylex.attrs(styles.title)}>Spring sale starts Monday</h1>
+    <p>Hello world</p>
+  </div>
+);
+`;
+
+  const sim = new Sim(() => 0, {
+    delayIn: 0,
+    delayOut: 0,
+    dropIn: 0,
+    dropOut: 0,
+    dupIn: 0,
+    dupOut: 0,
+  });
+
+  const restore = installFakes(sim);
+
+  try {
+    await sim.pool.agentCreate("chaos", {
+      file: "pages/a.tsx",
+      key: "repair-seed",
+      text: base,
+    });
+
+    const tabA = new StudioClient("ws://sim", "c0", {}, { heartbeatMs: 0, retryDelay: () => 0 });
+    const tabB = new StudioClient("ws://sim", "c1", {}, { heartbeatMs: 0, retryDelay: () => 0 });
+    tabA.connect();
+    tabB.connect();
+
+    const settle = async (remaining = 30): Promise<void> => {
+      if (remaining === 0) {
+        return;
+      }
+
+      await sim.pump(4);
+
+      if (
+        tabA.view.get("pages/a.tsx") === tabB.view.get("pages/a.tsx") &&
+        tabA.view.get("pages/a.tsx") === (await sim.serverText("pages/a.tsx")) &&
+        tabA.pendingCount === 0 &&
+        tabB.pendingCount === 0
+      ) {
+        return;
+      }
+
+      await settle(remaining - 1);
+    };
+
+    await settle();
+
+    // 1. Concurrent opacity edits: 0.5 -> 0.7 (A) and 0.5 -> 0.9 (B, arrives second).
+    const before1 = tabA.view.get("pages/a.tsx") ?? "";
+    const editA1 = setStyles(before1, before1.indexOf("<h1"), { opacity: 0.7 }).source;
+    const editB1 = setStyles(before1, before1.indexOf("<h1"), { opacity: 0.9 }).source;
+    void tabA.submitEdits(diffToEdits("pages/a.tsx", before1, editA1));
+    void tabB.submitEdits(diffToEdits("pages/a.tsx", before1, editB1));
+    await settle();
+
+    const after1 = tabA.view.get("pages/a.tsx") ?? "";
+    expect(tabB.view.get("pages/a.tsx")).toBe(after1);
+    expect(after1).toContain("opacity: 0.9");
+    expect(after1).not.toContain("0.79");
+    expect(after1).not.toContain("0.97");
+    expect(() => compileEntries(new Map([["pages/a.tsx", after1]]), ["pages/a.tsx"])).not.toThrow();
+
+    // 2. Concurrent opacity with different prefix: 0.9 -> 1 (A) and 0.9 -> 0.4 (B, arrives second).
+    const before2 = tabA.view.get("pages/a.tsx") ?? "";
+    const editA2 = setStyles(before2, before2.indexOf("<h1"), { opacity: 1 }).source;
+    const editB2 = setStyles(before2, before2.indexOf("<h1"), { opacity: 0.4 }).source;
+    void tabA.submitEdits(diffToEdits("pages/a.tsx", before2, editA2));
+    void tabB.submitEdits(diffToEdits("pages/a.tsx", before2, editB2));
+    await settle();
+
+    const after2 = tabA.view.get("pages/a.tsx") ?? "";
+    expect(tabB.view.get("pages/a.tsx")).toBe(after2);
+    expect(after2).toContain("opacity: 0.4");
+    expect(() => compileEntries(new Map([["pages/a.tsx", after2]]), ["pages/a.tsx"])).not.toThrow();
+
+    // 3. Concurrent text edits to the same heading: A -> "Winter sale ends Friday", B -> "Autumn sale starts today".
+    const before3 = tabA.view.get("pages/a.tsx") ?? "";
+    const tA = findText(tabA.view, "pages/a.tsx", before3.indexOf("<h1"));
+    const tB = findText(tabB.view, "pages/a.tsx", before3.indexOf("<h1"));
+
+    if (!tA || !tB) {
+      throw new Error("missing heading text");
+    }
+
+    void tabA.submitEdits(
+      diffToEdits(
+        "pages/a.tsx",
+        before3,
+        writeText(tabA.view, tA, "Winter sale ends Friday").source,
+      ),
+    );
+    void tabB.submitEdits(
+      diffToEdits(
+        "pages/a.tsx",
+        before3,
+        writeText(tabB.view, tB, "Autumn sale starts today").source,
+      ),
+    );
+    await settle();
+
+    const after3 = tabA.view.get("pages/a.tsx") ?? "";
+    expect(tabB.view.get("pages/a.tsx")).toBe(after3);
+    expect(after3).toContain(">Autumn sale starts today<");
+    expect(() => compileEntries(new Map([["pages/a.tsx", after3]]), ["pages/a.tsx"])).not.toThrow();
+
+    // 4. Person and agent change the same value concurrently: agent lands 0.8 first, person's 0.2 arrives second.
+    const before4 = tabA.view.get("pages/a.tsx") ?? "";
+    const personEdit = setStyles(before4, before4.indexOf("<h1"), { opacity: 0.2 }).source;
+    await sim.pool.agentText("chaos", {
+      file: "pages/a.tsx",
+      key: "agent-race",
+      next: "opacity: 0.8",
+      old: "opacity: 0.4",
+    });
+    void tabA.submitEdits(diffToEdits("pages/a.tsx", before4, personEdit));
+    await settle();
+
+    const after4 = tabA.view.get("pages/a.tsx") ?? "";
+    expect(tabB.view.get("pages/a.tsx")).toBe(after4);
+    expect(after4).toContain("opacity: 0.2");
+    expect(() => compileEntries(new Map([["pages/a.tsx", after4]]), ["pages/a.tsx"])).not.toThrow();
+
+    // 5. Concurrent addition of the SAME new property on styles.box: A adds padding: 12, B adds padding: 24.
+    const before5 = tabA.view.get("pages/a.tsx") ?? "";
+    const editA5 = setStyles(before5, before5.indexOf("<div"), { padding: 12 }).source;
+    const editB5 = setStyles(before5, before5.indexOf("<div"), { padding: 24 }).source;
+    void tabA.submitEdits(diffToEdits("pages/a.tsx", before5, editA5));
+    void tabB.submitEdits(diffToEdits("pages/a.tsx", before5, editB5));
+    await settle();
+
+    const after5 = tabA.view.get("pages/a.tsx") ?? "";
+    expect(tabB.view.get("pages/a.tsx")).toBe(after5);
+    expect(after5.match(/\bpadding:/gu)?.length).toBe(1);
+    expect(after5).toContain("padding: 24");
+    expect(() => compileEntries(new Map([["pages/a.tsx", after5]]), ["pages/a.tsx"])).not.toThrow();
+
+    // 6. Both type into one <p>: insertions at different places keep both.
+    const before6 = tabA.view.get("pages/a.tsx") ?? "";
+    const pAt = before6.indexOf("Hello world");
+    void tabA.submitEdits([{ end: pAt, file: "pages/a.tsx", insert: "Oh, ", start: pAt }]);
+    void tabB.submitEdits([{ end: pAt + 11, file: "pages/a.tsx", insert: "!", start: pAt + 11 }]);
+    await settle();
+
+    const after6 = tabA.view.get("pages/a.tsx") ?? "";
+    expect(tabB.view.get("pages/a.tsx")).toBe(after6);
+    expect(after6).toContain("<p>Oh, Hello world!</p>");
 
     tabA.close();
     tabB.close();
