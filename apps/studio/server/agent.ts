@@ -126,12 +126,19 @@ const RenameOp = Schema.Struct({
   op: Schema.Literal("rename"),
 });
 
+const SetOp = Schema.Struct({
+  duration: Schema.optional(Schema.NullOr(Schema.Number)),
+  id: cappedText(128),
+  op: Schema.Literal("set"),
+  path: Schema.optional(Schema.NullOr(cappedText(256))),
+});
+
 const RemoveOp = Schema.Struct({
   id: cappedText(128),
   op: Schema.Literal("remove"),
 });
 
-const CanvasOpSchema = Schema.Union([AddOp, MoveOp, ResizeOp, RenameOp, RemoveOp]);
+const CanvasOpSchema = Schema.Union([AddOp, MoveOp, ResizeOp, RenameOp, SetOp, RemoveOp]);
 const UpdateArgs = Schema.Tuple([ProjectId, Schema.Array(CanvasOpSchema)]);
 
 /** The canvas value before it becomes plain JSON on the wire. */
@@ -384,7 +391,7 @@ const runUpdate = async (
   key: string,
 ): Promise<AgentAnswer> => {
   if (ops.length === 0) {
-    return { error: "ops is required: at least one add, move, resize, rename or remove" };
+    return { error: "ops is required: at least one add, move, resize, rename, set or remove" };
   }
 
   if (ops.length > MAX_CANVAS_OPS) {

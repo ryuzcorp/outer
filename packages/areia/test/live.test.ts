@@ -473,3 +473,147 @@ test("the checker still refuses text that stops parsing", () => {
   expect(() => checkManifestFile(JSON.stringify({}))).not.toThrow();
   expect(() => checkManifestFile(JSON.stringify({ artboards: {} }))).toThrow();
 });
+
+/** A project with one artboard, in a client of its own. */
+const studioClient = (state?: string): StudioClient => {
+  const client = new StudioClient("ws://localhost/studio/live", "p1", {}, { heartbeatMs: 0 });
+
+  if (state === undefined) {
+    client.seed((doc) => {
+      textOf(doc, "ui.tsx").insert(0, "export const x = 1;\n");
+      textOf(doc, "pages/a.tsx").insert(
+        0,
+        'import { x } from "../ui.tsx";\nexport default () => x;\n',
+      );
+      importManifest(
+        doc,
+        parseManifest(
+          JSON.stringify({
+            artboards: [
+              {
+                file: "pages/a.tsx",
+                height: 100,
+                id: "a",
+                name: "A",
+                path: "/",
+                width: 100,
+                x: 0,
+                y: 0,
+              },
+              { file: "pages/a.tsx", height: 100, id: "a2", name: "A2", width: 100, x: 200, y: 0 },
+            ],
+            connections: [{ from: "a", id: "c", to: "a2", transition: "fade" }],
+          }),
+        ),
+      );
+    });
+  } else {
+    Y.applyUpdate(client.doc, decodeUpdate(state));
+  }
+
+  return client;
+};
+
+const board = (id: string, file: string) => ({
+  artboard: { file, height: 100, id, name: id, width: 100, x: 0, y: 0 },
+  source: "export default () => null;\n",
+});
+
+const artboardOf = (client: StudioClient, id: string) =>
+  readManifest(client.doc).artboards.find((entry) => entry.id === id);
+
+test("set makes an artboard a page or a video, never both", () => {
+  const client = studioClient();
+
+  expect(client.submitCanvasOps([{ duration: 2000, id: "a", op: "set" }])).toBe(null);
+  expect(artboardOf(client, "a")).toMatchObject({ duration: 2000 });
+  expect(artboardOf(client, "a")?.path).toBeUndefined();
+
+  expect(client.submitCanvasOps([{ id: "a", op: "set", path: "/a" }])).toBe(null);
+  expect(artboardOf(client, "a")).toMatchObject({ path: "/a" });
+  expect(artboardOf(client, "a")?.duration).toBeUndefined();
+
+  expect(client.submitCanvasOps([{ id: "a", op: "set", path: null }])).toBe(null);
+  expect(artboardOf(client, "a")?.path).toBeUndefined();
+
+  for (const bad of [
+    { duration: 1, path: "/b" },
+    { path: "../x" },
+    { duration: -1 },
+    { duration: Number.NaN },
+    {},
+  ]) {
+    expect(client.submitCanvasOps([{ id: "a", op: "set", ...bad }])).toContain("canvas set");
+  }
+});
+
+test("adding an artboard with its file undoes in one step", () => {
+  const client = studioClient();
+  client.submitCanvasOps([{ id: "a", op: "move", x: 5, y: 5 }]);
+
+  expect(client.addArtboard(board("new", "pages/new.tsx"))).toBe(null);
+  expect(client.view.has("pages/new.tsx")).toBe(true);
+
+  client.undo();
+
+  expect(client.view.has("pages/new.tsx")).toBe(false);
+  expect(artboardOf(client, "new")).toBeUndefined();
+  expect(artboardOf(client, "a")).toMatchObject({ x: 5 });
+
+  client.redo();
+  expect(artboardOf(client, "new")).toBeDefined();
+  expect(client.view.get("pages/new.tsx")).toContain("export default");
+});
+
+test("a refused artboard or file leaves nothing behind", () => {
+  const client = studioClient();
+  const before = docFingerprint(client.doc);
+
+  expect(client.addArtboard(board("a", "pages/new.tsx"))).toContain("already on the canvas");
+  expect(client.addArtboard(board("new", "pages/a.tsx"))).toContain("already exists");
+  expect(client.addArtboard(board("new", "../new.tsx"))).toContain("not a path");
+  expect(client.createFile("UI.tsx", "x")).toContain("only in case");
+  expect(client.removeFile("ui.tsx")).toContain("still used by pages/a.tsx");
+  expect(client.removeFile("pages/a.tsx")).toContain("still used by the artboard");
+  expect(client.removeFile("gone.tsx")).toContain("no file");
+  expect(docFingerprint(client.doc)).toBe(before);
+});
+
+test("removing an artboard takes its file only when nothing else uses it", () => {
+  const client = studioClient();
+
+  expect(client.removeArtboard("a")).toBe(null);
+  expect(client.view.has("pages/a.tsx")).toBe(true);
+  expect(readManifest(client.doc).connections).toEqual([]);
+
+  expect(client.removeArtboard("a2")).toBe(null);
+  expect(client.view.has("pages/a.tsx")).toBe(false);
+  expect(client.view.has("ui.tsx")).toBe(true);
+
+  client.undo();
+  expect(client.view.has("pages/a.tsx")).toBe(true);
+  expect(artboardOf(client, "a2")).toBeDefined();
+});
+
+test("two people adding artboards at once both keep theirs", () => {
+  const first = studioClient();
+  const second = studioClient(encodeState(first.doc));
+
+  expect(first.addArtboard(board("one", "pages/one.tsx"))).toBe(null);
+  expect(second.addArtboard(board("two", "pages/two.tsx"))).toBe(null);
+
+  Y.applyUpdate(first.doc, Y.encodeStateAsUpdate(second.doc));
+  Y.applyUpdate(second.doc, Y.encodeStateAsUpdate(first.doc));
+
+  expect(docFingerprint(first.doc)).toBe(docFingerprint(second.doc));
+  expect(
+    readManifest(first.doc)
+      .artboards.map((entry) => entry.id)
+      .toSorted(),
+  ).toEqual(["a", "a2", "one", "two"]);
+  expect(first.view.has("pages/two.tsx")).toBe(true);
+
+  first.undo();
+  expect(artboardOf(first, "one")).toBeUndefined();
+  expect(artboardOf(first, "two")).toBeDefined();
+});
