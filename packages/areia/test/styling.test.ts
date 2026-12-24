@@ -2,7 +2,7 @@ import { expect, test } from "vite-plus/test";
 
 import { AreiaError } from "../src/runtime/error.ts";
 import { readElements } from "../src/source/elements.ts";
-import { readStyle } from "../src/source/style.ts";
+import { readStyle, writeStyle } from "../src/source/style.ts";
 import type { StructureEdit } from "../src/source/structure.ts";
 import { setStyles } from "../src/source/styling.ts";
 import { expectSound, readSample } from "./source-invariants.ts";
@@ -163,6 +163,60 @@ test("what cannot be changed for sure is refused", () => {
   expect(refusal(() => setStyles(deploy, fill, { color: '"; }' }))).toContain("VALUE_INVALID");
   expect(refusal(() => setStyles(deploy, fill, { width: Number.NaN }))).toContain("VALUE_INVALID");
   expect(refusal(() => setStyles(deploy, fill, { "a b": 1 }))).toContain("VALUE_INVALID");
+});
+
+test("refuses CSS values that would break the stylesheet in setStyles and writeStyle", () => {
+  const source = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  title: { color: "#000" },
+});
+
+export default () => <h1 {...stylex.attrs(styles.title)}>x</h1>;
+`;
+
+  const badValues = [
+    "red /*",
+    "a */",
+    "rgb(255 0 0",
+    "rgb(1))",
+    "url(x y",
+    "var(--a",
+    "[a",
+    "a]",
+    "([)]",
+    "'a",
+    '"a',
+    "`a",
+    "a\\",
+    "<!--",
+    "-->",
+    "a; b",
+    "a}",
+    "a{",
+    "a\nb",
+  ];
+
+  for (const value of badValues) {
+    expect(
+      refusal(() => setStyles(source, at(source, "<h1"), { color: value })),
+      value,
+    ).toContain("VALUE_INVALID");
+    expect(() => writeStyle(source, "styles.title", "color", value), value).toThrow(
+      expect.objectContaining({ code: "VALUE_INVALID" }),
+    );
+  }
+
+  for (const value of [
+    "#123456",
+    "rgb(255, 0, 0)",
+    "calc(100% - 24px)",
+    "linear-gradient(150deg, #0f172a, #4f46e5 70%, #0ea5e9)",
+    "var(--accent, #0f172a)",
+  ]) {
+    expect(() => setStyles(source, at(source, "<h1"), { color: value }), value).not.toThrow();
+    expect(() => writeStyle(source, "styles.title", "color", value), value).not.toThrow();
+  }
 });
 
 test("every host element of the sample takes a style that compiles", () => {

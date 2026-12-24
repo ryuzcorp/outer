@@ -212,7 +212,11 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
     try {
       if (entries.length > 0) {
-        compiled = compileEntries(shown, entries);
+        compiled = compileEntries(shown, entries, { isolate: true });
+
+        if (note === "" && compiled.errors && compiled.errors.size > 0) {
+          note = [...compiled.errors.values()][0] ?? "";
+        }
       }
     } catch (error) {
       note = error instanceof Error ? error.message : String(error);
@@ -243,13 +247,13 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
     try {
       const manifest = readManifest(doc.doc);
+      const entries = manifest.artboards.map((artboard) => artboard.file);
 
-      compileEntries(
-        files,
-        manifest.artboards.map((artboard) => artboard.file),
-      );
+      const result = compileEntries(files, entries.includes(file) ? entries : [...entries, file], {
+        isolate: true,
+      });
 
-      return null;
+      return result.errors?.get(file) ?? null;
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }

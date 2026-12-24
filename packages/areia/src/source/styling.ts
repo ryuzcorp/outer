@@ -403,8 +403,40 @@ export const restyle = (
 
 const PROPERTY = /^[A-Za-z][A-Za-z0-9]*$/u;
 
-/** The characters no single plain CSS value needs, and none could be written. */
-const UNWRITABLE = /["'\\`\n\r;{}]|\$\{/u;
+/** Quotes, escapes and line breaks that cannot sit inside a plain style literal. */
+const UNWRITABLE = /["'\\`\n\r\f\0]|\$\{/u;
+
+/** CSS delimiters that end a declaration or break out of a rule block. */
+const RULE_BREAK = /[;{}]/u;
+
+/** Why a string cannot be written as a plain CSS value, or null when it is safe. */
+export const invalidCssReason = (text: string): string | null => {
+  if (UNWRITABLE.test(text)) {
+    return "it contains a quote, backslash or line break";
+  }
+
+  if (RULE_BREAK.test(text)) {
+    return "it contains a character that ends a style rule";
+  }
+
+  if (text.includes("/*") || text.includes("*/") || text.includes("<!--") || text.includes("-->")) {
+    return "it contains a CSS comment marker";
+  }
+
+  const stack: string[] = [];
+
+  for (const ch of text) {
+    if (ch === "(") {
+      stack.push(")");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if ((ch === ")" || ch === "]") && stack.pop() !== ch) {
+      return "it has an unmatched bracket";
+    }
+  }
+
+  return stack.length === 0 ? null : "it has an unclosed bracket";
+};
 
 const literalOf = (name: string, value: string | number | null): string | null => {
   if (!PROPERTY.test(name)) {
@@ -422,11 +454,17 @@ const literalOf = (name: string, value: string | number | null): string | null =
   // Only a string equals its own text; NaN and Infinity do not.
   const text = String(value);
 
-  if (value !== text || UNWRITABLE.test(text)) {
+  if (value !== text) {
     throw new AreiaError(
       "VALUE_INVALID",
       `${name} cannot be ${text}. Use a number or a plain value without quotes.`,
     );
+  }
+
+  const reason = invalidCssReason(text);
+
+  if (reason !== null) {
+    throw new AreiaError("VALUE_INVALID", `${name} cannot be ${text} because ${reason}.`);
   }
 
   return `"${text}"`;
