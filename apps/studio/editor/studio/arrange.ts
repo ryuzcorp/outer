@@ -148,11 +148,12 @@ const dropBeside = (
 
   for (const sibling of plan.siblings) {
     const { box } = sibling;
-    const dx = x - (box.x + box.width / 2);
-    const dy = y - (box.y + box.height / 2);
-    // Along the parent's direction counts most, so a tall column of short
-    // rows still picks the row under the pointer.
-    const at = plan.row ? Math.abs(dx) + Math.abs(dy) * 2 : Math.abs(dy) + Math.abs(dx) * 0.25;
+    // Distance to the edges, not the middle: a wide sibling under the pointer
+    // must beat a narrow one that merely has its middle closer.
+    const dx = Math.max(box.x - x, 0, x - box.x - box.width);
+    const dy = Math.max(box.y - y, 0, y - box.y - box.height);
+    // Along the parent's direction counts most.
+    const at = plan.row ? dx * 2 + dy : dy * 2 + dx;
 
     if (at < distance) {
       best = sibling;

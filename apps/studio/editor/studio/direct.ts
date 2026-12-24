@@ -224,7 +224,8 @@ export const createDirect = (context: DirectContext): Direct => {
     const element = context.element();
     const box = context.cards().values.get(id)?.box ?? null;
 
-    return board?.id === id && element && box ? { board, box, element } : null;
+    // While a newer build loads, the box describes the old one.
+    return board?.id === id && element && box && !context.busy(id) ? { board, box, element } : null;
   };
 
   const show = (id: string) => (marks: Marks | null) => {

@@ -1101,11 +1101,20 @@ export const Studio = () => {
 
   /** Change the element selection of the selected artboard. */
   const setSelection = (next: Selection | null): void => {
+    const before = resolve(selection());
     selection.set(next);
     box().typing = false;
     const id = selectedId();
+    const after = resolve(next);
 
-    if (next === null && id !== null) {
+    const moved =
+      before?.file !== after?.file ||
+      before?.source.start !== after?.source.start ||
+      before?.copy !== after?.copy;
+
+    // The outline of another element must not stand for this one until the
+    // frame has measured it: a press inside it would drag the wrong thing.
+    if (id !== null && (after === null || moved)) {
       writeCard(cards(), id, { box: null });
     }
   };

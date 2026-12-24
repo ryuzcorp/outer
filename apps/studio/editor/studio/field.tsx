@@ -59,8 +59,19 @@ const styles = stylex.create({
   wide: { minWidth: 0, width: "100%" },
 });
 
-const segment = button({ size: "sm", variant: "outline" });
-const segmentOn = button({ size: "sm", variant: "default" });
+const segment = button({ size: "xs", variant: "outline" });
+const segmentOn = button({ size: "xs", variant: "default" });
+
+/** Escape gives up what was typed: the field shows the document again. */
+const revert = (value: string) => (event: KeyboardEvent) => {
+  const field = event.currentTarget;
+
+  if (event.key === "Escape" && field instanceof HTMLInputElement) {
+    event.preventDefault();
+    field.value = value;
+    field.blur();
+  }
+};
 
 /** Show `value` unless the person is typing in this field right now. */
 export const follow =
@@ -107,7 +118,8 @@ export const Field = ({ label, value, locked, onChange, name, color }: FieldProp
             {...stylex.attrs(styles.swatch)}
             aria-label={`${label}, pick a colour`}
             onchange={(event: Event) => onChange(valueOf(event))}
-            ref={follow(HEX.test(value) ? value : "#000000")}
+            // A colour input cannot be empty; white reads as nothing chosen.
+            ref={follow(HEX.test(value) ? value : "#ffffff")}
             type="color"
           />
         ) : null}
@@ -116,6 +128,7 @@ export const Field = ({ label, value, locked, onChange, name, color }: FieldProp
           class={input({ size: "sm" })}
           name={name}
           onchange={(event: Event) => onChange(valueOf(event).trim())}
+          onkeydown={revert(value)}
           ref={follow(value)}
         />
         {value === "" ? null : (

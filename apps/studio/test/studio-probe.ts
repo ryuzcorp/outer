@@ -12,6 +12,8 @@
  */
 import type { CanvasOp, PresenceView, TextEdit } from "areia/live";
 
+import type { SelectedElement } from "../editor/selection.ts";
+
 export interface StudioProbe {
   /** The person's typing path: text edits through the document. */
   readonly text: (edits: readonly TextEdit[]) => void;
@@ -84,9 +86,7 @@ export interface StudioProbe {
   readonly select: (id: string | null) => void;
   readonly visible: () => string[];
   readonly setZoom: (value: number) => void;
-  readonly selected: () =>
-    | { element: unknown; id: string | null }
-    | { element: null; id: string | null };
+  readonly selected: () => { element: SelectedElement | null; id: string | null };
   readonly shots: () => Map<
     string,
     {

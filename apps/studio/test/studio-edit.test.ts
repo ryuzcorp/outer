@@ -74,18 +74,33 @@ const onCanvas = async (layer: Layer | undefined) => {
     throw new Error("no such element");
   }
 
+  const frame = board().locator("iframe[title]");
+
   const element = page
     .frameLocator('[data-artboard="page"] iframe[title]')
     .locator(`[data-areia-source="${FILE}:${String(layer.start)}"]`);
 
   await expect.poll(() => element.count(), { timeout: 60_000 }).toBe(1);
-  const box = await element.boundingBox();
+  // Playwright ignores the canvas's scale inside a frame, so it is applied here.
+  const outer = await frame.boundingBox();
 
-  if (!box) {
-    throw new Error("the element has no box");
+  const inner = await element.evaluate((node) => ({
+    ...node.getBoundingClientRect().toJSON(),
+    full: window.innerWidth,
+  }));
+
+  if (!outer) {
+    throw new Error("the frame has no box");
   }
 
-  return box;
+  const scale = outer.width / inner.full;
+
+  return {
+    height: inner.height * scale,
+    width: inner.width * scale,
+    x: outer.x + inner.x * scale,
+    y: outer.y + inner.y * scale,
+  };
 };
 
 const selected = async (): Promise<void> => {
@@ -95,6 +110,11 @@ const selected = async (): Promise<void> => {
 const click = async (layer: Layer | undefined): Promise<void> => {
   const box = await onCanvas(layer);
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect
+    .poll(() => page.evaluate(() => window.__studio.selected().element?.source.start), {
+      timeout: 30_000,
+    })
+    .toBe(layer?.start);
   await selected();
 };
 
@@ -132,7 +152,8 @@ const shot = async (name: string): Promise<void> => {
   }
 
   await mkdir(SHOTS, { recursive: true });
-  await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+  // Without their transitions, a theme switch is photographed as it ends.
+  await page.screenshot({ animations: "disabled", path: path.join(SHOTS, `${name}.png`) });
 };
 
 let start = "";
@@ -295,7 +316,9 @@ test("the keyboard duplicates, copies and removes", async () => {
   await page.keyboard.press("Backspace");
   await size.press("Escape");
   expect(await tags()).toBe("h1 button h2 p div(div div)");
-  await size.blur();
+  // Escape gave the edit up.
+  await expect.poll(() => size.inputValue()).toBe("56");
+  expect(await source()).toContain("fontSize: 56");
   await shot("styled-light");
 
   await page.getByRole("button", { name: "Switch to dark theme" }).click();
