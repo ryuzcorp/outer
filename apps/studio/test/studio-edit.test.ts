@@ -7,6 +7,8 @@ import { chromium } from "playwright";
 import type { Browser, Locator, Page } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 
+import { boardOf, click, onCanvas, outlined, zoomTo } from "./canvas-driver.ts";
+import type { Target } from "./canvas-driver.ts";
 import { buildAndServe } from "./serve.ts";
 import type { Served } from "./serve.ts";
 import "./studio-probe.ts";
@@ -66,57 +68,8 @@ const outlineOf = (layers: readonly Layer[]): string =>
 /** The page's children, as the layers list orders them. */
 const body = async (): Promise<readonly Layer[]> => readLayers(await source())[0]?.children ?? [];
 
-const board = (): Locator => page.locator('[data-artboard="page"]');
-
-/** An element of the page, on screen, once the frame shows the current build. */
-const onCanvas = async (layer: Layer | undefined) => {
-  if (!layer) {
-    throw new Error("no such element");
-  }
-
-  const frame = board().locator("iframe[title]");
-
-  const element = page
-    .frameLocator('[data-artboard="page"] iframe[title]')
-    .locator(`[data-areia-source="${FILE}:${String(layer.start)}"]`);
-
-  await expect.poll(() => element.count(), { timeout: 60_000 }).toBe(1);
-  // Playwright ignores the canvas's scale inside a frame, so it is applied here.
-  const outer = await frame.boundingBox();
-
-  const inner = await element.evaluate((node) => ({
-    ...node.getBoundingClientRect().toJSON(),
-    full: window.innerWidth,
-  }));
-
-  if (!outer) {
-    throw new Error("the frame has no box");
-  }
-
-  const scale = outer.width / inner.full;
-
-  return {
-    height: inner.height * scale,
-    width: inner.width * scale,
-    x: outer.x + inner.x * scale,
-    y: outer.y + inner.y * scale,
-  };
-};
-
-const selected = async (): Promise<void> => {
-  await expect.poll(() => board().locator("[data-selection]").count(), { timeout: 60_000 }).toBe(1);
-};
-
-const click = async (layer: Layer | undefined): Promise<void> => {
-  const box = await onCanvas(layer);
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await expect
-    .poll(() => page.evaluate(() => window.__studio.selected().element?.source.start), {
-      timeout: 30_000,
-    })
-    .toBe(layer?.start);
-  await selected();
-};
+const target = (): Target => ({ artboard: "page", file: FILE, page });
+const board = (): Locator => boardOf(target());
 
 /** A new text element opens its editor: replace the words and confirm. */
 const type = async (words: string): Promise<void> => {
@@ -128,7 +81,7 @@ const type = async (words: string): Promise<void> => {
   await page.keyboard.type(words);
   await page.keyboard.press("Enter");
   await expect.poll(source, { timeout: 30_000 }).toContain(`>${words}<`);
-  await selected();
+  await outlined(target());
 };
 
 const insert = (name: string): Promise<void> =>
@@ -173,19 +126,7 @@ test("a new page artboard appears, selected, with its title", async () => {
 
   // Zoom in on the new board so its elements have room for the pointer.
   await expect.poll(() => board().locator("iframe[title]").count()).toBe(1);
-  const at = await board().boundingBox();
-  await page.mouse.move((at?.x ?? 0) + 4, (at?.y ?? 0) + 30);
-  await page.keyboard.down("Control");
-
-  // One wheel step of this size is the zoom a 1440 wide board needs to fill
-  // the canvas; the point under the pointer stays where it is.
-  const zoom = await board().evaluate(
-    (element) =>
-      element.getBoundingClientRect().width / Number(element.style.width.replace("px", "")),
-  );
-
-  await page.mouse.wheel(0, -200 * Math.log(0.6 / zoom));
-  await page.keyboard.up("Control");
+  await zoomTo(target(), 0.6);
 }, 180_000);
 
 test("elements are inserted where the selection says, ready to type", async () => {
@@ -198,15 +139,15 @@ test("elements are inserted where the selection says, ready to type", async () =
 
   // Up to the page itself, then a row at its end with two boxes in it.
   await page.keyboard.press("Escape");
-  await selected();
+  await outlined(target());
   await insert("row");
-  await selected();
+  await outlined(target());
   await insert("box");
-  await selected();
+  await outlined(target());
   await page.keyboard.press("Escape");
-  await selected();
+  await outlined(target());
   await insert("box");
-  await selected();
+  await outlined(target());
 
   expect(await tags()).toBe("h1 h2 p button div(div div)");
   await shot("built-light");
@@ -231,10 +172,10 @@ test("the layers list reorders by keyboard and by dragging", async () => {
 test("dragging on the canvas reorders among siblings in one edit; Escape cancels", async () => {
   const before = await source();
   const siblings = await body();
-  await click(siblings[3]);
+  await click(target(), siblings[3]);
 
-  const button = await onCanvas(siblings[3]);
-  const heading = await onCanvas(siblings[1]);
+  const button = await onCanvas(target(), siblings[3]);
+  const heading = await onCanvas(target(), siblings[1]);
 
   const drag = async (): Promise<void> => {
     await page.mouse.move(button.x + button.width / 2, button.y + button.height / 2);
@@ -247,13 +188,13 @@ test("dragging on the canvas reorders among siblings in one edit; Escape cancels
   await shot("drag-light");
   await page.keyboard.press("Escape");
   await page.mouse.up();
-  await selected();
+  await outlined(target());
   expect(await source()).toBe(before);
 
   await drag();
   await page.mouse.up();
   await expect.poll(tags).toBe("h1 button h2 p div(div div)");
-  await selected();
+  await outlined(target());
 
   // One step back is the whole drag.
   await page.keyboard.press("Control+z");
@@ -264,7 +205,7 @@ test("dragging on the canvas reorders among siblings in one edit; Escape cancels
 
 test("a handle resizes and the panel styles the selected element", async () => {
   const container = await child(4);
-  await click(container?.children[0]);
+  await click(target(), container?.children[0]);
   const before = await source();
 
   const handle = await board().locator('[data-handle-edge="se"]').boundingBox();
@@ -277,9 +218,9 @@ test("a handle resizes and the panel styles the selected element", async () => {
   await page.mouse.up();
   await expect.poll(source).toMatch(/width: \d+/u);
   await expect.poll(source).toMatch(/height: \d+/u);
-  await selected();
+  await outlined(target());
 
-  await click(await child(2));
+  await click(target(), await child(2));
   const size = page.getByRole("region", { name: "Text style" }).locator('input[name="fontSize"]');
   await size.fill("56");
   await size.press("Tab");
@@ -290,27 +231,27 @@ test("a handle resizes and the panel styles the selected element", async () => {
     .getByRole("button", { name: "Center" })
     .click();
   await expect.poll(source).toContain('textAlign: "center"');
-  await selected();
+  await outlined(target());
 }, 180_000);
 
 test("the keyboard duplicates, copies and removes", async () => {
-  await click(await child(2));
+  await click(target(), await child(2));
   await page.keyboard.press("Control+d");
   await expect.poll(tags).toBe("h1 button h2 h2 p div(div div)");
-  await selected();
+  await outlined(target());
   await page.keyboard.press("Delete");
   await expect.poll(tags).toBe("h1 button h2 p div(div div)");
 
-  await click(await child(1));
+  await click(target(), await child(1));
   await page.keyboard.press("Control+c");
   await page.keyboard.press("Control+v");
   await expect.poll(tags).toBe("h1 button button h2 p div(div div)");
-  await selected();
+  await outlined(target());
   await page.keyboard.press("Control+x");
   await expect.poll(tags).toBe("h1 button h2 p div(div div)");
 
   // Typing in a field never runs a shortcut.
-  await click(await child(2));
+  await click(target(), await child(2));
   const size = page.getByRole("region", { name: "Text style" }).locator('input[name="fontSize"]');
   await size.focus();
   await page.keyboard.press("Backspace");

@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { connect, createServer } from "node:net";
 import type { Server, Socket } from "node:net";
 import { writeFileSync } from "node:fs";
@@ -7,7 +6,6 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import type { JsonValue } from "areia/live";
 import type { FileContent } from "areia/project";
-import { Schema } from "effect";
 import { chromium } from "playwright";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
@@ -16,6 +14,7 @@ import { createTestApp } from "void/testing";
 import { buildApp } from "./serve.ts";
 import { startFakeOuter } from "./fake-outer.ts";
 import type { FakeOuter } from "./fake-outer.ts";
+import { SECRET, agentCall, provision, signIn } from "./live-app.ts";
 import "./studio-probe.ts";
 
 /**
@@ -42,9 +41,6 @@ const PROXY_PORT = 5341;
 const RUN = Date.now().toString(36);
 const PROJECT = `studio-live-${RUN}`;
 const LATENCY_EDITS = 30;
-
-/** The agent secret the worker and this suite share. */
-const SECRET = "test-agent-secret-32-chars-minimum-ok";
 
 let browser: Browser;
 let outer: FakeOuter;
@@ -78,8 +74,8 @@ beforeAll(async () => {
   pageB = await ctxB.newPage();
   pageA.on("pageerror", (error) => problems.push(`A: ${error.message}`));
   pageB.on("pageerror", (error) => problems.push(`B: ${error.message}`));
-  await signIn(pageA);
-  await signIn(pageB);
+  await signIn(base(), pageA);
+  await signIn(base(), pageB);
 }, 240_000);
 
 afterAll(async () => {
@@ -134,68 +130,6 @@ const dropProxyConnections = (): void => {
   proxySockets.clear();
 };
 
-const signIn = async (page: Page): Promise<void> => {
-  await page.goto(`${base()}/auth/sign-in?next=/`);
-  await page.waitForURL(`${base()}/`, { timeout: 60_000 });
-};
-
-const Provisioned = Schema.Struct({ id: Schema.String });
-
-const decodeProvisioned = Schema.decodeUnknownSync(Provisioned);
-
-const provision = async (page: Page, name: string): Promise<string> => {
-  // The browser holds the session; node reuses its cookies, so the
-  // worker sees the same account the tabs signed in as.
-  const jar = await page.context().cookies();
-  const cookies = jar.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
-
-  const response = await fetch(`${base()}/studio/projects`, {
-    body: JSON.stringify({ name }),
-    headers: { "content-type": "application/json", cookie: cookies },
-    method: "POST",
-  });
-
-  if (!response.ok) {
-    throw new Error(`provisioning ${name} answered ${response.status}`);
-  }
-
-  return decodeProvisioned(await response.json()).id;
-};
-
-/** The agent credential: the secret this suite shares with the worker. */
-const studioToken = (): Promise<string> => Promise.resolve(SECRET);
-
-const AgentAnswer = Schema.Union([
-  Schema.Struct({ error: Schema.String }),
-  Schema.Struct({ value: Schema.Unknown }),
-]);
-
-const decodeAgent = Schema.decodeUnknownSync(AgentAnswer);
-
-const agentCall = async (token: string, name: string, args: JsonValue): Promise<JsonValue> => {
-  const response = await fetch(`${base()}/agent`, {
-    body: JSON.stringify({
-      account_id: "acct-test-1",
-      args,
-      key: randomBytes(16).toString("hex"),
-      name,
-    }),
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    method: "POST",
-  });
-
-  expect(response.status).toBe(200);
-
-  const decoded = decodeAgent(await response.json());
-
-  if ("error" in decoded) {
-    throw new Error(`agent ${name} refused: ${decoded.error}`);
-  }
-
-  // SAFETY: the agent endpoint answers JSON values; decodeAgent proved the shape.
-  return decoded.value as JsonValue;
-};
-
 /**
  * One agent call with the old tool names the suite speaks: translated to
  * the agent endpoint's positional calls. `read_artboard` names an
@@ -203,17 +137,16 @@ const agentCall = async (token: string, name: string, args: JsonValue): Promise<
  */
 const tool = async (
   project: string,
-  token: string,
   name: string,
   toolArgs: Record<string, JsonValue>,
 ): Promise<string> => {
   switch (name) {
     case "get_canvas": {
-      return JSON.stringify(await agentCall(token, "canvas", [project]));
+      return JSON.stringify(await agentCall(base(), "canvas", [project]));
     }
 
     case "read_artboard": {
-      const canvasAnswer = await agentCall(token, "canvas", [project]);
+      const canvasAnswer = await agentCall(base(), "canvas", [project]);
 
       // SAFETY: the canvas call answers artboards with their files.
       const canvas = canvasAnswer as {
@@ -226,18 +159,18 @@ const tool = async (
         throw new Error(`no artboard ${String(toolArgs["artboard"])} on the canvas`);
       }
 
-      return JSON.stringify(await agentCall(token, "read", [project, file]));
+      return JSON.stringify(await agentCall(base(), "read", [project, file]));
     }
 
     case "edit_artboard": {
       if ("create" in toolArgs) {
         return JSON.stringify(
-          await agentCall(token, "write", [project, toolArgs["file"], toolArgs["create"]]),
+          await agentCall(base(), "write", [project, toolArgs["file"], toolArgs["create"]]),
         );
       }
 
       return JSON.stringify(
-        await agentCall(token, "edit", [
+        await agentCall(base(), "edit", [
           project,
           toolArgs["file"],
           toolArgs["old"],
@@ -247,7 +180,7 @@ const tool = async (
     }
 
     case "update_canvas": {
-      return JSON.stringify(await agentCall(token, "update", [project, toolArgs["ops"]]));
+      return JSON.stringify(await agentCall(base(), "update", [project, toolArgs["ops"]]));
     }
 
     default: {
@@ -310,8 +243,7 @@ const awaitFrameText = async (page: Page, id: string, want: string): Promise<voi
 };
 
 test("two tabs share one live project, and presence sees both", async () => {
-  const token = await studioToken();
-  const id = await provision(pageA, PROJECT);
+  const id = await provision(base(), pageA, PROJECT);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -354,15 +286,14 @@ test("two tabs share one live project, and presence sees both", async () => {
   expect(seenB.presence[0]?.selection).toEqual({ artboard: "pricing" });
 
   // The agent sees the same canvas the tabs share.
-  const canvas = await tool(id, token, "get_canvas", {});
+  const canvas = await tool(id, "get_canvas", {});
   expect(canvas).toContain("pricing");
 
   await pageB.screenshot({ path: "/tmp/live-presence.png" });
 }, 240_000);
 
 test("every guest on one artboard stays readable, never your own", async () => {
-  const id = await provision(pageA, `${PROJECT}-guests`);
-  const token = await studioToken();
+  const id = await provision(base(), pageA, `${PROJECT}-guests`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -372,7 +303,7 @@ test("every guest on one artboard stays readable, never your own", async () => {
 
   // The agent touches the landing file, so its presence joins the board.
   // The next selection announcement carries the fresh list to both tabs.
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     file: "pages/landing.tsx",
     new: "Shipping software across the outer fjords",
     old: "Shipping software across the fjords",
@@ -425,7 +356,7 @@ test("every guest on one artboard stays readable, never your own", async () => {
 }, 240_000);
 
 test("a person text edit and drag reach the other tab", async () => {
-  const id = await provision(pageA, `${PROJECT}-move`);
+  const id = await provision(base(), pageA, `${PROJECT}-move`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -470,8 +401,7 @@ test("a person text edit and drag reach the other tab", async () => {
 }, 240_000);
 
 test("thirty agent edits land on pixels; latency p50 and p95", async () => {
-  const token = await studioToken();
-  const id = await provision(pageA, `${PROJECT}-latency`);
+  const id = await provision(base(), pageA, `${PROJECT}-latency`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -487,7 +417,7 @@ test("thirty agent edits land on pixels; latency p50 and p95", async () => {
 
   expect(source.includes(from)).toBe(true);
 
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     file,
     new: "Latency marks the fjords LM-00.",
     old: from,
@@ -503,7 +433,7 @@ test("thirty agent edits land on pixels; latency p50 and p95", async () => {
     const started = Date.now();
 
     // eslint-disable-next-line no-await-in-loop -- the round trip is the measurement.
-    await tool(id, token, "edit_artboard", { file, new: next, old: want });
+    await tool(id, "edit_artboard", { file, new: next, old: want });
 
     // eslint-disable-next-line no-await-in-loop -- pixels land after the tool answers.
     await awaitFrameText(pageA, "landing", next);
@@ -529,18 +459,17 @@ test("thirty agent edits land on pixels; latency p50 and p95", async () => {
 }, 600_000);
 
 test("an agent artboard appears on both tabs", async () => {
-  const token = await studioToken();
-  const id = await provision(pageA, `${PROJECT}-board`);
+  const id = await provision(base(), pageA, `${PROJECT}-board`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
 
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     create: "export default function Agent() {\n  return <main><h1>Agent board</h1></main>;\n}",
     file: "pages/agent.tsx",
   });
 
-  await tool(id, token, "update_canvas", {
+  await tool(id, "update_canvas", {
     ops: [
       {
         file: "pages/agent.tsx",
@@ -579,8 +508,7 @@ test("an agent artboard appears on both tabs", async () => {
 }, 240_000);
 
 test("a broken file keeps the last good version and says so, then repairs", async () => {
-  const token = await studioToken();
-  const id = await provision(pageA, `${PROJECT}-broken`);
+  const id = await provision(base(), pageA, `${PROJECT}-broken`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -621,7 +549,7 @@ test("a broken file keeps the last good version and says so, then repairs", asyn
   await awaitFrameText(pageA, "landing", before);
   await pageB.screenshot({ path: "/tmp/live-broken.png" });
 
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     file: "pages/landing.tsx",
     new: "export default function Landing() {\n  return <main><h1>Repaired fjords</h1></main>;\n}",
     old: "export default (",
@@ -633,7 +561,7 @@ test("a broken file keeps the last good version and says so, then repairs", asyn
 }, 240_000);
 
 test("the server dies and comes back; tabs recover by signing in again", async () => {
-  const id = await provision(pageA, `${PROJECT}-kill`);
+  const id = await provision(base(), pageA, `${PROJECT}-kill`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -662,10 +590,10 @@ test("the server dies and comes back; tabs recover by signing in again", async (
   // Signing in again mints fresh sessions on the new worker; the old
   // project died with the old storage, so the same name seeds anew with
   // byte-identical files.
-  await signIn(pageA);
-  await signIn(pageB);
+  await signIn(base(), pageA);
+  await signIn(base(), pageB);
 
-  const again = await provision(pageA, `${PROJECT}-kill`);
+  const again = await provision(base(), pageA, `${PROJECT}-kill`);
   expect(again).not.toBe(id);
 
   await openTab(pageA, again);
@@ -679,8 +607,7 @@ test("the server dies and comes back; tabs recover by signing in again", async (
 }, 300_000);
 
 test("undo per person and undo what the agent did", async () => {
-  const token = await studioToken();
-  const id = await provision(pageA, `${PROJECT}-undo`);
+  const id = await provision(base(), pageA, `${PROJECT}-undo`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -716,7 +643,7 @@ test("undo per person and undo what the agent did", async () => {
     { timeout: 60_000 },
   );
 
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     file,
     new: "// agent-undo-me\n",
     old: "",
@@ -743,8 +670,7 @@ test("undo per person and undo what the agent did", async () => {
 }, 240_000);
 
 test("an open text editor survives an agent edit of the same file", async () => {
-  const token = await studioToken();
-  const id = await provision(pageA, `${PROJECT}-overlay`);
+  const id = await provision(base(), pageA, `${PROJECT}-overlay`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -773,7 +699,7 @@ test("an open text editor survives an agent edit of the same file", async () => 
   await pageA.screenshot({ path: "/tmp/live-overlay.png" });
   await pageA.keyboard.type("X");
 
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     file: "pages/landing.tsx",
     new: "// agent alongside\nexport default function Landing",
     old: "export default function Landing",
@@ -811,13 +737,12 @@ test("an open text editor survives an agent edit of the same file", async () => 
 }, 240_000);
 
 test("both tabs, the server and the exported files are identical", async () => {
-  const token = await studioToken();
-  const id = await provision(pageA, `${PROJECT}-final`);
+  const id = await provision(base(), pageA, `${PROJECT}-final`);
 
   await openTab(pageA, id);
   await openTab(pageB, id);
 
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     file: "pages/landing.tsx",
     new: "Final fjords",
     old: "Shipping software across the fjords",
@@ -848,7 +773,7 @@ test("both tabs, the server and the exported files are identical", async () => {
 
   for (const board of manifestA.artboards) {
     // eslint-disable-next-line no-await-in-loop -- reads walk every artboard once; order is irrelevant.
-    const answer = await tool(id, token, "read_artboard", { artboard: board.id });
+    const answer = await tool(id, "read_artboard", { artboard: board.id });
 
     // SAFETY: the agent answers each file's source as a JSON string.
     seen.set(board.file, JSON.parse(answer) as string);
@@ -871,7 +796,7 @@ test("both tabs, the server and the exported files are identical", async () => {
 
 /** One simultaneous-open race: both tabs navigate before either syncs. */
 const raceOnce = async (run: number): Promise<void> => {
-  const id = await provision(pageA, `${PROJECT}-race-${String(run)}`);
+  const id = await provision(base(), pageA, `${PROJECT}-race-${String(run)}`);
 
   // Both tabs navigate before either syncs: the room seeds once, and the
   // tabs share it instead of each writing their own.
@@ -918,8 +843,8 @@ const raceOnce = async (run: number): Promise<void> => {
 };
 
 /** One screenshot call: its PNG, the pixel in the middle of each artboard, and the missing list. */
-const seenBy = async (page: Page, id: string, token: string, ids: readonly string[]) => {
-  const shotAnswer = await agentCall(token, "screenshot", [id]);
+const seenBy = async (page: Page, id: string, ids: readonly string[]) => {
+  const shotAnswer = await agentCall(base(), "screenshot", [id]);
 
   // SAFETY: the screenshot call answers the PNG with its missing list.
   const shot = shotAnswer as {
@@ -958,15 +883,14 @@ const seenBy = async (page: Page, id: string, token: string, ids: readonly strin
 };
 
 test("an agent sees every artboard as it is now, or is told which it does not", async () => {
-  const id = await provision(pageA, `${PROJECT}-shot`);
-  const token = await studioToken();
+  const id = await provision(base(), pageA, `${PROJECT}-shot`);
 
   const add = async (name: string, body: string, x: number, size: number): Promise<void> => {
-    await tool(id, token, "edit_artboard", {
+    await tool(id, "edit_artboard", {
       create: `export default function Board() {\n  return ${body};\n}\n`,
       file: `pages/${name}.tsx`,
     });
-    await tool(id, token, "update_canvas", {
+    await tool(id, "update_canvas", {
       ops: [
         { file: `pages/${name}.tsx`, height: size, id: name, op: "add", width: size, x, y: 9000 },
       ],
@@ -991,7 +915,7 @@ test("an agent sees every artboard as it is now, or is told which it does not", 
   await pageA.evaluate(() => window.__studio.select("picked"));
   await add("late", `<div style="height:1500px;background:#00ff00" />`, 8500, 1500);
 
-  const now = await seenBy(pageA, id, token, ["picked", "late"]);
+  const now = await seenBy(pageA, id, ["picked", "late"]);
 
   expect(now.pixels).toEqual(["255 0 0", "0 255 0"]);
   expect(now.missing).toEqual([]);
@@ -1000,13 +924,13 @@ test("an agent sees every artboard as it is now, or is told which it does not", 
   await pageA.evaluate(() => {
     Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
   });
-  await tool(id, token, "edit_artboard", {
+  await tool(id, "edit_artboard", {
     file: "pages/late.tsx",
     new: "#0000ff",
     old: "#00ff00",
   });
 
-  const hidden = await seenBy(pageA, id, token, []);
+  const hidden = await seenBy(pageA, id, []);
 
   expect(hidden.missing).toContain("late");
 }, 240_000);
@@ -1019,9 +943,8 @@ test("two tabs opening a fresh project at once see one version", async () => {
 }, 600_000);
 
 test("creating twice makes two projects; edits stay in the first", async () => {
-  const token = await studioToken();
   const name = `${PROJECT}-reprovision`;
-  const first = await provision(pageA, name);
+  const first = await provision(base(), pageA, name);
 
   await openTab(pageA, first);
 
@@ -1030,7 +953,7 @@ test("creating twice makes two projects; edits stay in the first", async () => {
 
   const from = "Shipping software across the fjords";
 
-  await tool(first, token, "edit_artboard", {
+  await tool(first, "edit_artboard", {
     file: "pages/landing.tsx",
     new: "Reprovisioned fjords",
     old: from,
@@ -1051,7 +974,7 @@ test("creating twice makes two projects; edits stay in the first", async () => {
   // The second create mints a new address instead of reusing one: its
   // seed stands alone at version 1, and the first project's edit is
   // untouched on every tab that opens it afterwards.
-  const second = await provision(pageA, name);
+  const second = await provision(base(), pageA, name);
   expect(second).not.toBe(first);
 
   await openTab(pageB, second);

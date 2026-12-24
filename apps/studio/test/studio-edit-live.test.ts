@@ -1,0 +1,243 @@
+/**
+ * Editing a live project while others change it: two tabs and an agent. The
+ * person's gestures and typing go through the interface; the agent writes
+ * above the element in the middle of them, or removes it.
+ */
+
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+
+import { readLayers } from "areia/source";
+import type { Layer } from "areia/source";
+import { chromium } from "playwright";
+import type { Browser, Page } from "playwright";
+import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { createTestApp } from "void/testing";
+
+import { boardOf, click, onCanvas, outlined, zoomTo } from "./canvas-driver.ts";
+import type { Target } from "./canvas-driver.ts";
+import { startFakeOuter } from "./fake-outer.ts";
+import type { FakeOuter } from "./fake-outer.ts";
+import { SECRET, agentCall, provision, signIn } from "./live-app.ts";
+import { buildApp } from "./serve.ts";
+
+const root = path.join(import.meta.dirname, "..");
+const SHOTS = process.env["STUDIO_SHOTS"];
+const FILE = "pages/page.tsx";
+
+let browser: Browser;
+let outer: FakeOuter;
+let app: Awaited<ReturnType<typeof createTestApp>>;
+let base = "";
+let project = "";
+let pageA: Page;
+let pageB: Page;
+const problems: string[] = [];
+
+beforeAll(async () => {
+  outer = await startFakeOuter();
+  await buildApp(root);
+  app = await createTestApp({ root, vars: { OUTER_URL: outer.url, STUDIO_SECRET: SECRET } });
+  // Artboard frames pool under *.localhost, so the tabs must use that name.
+  base = `http://localhost:${app.url.port}`;
+  browser = await chromium.launch({
+    args: ["--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=vulkan"],
+    channel: "chromium",
+  });
+
+  const open = async (name: string): Promise<Page> => {
+    const context = await browser.newContext({ viewport: { height: 900, width: 1600 } });
+    const page = await context.newPage();
+    page.on("pageerror", (error) => problems.push(`${name}: ${error.message}`));
+    await signIn(base, page);
+
+    return page;
+  };
+
+  pageA = await open("A");
+  pageB = await open("B");
+  project = await provision(base, pageA, `edit-live-${Date.now().toString(36)}`);
+}, 240_000);
+
+afterAll(async () => {
+  await browser?.close();
+  await app?.[Symbol.asyncDispose]();
+  await outer?.close();
+});
+
+const onPage = (page: Page): Target => ({ artboard: "page", file: FILE, page });
+
+const source = (page: Page = pageA): Promise<string> =>
+  page.evaluate((file) => String(window.__studio.state().files.get(file) ?? ""), FILE);
+
+const children = async (page: Page = pageA): Promise<readonly Layer[]> =>
+  readLayers(await source(page))[0]?.children ?? [];
+
+/** What the page holds, in order, as the words on it. */
+const words = async (page: Page = pageA): Promise<string> => {
+  const layers = await children(page);
+
+  return layers.map((layer) => layer.label).join(" | ");
+};
+
+const labelled = async (label: string, page: Page = pageA): Promise<Layer> => {
+  const layers = await children(page);
+  const found = layers.find((layer) => layer.label === label);
+
+  if (!found) {
+    throw new Error(`nothing on the page says ${label}`);
+  }
+
+  return found;
+};
+
+const open = async (page: Page): Promise<void> => {
+  await page.goto(`${base}/p/${project}`, { waitUntil: "load" });
+  await page.waitForFunction(() => window.__studio && window.__studio.hosts.size > 0, null, {
+    timeout: 120_000,
+  });
+};
+
+/** The agent writes a paragraph above the element that says `label`. */
+const agentWritesAbove = async (label: string, note: string): Promise<void> => {
+  const text = await source();
+  const layer = await labelled(label);
+  const element = text.slice(layer.start, layer.end);
+
+  await agentCall(base, "edit", [project, FILE, element, `<p>${note}</p>\n      ${element}`]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain(note);
+};
+
+const insert = async (name: string, content: string): Promise<void> => {
+  await pageA.getByRole("button", { exact: true, name: `Insert ${name}` }).click();
+  const overlay = boardOf(onPage(pageA)).locator("[data-text-overlay]");
+  await expect.poll(() => overlay.count(), { timeout: 60_000 }).toBe(1);
+  await expect
+    .poll(() => pageA.evaluate(() => document.activeElement?.matches("[data-text-overlay]")))
+    .toBe(true);
+  await pageA.keyboard.type(content);
+  await pageA.keyboard.press("Enter");
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain(`>${content}<`);
+  await outlined(onPage(pageA));
+};
+
+const shot = async (page: Page, name: string): Promise<void> => {
+  if (SHOTS === undefined) {
+    return;
+  }
+
+  await mkdir(SHOTS, { recursive: true });
+  await page.screenshot({ animations: "disabled", path: path.join(SHOTS, `${name}.png`) });
+};
+
+test("one tab's new artboard and elements appear in the other", async () => {
+  await open(pageA);
+  await open(pageB);
+
+  await pageA.getByRole("button", { name: "Artboard" }).click();
+  await pageA.getByRole("menuitem", { name: /^Page/u }).click();
+  await expect.poll(() => pageA.evaluate(() => window.__studio.selected().id)).toBe("page");
+  await expect.poll(() => boardOf(onPage(pageA)).locator("iframe[title]").count()).toBe(1);
+  await zoomTo(onPage(pageA), 0.6);
+
+  await insert("heading", "Fjord news");
+  await insert("button", "Buy ticket");
+
+  // The other tab finds the new artboard at the end of its layers list.
+  const row = pageB.locator('[data-layers] [role="treeitem"][data-row="page"]');
+  await pageB.locator('[data-layers] [role="tree"]').hover();
+
+  await expect
+    .poll(async () => {
+      await pageB.mouse.wheel(0, 2000);
+
+      return row.count();
+    })
+    .toBe(1);
+  await row.click();
+  await expect.poll(() => words(pageB)).toBe("Page | Fjord news | Buy ticket");
+  await expect.poll(() => boardOf(onPage(pageB)).locator("iframe[title]").count()).toBe(1);
+  await zoomTo(onPage(pageB), 0.6);
+}, 180_000);
+
+test("a drag survives a paragraph the agent writes above it", async () => {
+  await click(onPage(pageA), await labelled("Buy ticket"));
+  const button = await onCanvas(onPage(pageA), await labelled("Buy ticket"));
+  const heading = await onCanvas(onPage(pageA), await labelled("Fjord news"));
+
+  await pageA.mouse.move(button.x + button.width / 2, button.y + button.height / 2);
+  await pageA.mouse.down();
+  await pageA.mouse.move(heading.x + 20, heading.y + 3, { steps: 10 });
+  await expect.poll(() => boardOf(onPage(pageA)).locator("[data-drop-line]").count()).toBe(1);
+
+  await agentWritesAbove("Fjord news", "Agent note");
+  await shot(pageA, "live-drag");
+  await pageA.mouse.up();
+
+  await expect.poll(() => words()).toBe("Page | Agent note | Buy ticket | Fjord news");
+  await expect.poll(() => words(pageB)).toBe("Page | Agent note | Buy ticket | Fjord news");
+}, 180_000);
+
+test("a resize lands on its element although the agent wrote above it", async () => {
+  await click(onPage(pageA), await labelled("Buy ticket"));
+  const before = await onCanvas(onPage(pageA), await labelled("Buy ticket"));
+  const handle = await boardOf(onPage(pageA)).locator('[data-handle-edge="e"]').boundingBox();
+
+  await pageA.mouse.move((handle?.x ?? 0) + 4, (handle?.y ?? 0) + 4);
+  await pageA.mouse.down();
+  await pageA.mouse.move((handle?.x ?? 0) + 124, (handle?.y ?? 0) + 4, { steps: 8 });
+  await agentWritesAbove("Buy ticket", "Second note");
+  await pageA.mouse.up();
+
+  await expect.poll(() => source()).toMatch(/width: \d+/u);
+  await expect
+    .poll(async () => {
+      const after = await onCanvas(onPage(pageA), await labelled("Buy ticket"));
+
+      return after.width - before.width;
+    })
+    .toBeGreaterThan(80);
+
+  const note = await onCanvas(onPage(pageA), await labelled("Second note"));
+  const title = await onCanvas(onPage(pageA), await labelled("Page"));
+  expect(note.width).toBeCloseTo(title.width, 0);
+}, 180_000);
+
+test("a drag of an element the agent removed writes nothing", async () => {
+  await click(onPage(pageA), await labelled("Buy ticket"));
+  const button = await onCanvas(onPage(pageA), await labelled("Buy ticket"));
+  const title = await onCanvas(onPage(pageA), await labelled("Page"));
+
+  await pageA.mouse.move(button.x + button.width / 2, button.y + button.height / 2);
+  await pageA.mouse.down();
+  await pageA.mouse.move(title.x + 20, title.y + 3, { steps: 10 });
+
+  const layer = await labelled("Buy ticket");
+  const text = await source();
+  await agentCall(base, "edit", [project, FILE, text.slice(layer.start, layer.end), ""]);
+  await expect.poll(() => source()).not.toContain("Buy ticket");
+  const removed = await source();
+
+  await pageA.mouse.up();
+  // The next version anyone sees is still the agent's.
+  await expect.poll(() => source(pageB)).toBe(removed);
+  expect(await source()).toBe(removed);
+  expect(await pageA.evaluate(() => window.__studio.selected().element)).toBeNull();
+}, 180_000);
+
+test("words typed into a field go to their element after a remote insert", async () => {
+  await click(onPage(pageB), await labelled("Fjord news", pageB));
+  const field = pageB.locator("[data-panel] textarea").first();
+  await field.fill("Harbour news");
+
+  await agentWritesAbove("Fjord news", "Third note");
+  await field.press("Tab");
+
+  await expect.poll(() => words(pageB)).toContain("Third note | Harbour news");
+  await expect.poll(() => words()).toContain("Third note | Harbour news");
+  await shot(pageB, "live-two-tabs");
+}, 180_000);
+
+test("neither tab threw", () => {
+  expect(problems).toEqual([]);
+});
