@@ -19,9 +19,13 @@ interface DeployStatus {
 
 /** A refusal with Outer's own words, or this app's. */
 export class OuterRefusalError extends Error {
-  constructor(message: string) {
+  /** Publishing would replace work made outside Studio; `replace` allows it. */
+  readonly changed: boolean;
+
+  constructor(message: string, changed = false) {
     super(message);
     this.name = "OuterRefusalError";
+    this.changed = changed;
   }
 }
 
@@ -29,10 +33,13 @@ const request = async <T>(route: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(`/outer/${route}`, init);
 
   // SAFETY: the routes are part of this app; both sides share these shapes.
-  const body = (await response.json()) as T & { error?: string };
+  const body = (await response.json()) as T & { code?: string; error?: string };
 
   if (!response.ok) {
-    throw new OuterRefusalError(body.error ?? `Outer answered ${String(response.status)}.`);
+    throw new OuterRefusalError(
+      body.error ?? `Outer answered ${String(response.status)}.`,
+      body.code === "changed",
+    );
   }
 
   return body;
@@ -99,6 +106,7 @@ export const publish = async ({
   files,
   isNew,
   onPhase,
+  replace,
   signal,
   slug,
 }: {
@@ -106,6 +114,8 @@ export const publish = async ({
   readonly files: ProjectFiles;
   readonly isNew: boolean;
   readonly onPhase: (phase: "building" | "sending") => void;
+  /** Replace what was changed outside Studio. */
+  readonly replace: boolean;
   readonly signal: AbortSignal;
   readonly slug: string;
 }): Promise<string> => {
@@ -119,6 +129,7 @@ export const publish = async ({
         content instanceof Uint8Array ? { base64: toBase64(content), path } : { content, path },
       ),
       isNew,
+      replace,
       slug,
     }),
     headers: { "Content-Type": "application/json" },

@@ -5,6 +5,15 @@ import { Effect, Schema } from "effect";
 import { answerFailure, fetchJson, OuterError, outerUrl } from "./http.ts";
 import type { RouteContext } from "./http.ts";
 import { currentSession } from "./oauth.ts";
+import {
+  fileState,
+  formatRecord,
+  PagePath,
+  parseRecord,
+  planPublish,
+  RECORD_PATH,
+} from "./site-record.ts";
+import type { AppFiles, FileState } from "./site-record.ts";
 
 type Json = boolean | number | string | readonly Json[] | { [key: string]: Json };
 
@@ -116,12 +125,6 @@ export const deployStatus = (context: RouteContext, app: string) =>
     ),
   );
 
-/** The website's own files; nothing else in an app may be touched. */
-const PagePath = Schema.String.check(
-  Schema.isPattern(/^pages\/(?!.*(?:^|\/)\.\.(?:\/|$))/su),
-  Schema.isMaxLength(512),
-);
-
 /** Refuse publish paths the live document would never hold. */
 const checkPaths = (paths: readonly string[]): Effect.Effect<void, OuterError> => {
   for (const path of paths) {
@@ -165,6 +168,8 @@ export const PublishRequest = Schema.Struct({
     ]),
   ),
   isNew: Schema.Boolean,
+  /** The user agreed to replace what was changed outside Studio. */
+  replace: Schema.Boolean,
   slug: Schema.String.check(Schema.isMaxLength(MAX_SLUG)),
 });
 
@@ -173,17 +178,153 @@ const Listing = Schema.Struct({
     Schema.Struct({
       error: Schema.optional(Schema.String),
       path: Schema.String,
+      size: Schema.optional(Schema.Number),
     }),
   ),
+  sha: Schema.String,
   truncated: Schema.optional(Schema.Boolean),
 });
+
+const Contents = Schema.Struct({
+  files: Schema.Array(
+    Schema.Struct({
+      blob: Schema.optional(Schema.String),
+      error: Schema.optional(Schema.String),
+      path: Schema.String,
+      text: Schema.optional(Schema.String),
+    }),
+  ),
+});
+
+type Content = (typeof Contents.Type)["files"][number];
 
 /** Every website this editor publishes contains this file. */
 const MARKER = "pages/_site/areia/index.ts";
 
-/** What a publish writes and may take away again: the site's folder and its
- * route files, one `index` in the folder of each address. */
-const PUBLISHED = /^pages\/(?:_site\/|(?:(?!_)[^/]+\/)*index(?:\.server)?\.tsx?$)/u;
+/** What one `read_files` call takes without cutting anything. */
+const READ_FILES = 20;
+const READ_BYTES = 128 * 1024;
+
+/** Read `paths` of an app, in as few calls as Outer's limits allow. */
+const readContents = (
+  call: CallTool,
+  app: string,
+  paths: readonly string[],
+  sizes: ReadonlyMap<string, number>,
+): Effect.Effect<ReadonlyMap<string, Content>, OuterError> =>
+  Effect.gen(function* steps() {
+    const contents = new Map<string, Content>();
+    let waiting = [...paths];
+
+    while (waiting.length > 0) {
+      let bytes = 0;
+      let count = 0;
+
+      for (const path of waiting.slice(0, READ_FILES)) {
+        bytes += sizes.get(path) ?? 0;
+
+        if (count > 0 && bytes > READ_BYTES) {
+          break;
+        }
+
+        count += 1;
+      }
+
+      const batch = waiting.slice(0, count);
+      waiting = waiting.slice(count);
+
+      const { files } = yield* call(
+        "read_files",
+        { app, files: batch.map((path) => ({ path })) },
+        Contents,
+      );
+
+      for (const file of files) {
+        if (file.blob !== undefined) {
+          contents.set(file.path, file);
+        } else if (file.error?.startsWith("skipped:") === true) {
+          waiting.push(file.path);
+        } else if (!/ is (?:binary|not UTF-8)/u.test(file.error ?? "")) {
+          // Publishing over a file that could not be read might lose work.
+          return yield* new OuterError({
+            message: `Outer could not read ${file.path} in "${app}". Try again.`,
+            status: 502,
+          });
+        }
+      }
+    }
+
+    return contents;
+  });
+
+/** `read_files` numbers every line; this is the text without the numbers. */
+const unnumbered = (text: string): string => text.replaceAll(/^\d+│ /gmu, "");
+
+/** What is in `app` now, and what the last publish says it wrote there. */
+const inspect = (call: CallTool, app: string, next: ReadonlyMap<string, FileState>) =>
+  Effect.gen(function* steps() {
+    const listing = yield* call("read_files", { app, list: "pages" }, Listing);
+
+    const sizes = new Map(
+      listing.files.flatMap(({ error, path, size }) =>
+        error === undefined ? [[path, size ?? 0] as const] : [],
+      ),
+    );
+
+    if (!sizes.has(MARKER)) {
+      return yield* new OuterError({
+        message: `"${app}" is an app you made another way. Publishing would replace its pages, so pick another address.`,
+        status: 409,
+      });
+    }
+
+    // Part of a listing would leave removed pages live.
+    if (listing.truncated === true) {
+      return yield* new OuterError({
+        message: `"${app}" holds too many files to update from here. Pick another address.`,
+        status: 409,
+      });
+    }
+
+    // The record and the files about to be written usually fit one call.
+    const first = yield* readContents(
+      call,
+      app,
+      [RECORD_PATH, ...next.keys()].filter((path) => sizes.has(path)),
+      sizes,
+    );
+
+    const record = parseRecord(unnumbered(first.get(RECORD_PATH)?.text ?? ""));
+
+    const rest = yield* readContents(
+      call,
+      app,
+      [...record.keys()].filter((path) => sizes.has(path) && !next.has(path)),
+      sizes,
+    );
+
+    const current: AppFiles = new Map(
+      [...sizes].flatMap(([path, size]) => {
+        const blob = (first.get(path) ?? rest.get(path))?.blob ?? null;
+
+        return path === RECORD_PATH ? [] : [[path, { blob, size }] as const];
+      }),
+    );
+
+    return { current, head: listing.sha, record };
+  });
+
+/** The refusal that lists what publishing would replace. */
+const changedFiles = (app: string, paths: readonly string[]): OuterError => {
+  const named = paths.slice(0, 5).join(", ");
+  const more = paths.length > 5 ? ` and ${String(paths.length - 5)} more` : "";
+
+  return new OuterError({
+    code: "changed",
+    message: `"${app}" was changed outside Studio. Publishing would replace ${named}${more}.`,
+    status: 409,
+  });
+};
 
 /**
  * Check sizes before anything is created: an app whose first commit is refused
@@ -223,54 +364,67 @@ const checkSizes = (
     : Effect.void;
 };
 
+/** The bytes each publish path will hold, as git will name them. */
+const written = (files: (typeof PublishRequest.Type)["files"]) =>
+  Effect.tryPromise({
+    catch: () => new OuterError({ message: "Not a website.", status: 400 }),
+    try: async () =>
+      new Map(
+        await Promise.all(
+          files.map(async (file) => {
+            const bytes =
+              "content" in file
+                ? new TextEncoder().encode(file.content)
+                : Uint8Array.from(atob(file.base64), (character) => character.codePointAt(0) ?? 0);
+
+            return [file.path, await fileState(bytes)] as const;
+          }),
+        ),
+      ),
+  });
+
 /** Commit the website to a new app, or over one it published before. */
 export const publish = (
   context: RouteContext,
-  { deletes, files, isNew, slug }: typeof PublishRequest.Type,
+  { deletes, files, isNew, replace, slug }: typeof PublishRequest.Type,
 ) =>
   withTools(context, (call) =>
     Effect.gen(function* steps() {
       yield* checkSizes(files);
       yield* checkPaths([...files.map(({ path }) => path), ...deletes]);
-      let stale = deletes;
+      const next = yield* written(files.filter(({ path }) => path !== RECORD_PATH));
+      let stale: readonly string[] = deletes;
+      /** The commit the files were compared at. */
+      let head: string | null = null;
 
       if (isNew) {
         yield* call("create_app", { slug, template: "app", wait: false }, Schema.Unknown);
       } else {
-        const site = yield* call("read_files", { app: slug, list: "pages" }, Listing);
+        const site = yield* inspect(call, slug, next);
+        const plan = planPublish(site.current, site.record, next);
+        const lost = [...plan.changed, ...plan.occupied];
 
-        const published = site.files.map(({ path }) => path);
-
-        if (!published.includes(MARKER)) {
-          return yield* new OuterError({
-            message: `"${slug}" is an app you made another way. Publishing would replace its pages, so pick another address.`,
-            status: 409,
-          });
+        if (lost.length > 0 && !replace) {
+          return yield* changedFiles(slug, lost);
         }
 
-        // Part of a listing would leave removed pages live.
-        if (site.truncated === true) {
-          return yield* new OuterError({
-            message: `"${slug}" holds too many files to update from here. Pick another address.`,
-            status: 409,
-          });
-        }
-
-        const kept = new Set(files.map(({ path }) => path));
-        stale = published.filter((path) => PUBLISHED.test(path) && !kept.has(path));
+        stale = [...plan.stale, ...plan.occupied];
+        ({ head } = site);
       }
 
-      yield* call(
-        "commit",
-        {
-          app: slug,
-          deletes: stale,
-          message: "Publish from Studio",
-          wait: false,
-          writes: files,
-        },
-        Schema.Unknown,
-      );
+      const commit = {
+        app: slug,
+        deletes: stale,
+        message: "Publish from Studio",
+        wait: false,
+        writes: [
+          ...files.filter(({ path }) => path !== RECORD_PATH),
+          { content: formatRecord(next), path: RECORD_PATH },
+        ],
+      };
+
+      // A commit made since the files were read is refused, not overwritten.
+      yield* call("commit", head === null ? commit : { ...commit, base: head }, Schema.Unknown);
 
       return null;
     }),

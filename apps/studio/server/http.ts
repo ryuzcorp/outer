@@ -8,6 +8,8 @@ import { studioOrigin } from "./origin.ts";
 
 /** A failure the user can read, and the status its route answers with. */
 export class OuterError extends Data.TaggedError("OuterError")<{
+  /** Set when the editor can offer a way past the refusal. */
+  readonly code?: "changed";
   readonly message: string;
   readonly status: number;
 }> {}
@@ -51,8 +53,8 @@ export const answerFailure = (
   route: Effect.Effect<Response, OuterError>,
 ): Effect.Effect<Response> =>
   route.pipe(
-    Effect.catchTag("OuterError", ({ message, status }) =>
-      Effect.succeed(Response.json({ error: message }, { status })),
+    Effect.catchTag("OuterError", ({ code, message, status }) =>
+      Effect.succeed(Response.json({ code, error: message }, { status })),
     ),
   );
 

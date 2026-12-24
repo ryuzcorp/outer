@@ -13,11 +13,14 @@ export interface Action {
 }
 
 export const JobFooter = ({
+  confirm,
   job,
   onCancel,
   primary,
   secondary,
 }: {
+  /** Shown apart from the others: it gives up something. */
+  readonly confirm?: Action | null;
   readonly job: JobState;
   /** Leave out when the work cannot be taken back once sent. */
   readonly onCancel?: () => void;
@@ -58,6 +61,15 @@ export const JobFooter = ({
           </a>
         ) : null}
       </p>
+      {confirm === undefined || confirm === null ? null : (
+        <button
+          class={button({ size: "sm", variant: "destructive" })}
+          onclick={() => confirm.onStart()}
+          type="button"
+        >
+          {confirm.label}
+        </button>
+      )}
       <div {...stylex.attrs(styles.actions)}>
         {working && onCancel !== undefined ? (
           <button

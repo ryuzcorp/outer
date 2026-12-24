@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server } from "node:http";
 import { text } from "node:stream/consumers";
@@ -16,12 +17,17 @@ import { writeCookie } from "../server/session.ts";
 const EDITOR = "https://editor.test";
 
 interface Commit {
+  readonly base?: string;
   readonly deletes: readonly string[];
-  readonly writes: readonly { readonly path: string }[];
+  readonly writes: readonly {
+    readonly base64?: string;
+    readonly content?: string;
+    readonly path: string;
+  }[];
 }
 
 /** What an app holds right after Outer creates it from its template. */
-const TEMPLATE = [
+const TEMPLATE_PATHS = [
   "pages/_brand.ts",
   "pages/app.css",
   "pages/index.server.ts",
@@ -30,9 +36,44 @@ const TEMPLATE = [
   "pages/settings.tsx",
 ];
 
+const template = (): Map<string, Buffer> =>
+  new Map(TEMPLATE_PATHS.map((path) => [path, Buffer.from(`// template ${path}\n`)]));
+
+const gitBlob = (bytes: Buffer): string =>
+  createHash("sha1")
+    .update(`blob ${String(bytes.length)}\0`)
+    .update(bytes)
+    .digest("hex");
+
+/** One file as `read_files` answers it: numbered text, or why there is none. */
+const readAnswer = (app: ReadonlyMap<string, Buffer>, path: string) => {
+  const bytes = app.get(path);
+
+  if (bytes === undefined) {
+    return { code: "not_found", error: `${path} not found`, path };
+  }
+
+  if (bytes.includes(0)) {
+    return {
+      code: "invalid_argument",
+      error: `${path} is binary (${String(bytes.length)} bytes)`,
+      path,
+    };
+  }
+
+  const numbered = bytes
+    .toString("utf-8")
+    .replace(/\n$/u, "")
+    .split("\n")
+    .map((line, index) => `${String(index + 1)}│ ${line}`)
+    .join("\n");
+
+  return { blob: gitBlob(bytes), path, text: numbered };
+};
+
 interface Recorded {
-  /** The files each app holds, by address. */
-  readonly apps: Map<string, Set<string>>;
+  /** The files each app holds, by app name. */
+  readonly apps: Map<string, Map<string, Buffer>>;
   /** Token requests, by grant. */
   readonly grants: string[];
   readonly commits: Commit[];
@@ -45,7 +86,14 @@ let outerAddress: string;
 let recorded: Recorded;
 
 /** Answers in the shapes of Outer's own MCP tools. */
-const answerTool = (name: string, args: Commit & { app: string; slug: string }) => {
+type ToolArgs = Commit & {
+  readonly app: string;
+  /** Set on `read_files` calls that read rather than list. */
+  readonly files?: readonly { readonly path: string }[];
+  readonly slug: string;
+};
+
+const answerTool = (name: string, args: ToolArgs) => {
   switch (name) {
     case "whoami": {
       return { email: "me@example.com" };
@@ -57,28 +105,44 @@ const answerTool = (name: string, args: Commit & { app: string; slug: string }) 
 
     case "create_app": {
       recorded.created.push(args.slug);
-      recorded.apps.set(args.slug, new Set(TEMPLATE));
+      recorded.apps.set(args.slug, template());
 
       return { app: { slug: args.slug }, deploy: { status: "building" } };
     }
 
     case "read_files": {
-      return {
-        files: [...(recorded.apps.get(args.app) ?? TEMPLATE)].map((path) => ({ path })),
-        truncated: false,
-      };
+      // Outer takes at most this many in one call.
+      if ((args.files?.length ?? 0) > 20) {
+        throw new Error("files holds 1-20 entries");
+      }
+
+      const app = recorded.apps.get(args.app) ?? template();
+
+      return args.files === undefined
+        ? {
+            files: [...app].map(([path, bytes]) => ({ path, size: bytes.length })),
+            sha: "head",
+            truncated: false,
+          }
+        : {
+            files: args.files.map(({ path }) => readAnswer(app, path)),
+            truncated: false,
+          };
     }
 
     case "commit": {
       recorded.commits.push(args);
-      const app = recorded.apps.get(args.app) ?? new Set();
+      const app = recorded.apps.get(args.app) ?? new Map<string, Buffer>();
 
       for (const path of args.deletes) {
         app.delete(path);
       }
 
-      for (const { path } of args.writes) {
-        app.add(path);
+      for (const { base64, content, path } of args.writes) {
+        app.set(
+          path,
+          base64 === undefined ? Buffer.from(content ?? "") : Buffer.from(base64, "base64"),
+        );
       }
 
       return { deploy: { status: "building" } };
@@ -316,6 +380,7 @@ const publishLaunch = async (
   isNew: boolean,
   cookie = signedIn(),
   addresses: readonly string[] = ["/"],
+  replace = false,
 ) => {
   const example = await readExample("launch");
 
@@ -347,7 +412,7 @@ const publishLaunch = async (
 
   const context = contextFor("/outer/publish", cookie);
 
-  return respond(publish(context, { deletes, files: written, isNew, slug }));
+  return respond(publish(context, { deletes, files: written, isNew, replace, slug }));
 };
 
 test("a new website creates the app and commits every file where it belongs", async () => {
@@ -374,31 +439,141 @@ test("a new website creates the app and commits every file where it belongs", as
   });
 });
 
-test("publishing again updates the same app and takes removed pages down", async () => {
-  await publishLaunch("fresh", true, signedIn(), ["/", "/pricing", "/blog/post"]);
-  const response = await publishLaunch("fresh", false);
-  const files = [...(recorded.apps.get("fresh") ?? [])];
+const PAGES = ["/", "/pricing", "/blog/post"];
+
+const appFiles = (slug: string): Map<string, Buffer> => recorded.apps.get(slug) ?? new Map();
+
+/** Publish the three pages to a new app, as the editor does the first time. */
+const published = async (): Promise<Map<string, Buffer>> => {
+  await publishLaunch("fresh", true, signedIn(), PAGES);
+
+  return appFiles("fresh");
+};
+
+const again = (addresses: readonly string[], replace = false) =>
+  publishLaunch("fresh", false, signedIn(), addresses, replace);
+
+test("publishing the same site again needs no answer and removes nothing", async () => {
+  const app = await published();
+  const before = [...app.keys()].toSorted();
+  const response = await again(PAGES);
 
   expect(response.status).toBe(200);
   expect(recorded.created).toEqual(["fresh"]);
-  expect(files.filter((path) => /pricing|blog/u.test(path))).toEqual([]);
-  // The template's own files are not the site's to remove.
-  expect(files).toEqual(expect.arrayContaining(["pages/_brand.ts", "pages/app.css"]));
+  expect(recorded.commits.at(-1)).toMatchObject({ base: "head", deletes: [] });
+  expect([...app.keys()].toSorted()).toEqual(before);
+});
+
+test("a page removed from the canvas is taken down, and nothing else", async () => {
+  const app = await published();
+  app.set("pages/about.tsx", Buffer.from("export default () => <p>mine</p>;\n"));
+  const response = await again(["/"]);
+
+  expect(response.status).toBe(200);
+  expect([...app.keys()].filter((path) => /pricing|blog/u.test(path))).toEqual([]);
+  // Neither the template's files nor a page added by hand are the site's.
+  expect([...app.keys()]).toEqual(
+    expect.arrayContaining(["pages/_brand.ts", "pages/app.css", "pages/about.tsx"]),
+  );
+});
+
+test("a published file changed by hand is kept until the user agrees", async () => {
+  const app = await published();
+  const mine = Buffer.from("// edited by hand\n");
+  app.set("pages/layout.tsx", mine);
+  // Edited, and no longer part of the site: deleting it would lose the edit too.
+  app.set("pages/pricing/index.tsx", mine);
+  const commits = recorded.commits.length;
+  const refused = await again(["/", "/blog/post"]);
+
+  expect(refused.status).toBe(409);
+  const answerBody = await refused.json();
+  expect(answerBody).toMatchObject({
+    code: "changed",
+    error: expect.stringContaining('"fresh" was changed outside Studio.'),
+  });
+  expect(answerBody).toMatchObject({ error: expect.stringContaining("pages/layout.tsx") });
+  expect(answerBody).toMatchObject({
+    error: expect.stringContaining("pages/pricing/index.tsx"),
+  });
+  expect(recorded.commits).toHaveLength(commits);
+
+  const replaced = await again(["/", "/blog/post"], true);
+
+  expect(replaced.status).toBe(200);
+  expect(app.get("pages/layout.tsx")).not.toEqual(mine);
+  expect(app.has("pages/pricing/index.tsx")).toBe(false);
+});
+
+test("a page made by hand at an address the site wants is asked about first", async () => {
+  await publishLaunch("fresh", true);
+  const app = appFiles("fresh");
+  app.set("pages/pricing.tsx", Buffer.from("export default () => <p>mine</p>;\n"));
+  const refused = await again(["/", "/pricing"]);
+
+  expect(await refused.json()).toMatchObject({
+    code: "changed",
+    error: expect.stringContaining("pages/pricing.tsx"),
+  });
+
+  await again(["/", "/pricing"], true);
+
+  expect(app.has("pages/pricing.tsx")).toBe(false);
+  expect(app.has("pages/pricing/index.tsx")).toBe(true);
+});
+
+test("an edit that keeps the size is found in a site of many files", async () => {
+  const addresses = ["/", ...Array.from({ length: 24 }, (_, index) => `/p${String(index)}`)];
+  await publishLaunch("fresh", true, signedIn(), addresses);
+  const app = appFiles("fresh");
+  const last = "pages/p23/index.tsx";
+  const size = app.get(last)?.length ?? 0;
+  app.set(last, Buffer.from("/".repeat(size)));
+
+  const refused = await again(addresses);
+
+  expect(await refused.json()).toMatchObject({ error: expect.stringContaining(last) });
+});
+
+test("the refusal names five files and counts the rest", async () => {
+  const addresses = ["/", "/a", "/b", "/c"];
+  await publishLaunch("fresh", true, signedIn(), addresses);
+  const app = appFiles("fresh");
+
+  for (const path of app.keys()) {
+    if (path.endsWith("index.tsx")) {
+      app.set(path, Buffer.from("// mine\n"));
+    }
+  }
+
+  app.set("pages/layout.tsx", Buffer.from("// mine\n"));
+  app.set("pages/style.css", Buffer.from("/* mine */\n"));
+
+  const refused = await again(addresses);
+
+  expect(await refused.json()).toMatchObject({
+    error: expect.stringMatching(/Publishing would replace (?:[^,]+, ){4}\S+ and 1 more\.$/u),
+  });
 });
 
 test("publish decodes slugs and payloads within bounds", () => {
   const decode = Schema.decodeUnknownSync(PublishRequest);
 
-  expect(() => decode({ deletes: [], files: [], isNew: true, slug: "ok" })).not.toThrow();
+  expect(() =>
+    decode({ deletes: [], files: [], isNew: true, replace: false, slug: "ok" }),
+  ).not.toThrow();
 
   // A slug past 64 characters refuses at decode, before any app is touched.
-  expect(() => decode({ deletes: [], files: [], isNew: true, slug: "s".repeat(100) })).toThrow();
+  expect(() =>
+    decode({ deletes: [], files: [], isNew: true, replace: false, slug: "s".repeat(100) }),
+  ).toThrow();
 
   expect(() =>
     decode({
       deletes: [],
       files: [{ content: "x".repeat(300_000), path: "pages/a.tsx" }],
       isNew: true,
+      replace: false,
       slug: "ok",
     }),
   ).toThrow();
@@ -412,6 +587,7 @@ test("publish refuses paths the document would never hold", async () => {
       deletes: [],
       files: [{ content: "evil", path: "pages/_site/a\\b.tsx" }],
       isNew: true,
+      replace: false,
       slug: "hostile",
     }),
   );
@@ -422,7 +598,7 @@ test("publish refuses paths the document would never hold", async () => {
 });
 
 test("an app made another way is never overwritten", async () => {
-  recorded.apps.set("foreign", new Set(TEMPLATE));
+  recorded.apps.set("foreign", template());
   const response = await publishLaunch("foreign", false);
 
   expect(response.status).toBe(409);
@@ -460,6 +636,7 @@ test("a file Outer would refuse is caught before the app is created", async () =
       deletes: [],
       files: [{ content: "x".repeat(300_000), path: "pages/_site/big.tsx" }],
       isNew: true,
+      replace: false,
       slug: "fresh",
     }),
   );

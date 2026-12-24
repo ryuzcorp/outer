@@ -693,6 +693,7 @@ test("two pages with one address are refused, naming both", async () => {
 interface Publish {
   readonly slug: string;
   readonly isNew: boolean;
+  readonly replace: boolean;
   readonly files: readonly { readonly path: string }[];
 }
 
@@ -734,8 +735,22 @@ const fakeOuterRoutes = async (published: Publish[]): Promise<void> => {
 
       case "/outer/publish": {
         // SAFETY: the editor sends this app's own publish request.
-        published.push(route.request().postDataJSON() as Publish);
-        await route.fulfill({ json: null });
+        const sent = route.request().postDataJSON() as Publish;
+        published.push(sent);
+
+        // "mine" holds hand-made work.
+        await route.fulfill(
+          sent.slug === "mine" && !sent.replace
+            ? {
+                json: {
+                  code: "changed",
+                  error:
+                    '"mine" was changed outside Studio. Publishing would replace pages/layout.tsx.',
+                },
+                status: 409,
+              }
+            : { json: null },
+        );
 
         break;
       }
@@ -782,6 +797,34 @@ test("publishing connects, makes an app, and the next publish updates it", async
     ["northwind", false],
   ]);
   expect(published[0]?.files.map((file) => file.path)).toContain("pages/blog/ferry/index.tsx");
+  await page.context().unrouteAll();
+}, 90_000);
+
+test("changes made outside Studio are replaced only by their own button", async () => {
+  const published: Publish[] = [];
+  await fakeOuterRoutes(published);
+  await fresh();
+  await page.evaluate(() => window.localStorage.clear());
+  await openWebsite();
+  await page.getByRole("button", { exact: true, name: "Connect Outer" }).click();
+  const target = page.locator("select[name=app]");
+  await target.selectOption("mine");
+  const publishButton = page.getByRole("button", { exact: true, name: "Publish" });
+  const replace = page.getByRole("button", { exact: true, name: "Replace my changes in mine" });
+
+  await publishButton.click();
+  await page.getByText("Publishing would replace pages/layout.tsx.").waitFor();
+  await replace.waitFor();
+  // The question belongs to that app.
+  await target.selectOption("");
+  expect(await replace.count()).toBe(0);
+  await target.selectOption("mine");
+  await publishButton.click();
+  await replace.click();
+  await page.getByRole("link", { name: "https://mine.outer.now" }).waitFor();
+
+  expect(published.map((sent) => sent.replace)).toEqual([false, false, true]);
+  expect(await replace.count()).toBe(0);
   await page.context().unrouteAll();
 }, 90_000);
 

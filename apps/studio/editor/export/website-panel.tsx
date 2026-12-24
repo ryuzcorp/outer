@@ -84,6 +84,8 @@ export const WebsitePanel = ({
   /** The chosen app; empty makes a new one. */
   const target = atom("");
   const address = atom<string | null>(null);
+  /** The app whose outside changes the last publish refused to replace. */
+  const changed = atom<string | null>(null);
 
   const heard = (account: OuterAccount | null): void => {
     if (account === null) {
@@ -141,41 +143,53 @@ export const WebsitePanel = ({
     });
   };
 
-  const send = (account: OuterAccount): void => {
+  const send = (account: OuterAccount, replace = false): void => {
     const isNew = target() === "";
+    changed.set(null);
 
     void job.run(async ({ signal, status }) => {
       status("Preparing the website…");
 
-      const url = await sentences(() =>
-        publish({
-          artboards,
-          files,
-          isNew,
-          onPhase: (phase) => {
-            if (phase === "sending") {
-              status("Sending it to Outer…");
+      const request = publish({
+        artboards,
+        files,
+        isNew,
+        onPhase: (phase) => {
+          if (phase === "sending") {
+            status("Sending it to Outer…");
 
-              return;
-            }
+            return;
+          }
 
-            // The app holds the site now: the next publish updates it.
-            remember(slug);
+          // The app holds the site now: the next publish updates it.
+          remember(slug);
 
-            if (isNew) {
-              outer.set({
-                account: { ...account, apps: [...account.apps, { slug, url: "" }] },
-                state: "in",
-              });
-              target.set(slug);
-            }
+          if (isNew) {
+            outer.set({
+              account: { ...account, apps: [...account.apps, { slug, url: "" }] },
+              state: "in",
+            });
+            target.set(slug);
+          }
 
-            status("Outer is building the site…");
-          },
-          signal,
-          slug,
-        }),
-      );
+          status("Outer is building the site…");
+        },
+        replace,
+        signal,
+        slug,
+      });
+
+      const url = await sentences(async () => {
+        try {
+          return await request;
+        } catch (error) {
+          if (error instanceof OuterRefusalError && error.changed) {
+            changed.set(slug);
+          }
+
+          throw error;
+        }
+      });
 
       return { link: url, message: "Published: " };
     });
@@ -275,7 +289,19 @@ export const WebsitePanel = ({
           </p>
         </>
       ) : null}
-      <JobFooter job={job.state()} primary={primary} secondary={secondary} />
+      <JobFooter
+        confirm={
+          connection.state === "in" && changed() === slug
+            ? {
+                label: `Replace my changes in ${slug}`,
+                onStart: () => send(connection.account, true),
+              }
+            : null
+        }
+        job={job.state()}
+        primary={primary}
+        secondary={secondary}
+      />
     </div>
   );
 };
