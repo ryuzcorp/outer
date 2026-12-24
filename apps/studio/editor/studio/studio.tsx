@@ -1992,6 +1992,7 @@ export const Studio = () => {
             key="export"
             artboards={state.manifest.artboards}
             build={box().project}
+            files={state.shown}
             selected={selectedId()}
             time={timeOf}
           />

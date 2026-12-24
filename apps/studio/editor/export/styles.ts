@@ -23,6 +23,7 @@ export const styles = stylex.create({
   head: { alignItems: "center", display: "flex", justifyContent: "space-between" },
   note: { color: colors.mutedForeground, margin: 0 },
   panel: { display: "flex", flexDirection: "column", gap: 10 },
+  progress: { accentColor: colors.primary, height: 6, width: "100%" },
   preview: {
     alignItems: "center",
     backgroundColor: colors.muted,

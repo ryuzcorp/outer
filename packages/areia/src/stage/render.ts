@@ -106,6 +106,11 @@ const settle = (target: EventTarget, name: string, message: string): Promise<und
 
 /** Hold `video` on the picture it shows at `ms` of the timeline. */
 export const syncVideo = async (video: HTMLVideoElement, ms: number): Promise<void> => {
+  // Nothing to show, and nothing that would ever load.
+  if (!video.hasAttribute("src") && video.querySelector("source") === null) {
+    return;
+  }
+
   video.muted = true;
   video.pause();
 

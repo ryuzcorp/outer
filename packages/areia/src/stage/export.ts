@@ -19,7 +19,7 @@ export interface VideoFrames {
   readonly bitrate: number;
   readonly tracks: readonly AudioTrack[];
   /** The bytes of one track's source; the caller decides what it may read. */
-  readonly sound: (src: string) => Promise<ArrayBuffer>;
+  readonly sound: (src: string) => ArrayBuffer | Promise<ArrayBuffer>;
   /** The picture at `ms`. A pixel larger than the video is cut off. */
   readonly draw: (ms: number) => Promise<ImageBitmap>;
   readonly onFrame?: (done: number, total: number) => void;

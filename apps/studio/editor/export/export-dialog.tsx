@@ -1,27 +1,30 @@
 /**
- * Export: the header button and its dialog. Pictures act on the selected
- * artboard, drawn in a sandboxed frame of their own.
+ * Export: the header button and its dialog. Picture and video act on the
+ * selected artboard, drawn in sandboxed frames of their own.
  */
 
 import * as stylex from "@stylexjs/stylex";
 import type { CompiledProject } from "areia/compiler";
+import type { ProjectFiles } from "areia/project";
 import type { Artboard } from "areia/stage";
 import { Dialog, DialogBackdrop, DialogContent, DialogTitle } from "@ilha/ui-sdk/dialog";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ilha/ui-sdk/tabs";
 import { button } from "coatx/button";
 import { dialogBackdrop, dialogContent, dialogTitle } from "coatx/dialog";
-import { atom, watch } from "ilha";
+import { tabsList, tabsTab } from "coatx/tabs";
+import { atom } from "ilha";
 import { Download, X } from "lucide";
 
 import { Icon } from "../icon.tsx";
-import { download, fileName } from "./files.ts";
-import { ExportError, stopWhenHidden } from "./frame.ts";
-import type { ExportSource } from "./frame.ts";
-import { renderPicture } from "./picture.ts";
+import { PicturePanel } from "./picture-panel.tsx";
 import { styles } from "./styles.ts";
+import { VideoPanel } from "./video-panel.tsx";
 
 export interface ExportButtonProps {
   readonly artboards: readonly Artboard[];
   readonly selected: string | null;
+  /** The files the canvas shows. */
+  readonly files: ProjectFiles;
   /** The newest build the canvas shows. */
   readonly build: {
     readonly current: {
@@ -33,204 +36,18 @@ export interface ExportButtonProps {
   readonly time: (id: string) => number;
 }
 
-type Job =
-  | { readonly state: "idle" }
-  | { readonly state: "working" }
-  | { readonly state: "done"; readonly message: string }
-  | { readonly state: "failed"; readonly message: string };
+type Tab = "picture" | "video";
 
-const FAILED = "The export failed. Try again.";
+const TABS: readonly { readonly value: Tab; readonly label: string }[] = [
+  { label: "Picture", value: "picture" },
+  { label: "Video", value: "video" },
+];
 
-/** How large the preview box is, in CSS pixels. */
-const PREVIEW = { height: 220, width: 420 };
-
-/** What can still be stopped: the newest preview and the running export. */
-interface Running {
-  preview: AbortController | null;
-  save: AbortController | null;
-}
-
-interface Preview {
-  readonly url: string | null;
-  readonly error: string | null;
-}
-
-const PicturePanel = ({
-  board,
-  source,
-  time,
-}: {
-  readonly board: Artboard;
-  readonly source: ExportSource;
-  readonly time: number;
-}) => {
-  const scale = atom(2);
-  const full = atom(false);
-  const transparent = atom(false);
-  const job = atom<Job>({ state: "idle" });
-  const preview = atom<Preview>({ error: null, url: null }, { snapshot: false });
-
-  const running = atom.lazy((): Running => ({ preview: null, save: null }), { snapshot: false });
-
-  // A timeline artboard shows its current moment; anything else, all of it
-  // after its entrance.
-  const ms = board.duration === undefined ? null : time;
-
-  const show = async (): Promise<void> => {
-    running().preview?.abort();
-    const controller = new AbortController();
-    running().preview = controller;
-    const unwatch = stopWhenHidden(controller);
-
-    const width = Math.max(1, board.width);
-    const height = Math.max(1, board.height);
-    const shrink = Math.min(1, PREVIEW.width / width, PREVIEW.height / height);
-
-    try {
-      const blob = await renderPicture(source, {
-        full: full(),
-        ms,
-        // Twice the box, so it stays sharp on dense screens.
-        scale: Math.max(0.01, Math.min(4, shrink * 2)),
-        signal: controller.signal,
-        transparent: transparent(),
-      });
-
-      if (running().preview === controller) {
-        const url = URL.createObjectURL(blob);
-        URL.revokeObjectURL(preview().url ?? "");
-        preview.set({ error: null, url });
-      }
-    } catch (error) {
-      if (running().preview === controller) {
-        preview.set({ error: error instanceof ExportError ? error.message : FAILED, url: null });
-      }
-    } finally {
-      unwatch();
-    }
-  };
-
-  const save = async (): Promise<void> => {
-    const controller = new AbortController();
-    running().save = controller;
-    const unwatch = stopWhenHidden(controller);
-    const size = scale();
-    const name = fileName(board.name, "png", size === 1 ? "" : `@${String(size)}x`);
-    job.set({ state: "working" });
-
-    try {
-      const blob = await renderPicture(source, {
-        full: full(),
-        ms,
-        scale: size,
-        signal: controller.signal,
-        transparent: transparent(),
-      });
-
-      download(blob, name);
-      job.set({ message: `Saved ${name}.`, state: "done" });
-    } catch (error) {
-      job.set({ message: error instanceof ExportError ? error.message : FAILED, state: "failed" });
-    } finally {
-      unwatch();
-    }
-  };
-
-  watch.once(() => {
-    void show();
-
-    return () => {
-      running().preview?.abort();
-      running().preview = null;
-      running().save?.abort();
-      URL.revokeObjectURL(preview().url ?? "");
-    };
-  });
-
-  const current = job();
-  const shown = preview();
-  const pixels = `${String(Math.round(board.width * scale()))} × ${String(Math.round(board.height * scale()))} px`;
-
-  return (
-    <div {...stylex.attrs(styles.panel)} data-export-picture="">
-      <div {...stylex.attrs(styles.preview, transparent() && styles.checkered)}>
-        {shown.url === null ? (
-          <p {...stylex.attrs(styles.note)} role="status">
-            {shown.error ?? "Drawing a preview…"}
-          </p>
-        ) : (
-          <img alt={`Preview of ${board.name}`} src={shown.url} {...stylex.attrs(styles.shot)} />
-        )}
-      </div>
-      <p {...stylex.attrs(styles.note)}>
-        {board.name}
-        {ms === null ? "" : ` at ${(ms / 1000).toFixed(2)} s`}
-        {full() ? `, ${String(Math.round(board.width * scale()))} px wide` : `, ${pixels}`}
-      </p>
-      <label {...stylex.attrs(styles.field)}>
-        Size
-        <select
-          {...stylex.attrs(styles.select)}
-          name="scale"
-          onchange={(event) => scale.set(Number(event.currentTarget.value))}
-          value={String(scale())}
-        >
-          <option value="1">1x</option>
-          <option value="2">2x</option>
-          <option value="3">3x</option>
-        </select>
-      </label>
-      {board.duration === undefined ? (
-        <label {...stylex.attrs(styles.check)}>
-          <input
-            checked={full()}
-            name="full"
-            onchange={(event) => {
-              full.set(event.currentTarget.checked);
-              void show();
-            }}
-            type="checkbox"
-          />
-          Whole page, as tall as its content
-        </label>
-      ) : null}
-      <label {...stylex.attrs(styles.check)}>
-        <input
-          checked={transparent()}
-          name="transparent"
-          onchange={(event) => {
-            transparent.set(event.currentTarget.checked);
-            void show();
-          }}
-          type="checkbox"
-        />
-        Transparent background
-      </label>
-      <p
-        {...stylex.attrs(styles.status, current.state === "failed" && styles.failed)}
-        data-export-status={current.state}
-        role="status"
-      >
-        {current.state === "done" || current.state === "failed" ? current.message : ""}
-      </p>
-      <div {...stylex.attrs(styles.actions)}>
-        <button
-          class={button({ disabled: current.state === "working", size: "sm" })}
-          disabled={current.state === "working"}
-          onclick={() => {
-            void save();
-          }}
-          type="button"
-        >
-          {current.state === "working" ? "Drawing…" : "Download PNG"}
-        </button>
-      </div>
-    </div>
-  );
-};
-
-/** The dialog's body: what the selected artboard can become. */
-const ExportBody = ({ artboards, build, selected, time }: ExportButtonProps) => {
+/** The dialog's body: what the project can become. */
+const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonProps) => {
+  const tab = atom<Tab>("picture");
+  // Another tab would drop the panel that is exporting, so they wait.
+  const busy = atom(false);
   const board = artboards.find((entry) => entry.id === selected) ?? null;
   const { assets, compiled } = build.current;
 
@@ -238,13 +55,49 @@ const ExportBody = ({ artboards, build, selected, time }: ExportButtonProps) => 
     return <p {...stylex.attrs(styles.note)}>Select an artboard to export it.</p>;
   }
 
+  const source = { artboard: board, assets, compiled };
+  const current = tab();
+
   return (
-    <PicturePanel
-      key={`picture:${board.id}`}
-      board={board}
-      source={{ artboard: board, assets, compiled }}
-      time={time(board.id)}
-    />
+    <Tabs
+      onValueChange={(value) => tab.set(value ?? "picture")}
+      value={current}
+      {...stylex.attrs(styles.panel)}
+    >
+      <TabsList class={tabsList({ variant: "line" })}>
+        {TABS.map(({ label, value }) => (
+          <TabsTab
+            key={value}
+            class={tabsTab({ selected: current === value, variant: "line" })}
+            disabled={busy() && current !== value}
+            value={value}
+          >
+            {label}
+          </TabsTab>
+        ))}
+      </TabsList>
+      <TabsPanel value="picture">
+        {current === "picture" ? (
+          <PicturePanel
+            key={`picture:${board.id}`}
+            onBusy={(value) => busy.set(value)}
+            source={source}
+            time={time(board.id)}
+          />
+        ) : null}
+      </TabsPanel>
+      <TabsPanel value="video">
+        {current === "video" ? (
+          <VideoPanel
+            key={`video:${board.id}`}
+            files={files}
+            onBusy={(value) => busy.set(value)}
+            source={source}
+            time={time(board.id)}
+          />
+        ) : null}
+      </TabsPanel>
+    </Tabs>
   );
 };
 

@@ -377,3 +377,268 @@ test("project code drawn for export reaches neither the editor nor the network",
   await page.keyboard.press("Escape");
   await page.locator("[data-export-frame]").waitFor({ state: "detached" });
 }, 90_000);
+
+interface Probe {
+  readonly format: { readonly duration: string };
+  readonly streams: readonly {
+    readonly codec_name: string;
+    readonly codec_type: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly r_frame_rate: string;
+    readonly nb_read_frames?: string;
+  }[];
+}
+
+const probe = async (file: string): Promise<Probe> => {
+  const { stdout } = await run("ffprobe", [
+    "-v",
+    "error",
+    "-count_frames",
+    "-show_streams",
+    "-show_format",
+    "-of",
+    "json",
+    file,
+  ]);
+
+  // SAFETY: ffprobe prints streams and format when asked for them.
+  return JSON.parse(stdout) as Probe;
+};
+
+const videoFrame = async (
+  file: string,
+  index: number,
+  width: number,
+  height: number,
+): Promise<Picture> =>
+  pictureOf(
+    await rawFrame(file, ["-vf", `select=eq(n\\,${String(index)})`, "-frames:v", "1"]),
+    width,
+    height,
+  );
+
+/** Pixels that differ by more than compression does, even along an edge. */
+const strayPixels = (video: Picture, still: Picture): number => {
+  let stray = 0;
+
+  for (let y = 0; y < video.height; y += 1) {
+    for (let x = 0; x < video.width; x += 1) {
+      const a = video.at(x, y);
+      const b = still.at(x, y);
+
+      if ([0, 1, 2].some((channel) => Math.abs((a[channel] ?? 0) - (b[channel] ?? 0)) > 96)) {
+        stray += 1;
+      }
+    }
+  }
+
+  return stray;
+};
+
+const openVideo = async (id: string): Promise<void> => {
+  await openDialog(id);
+  await page.getByRole("tab", { name: "Video" }).click();
+};
+
+/** Move the selected artboard's timeline forward by whole 30 fps frames. */
+const step = async (frames: number): Promise<void> => {
+  for (let frame = 0; frame < frames; frame += 1) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one step after another.
+    await page.getByRole("button", { name: "Next frame" }).click();
+  }
+};
+
+/** The PNG of the selected artboard at the time its timeline stands. */
+const stillNow = async (): Promise<Picture> => {
+  await page.click("[data-export]");
+  await page.locator("select[name=scale]").selectOption("1");
+  const saved = await downloadBy("Download PNG");
+  await page.keyboard.press("Escape");
+
+  return readPng(saved.file);
+};
+
+test("a video holds every frame of the timeline, each at its time", async () => {
+  await motionArtboard();
+  await openVideo("seq-countdown");
+  const saved = await downloadBy("Download MP4");
+  await page.keyboard.press("Escape");
+
+  const info = await probe(saved.file);
+  const [video] = info.streams;
+
+  expect(saved.name).toBe("Sequence countdown.mp4");
+  expect(info.streams).toHaveLength(1);
+  expect([video?.codec_name, video?.width, video?.height]).toEqual(["h264", 640, 360]);
+  expect([video?.r_frame_rate, video?.nb_read_frames]).toEqual(["30/1", "120"]);
+  expect(Number(info.format.duration)).toBeCloseTo(4, 2);
+
+  // The red square is at 100 px a second, the blue one from two seconds on.
+  for (const [index, left, late] of [
+    [0, 0, false],
+    [59, 196, false],
+    [60, 200, true],
+    [119, 396, true],
+  ] as const) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one frame at a time.
+    const picture = await videoFrame(saved.file, index, 640, 360);
+
+    expect(near(picture.at(left + 8, 50), [255, 0, 0])).toBe(true);
+    expect(near(picture.at(left + 92, 50), [255, 0, 0])).toBe(true);
+    expect(near(picture.at(left + 110, 50), [255, 255, 255])).toBe(true);
+    expect(near(picture.at(50, 250), late ? BLUE : [255, 255, 255])).toBe(true);
+  }
+
+  // And each matches a picture taken at that moment on its own.
+  let at = 0;
+
+  for (const index of [0, 60, 119]) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- the timeline only moves forward here.
+    await step(index - at);
+    at = index;
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one dialog at a time.
+    const still = await stillNow();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one frame at a time.
+    const picture = await videoFrame(saved.file, index, 640, 360);
+
+    expect(strayPixels(picture, still)).toBeLessThan(200);
+  }
+}, 180_000);
+
+test("an odd-sized artboard at 60 frames a second loses one row and column", async () => {
+  await motionArtboard();
+  expect(await resize("seq-countdown", 641, 361)).toBeNull();
+  await openVideo("seq-countdown");
+  await page.locator("select[name=frameRate]").selectOption("60");
+  const saved = await downloadBy("Download MP4");
+
+  const info = await probe(saved.file);
+  const [video] = info.streams;
+
+  expect([video?.width, video?.height]).toEqual([640, 360]);
+  expect([video?.r_frame_rate, video?.nb_read_frames]).toEqual(["60/1", "240"]);
+  const last = await videoFrame(saved.file, 239, 640, 360);
+  expect(near(last.at(450, 50), [255, 0, 0])).toBe(true);
+}, 120_000);
+
+/** A second of a 440 Hz tone, as the data URL a component may hold. */
+const tone = (): string => {
+  const rate = 8000;
+  const wav = Buffer.alloc(44 + rate * 2);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(36 + rate * 2, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(rate * 2, 40);
+
+  for (let index = 0; index < rate; index += 1) {
+    const sample = Math.sin((index * 440 * 2 * Math.PI) / rate) * 20_000;
+    wav.writeInt16LE(Math.round(sample), 44 + index * 2);
+  }
+
+  return `data:audio/wav;base64,${wav.toString("base64")}`;
+};
+
+const sounding = (src: string): string => `import { Audio } from "areia";
+
+export default function Sounding() {
+  return (
+    <div>
+      <Audio src="${src}" start={2000} />
+    </div>
+  );
+}
+`;
+
+test("a video carries the artboard's sound from its start", async () => {
+  await motionArtboard();
+  expect(await replaceFile("motion/countdown.tsx", sounding(tone()))).toBe(true);
+  await openVideo("seq-countdown");
+  const saved = await downloadBy("Download MP4");
+
+  const info = await probe(saved.file);
+  expect(info.streams.map((stream) => stream.codec_name).toSorted()).toEqual(["aac", "h264"]);
+
+  const { stdout } = await run(
+    "ffmpeg",
+    ["-v", "error", "-i", saved.file, "-vn", "-ar", "8000", "-ac", "1", "-f", "s16le", "-"],
+    { encoding: "buffer" },
+  );
+
+  const loudest = (from: number, to: number): number => {
+    let peak = 0;
+
+    for (let index = from * 8000; index < to * 8000; index += 1) {
+      peak = Math.max(peak, Math.abs(stdout.readInt16LE(index * 2)));
+    }
+
+    return peak;
+  };
+
+  expect(loudest(0.2, 1.8)).toBeLessThan(500);
+  expect(loudest(2.2, 2.8)).toBeGreaterThan(8000);
+}, 120_000);
+
+test("a sound from an address is refused, and never fetched", async () => {
+  await motionArtboard();
+  expect(await replaceFile("motion/countdown.tsx", sounding(`${listenerUrl}sound.mp3`))).toBe(true);
+  heard.length = 0;
+  await openVideo("seq-countdown");
+  await page.getByRole("button", { exact: true, name: "Download MP4" }).click();
+  const failed = page.locator("[data-export-status=failed]");
+  await failed.waitFor({ timeout: 30_000 });
+
+  expect(await failed.textContent()).toContain("will not fetch");
+  expect(heard).toEqual([]);
+}, 60_000);
+
+/** A video large enough to still be running when the test steps in. */
+const longExport = async (): Promise<void> => {
+  await motionArtboard();
+  expect(await resize("seq-countdown", 1920, 1080)).toBeNull();
+  await openVideo("seq-countdown");
+  await page.locator("select[name=frameRate]").selectOption("60");
+  await page.getByRole("button", { exact: true, name: "Download MP4" }).click();
+  await page.getByText(/^Frame \d+ of 240$/u).waitFor({ timeout: 30_000 });
+};
+
+test("cancel stops the video: the frame goes and nothing is saved", async () => {
+  let downloads = 0;
+
+  const count = (): void => {
+    downloads += 1;
+  };
+
+  page.on("download", count);
+  await longExport();
+  await page.getByRole("button", { exact: true, name: "Cancel" }).click();
+
+  await page.locator("[data-export-status=idle]").waitFor();
+  await page.locator("[data-export-frame]").waitFor({ state: "detached" });
+  // A second export runs from the start, so the first one left nothing behind.
+  await page.locator("select[name=frameRate]").selectOption("30");
+  await downloadBy("Download MP4");
+  expect(downloads).toBe(1);
+  page.off("download", count);
+}, 120_000);
+
+test("hiding the tab stops the video with the reason", async () => {
+  await longExport();
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const failed = page.locator("[data-export-status=failed]");
+  await failed.waitFor({ timeout: 10_000 });
+
+  expect(await failed.textContent()).toContain("this tab was hidden");
+  await page.locator("[data-export-frame]").waitFor({ state: "detached" });
+}, 90_000);

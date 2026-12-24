@@ -10,14 +10,7 @@ import { FRAME_CSP, acquireFrameId, frameUrl, releaseFrameId } from "../studio/a
 import { FrameHost } from "../studio/frames.ts";
 import type { RenderRequest } from "../studio/frames.ts";
 import { ArtboardShotError } from "../studio/shot-error.ts";
-
-/** A failure whose message is one sentence for the person exporting. */
-export class ExportError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "ExportError";
-  }
-}
+import { ExportError } from "./errors.ts";
 
 export interface ExportSource {
   readonly artboard: Artboard;

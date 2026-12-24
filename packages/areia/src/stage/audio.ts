@@ -40,7 +40,7 @@ export const readAudio = (root: Element): AudioTrack[] => {
   for (const found of root.querySelectorAll("[data-areia-audio]")) {
     // SAFETY: Clip and Audio render HTML elements.
     const element = found as HTMLElement;
-    const src = element.getAttribute("src") ?? "";
+    const src = element.dataset.areiaSrc ?? "";
     const start = numberAttribute(element, "data-start", src);
     const rawDuration = element.dataset.duration;
 
