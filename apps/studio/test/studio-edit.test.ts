@@ -622,8 +622,11 @@ test("resizing a padded bordered box matches the ghost at every zoom and agrees 
   const sizeRegion = page.getByRole("region", { name: "Size" });
   const widthInput = sizeRegion.locator('input[name="width"]');
   const heightInput = sizeRegion.locator('input[name="height"]');
+  const untyped = await measureSelected();
   await widthInput.fill("320");
   await widthInput.press("Tab");
+  // Typing one side leaves the other as big as it was.
+  await expect.poll(measureSelected).toEqual({ height: untyped.height, width: 320 });
   await heightInput.fill("220");
   await heightInput.press("Tab");
   await expect.poll(imgSource).toContain("width: 320");
