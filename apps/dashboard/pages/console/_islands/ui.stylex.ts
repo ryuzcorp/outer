@@ -93,7 +93,9 @@ export const ui = stylex.create({
   },
   whitespaceNowrap: { whiteSpace: "nowrap" },
   whitespacePre: { whiteSpace: "pre" },
-  whitespacePreWrap: { whiteSpace: "pre-wrap" },
+  // `anywhere`, not `break-word`: it also lets a flex item shrink, so an
+  // unbroken log word stays inside its card.
+  whitespacePreWrap: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" },
   breakWords: { overflowWrap: "break-word" },
   breakAll: { wordBreak: "break-all" },
   textLeft: { textAlign: "left" },
