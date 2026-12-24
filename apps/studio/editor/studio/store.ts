@@ -25,6 +25,8 @@ import type {
   TextEdit,
 } from "areia/live";
 import { fillSampleDoc } from "../../sample.ts";
+import { anchorAt, offsetOf } from "../selection.ts";
+import type { Anchor } from "../selection.ts";
 import { artboardsForFiles, readManifest } from "areia/live";
 import type { FileContent, ProjectFiles } from "areia/project";
 import { readElements, readTracks } from "areia/source";
@@ -88,6 +90,10 @@ export interface StudioState {
 }
 
 export interface Studio {
+  /** Hold the element starting at `start` through later edits. */
+  readonly anchor: (file: string, offset: number) => Anchor | null;
+  /** Where an anchored element starts now; null once it is gone. */
+  readonly locate: (anchor: Anchor) => number | null;
   /** Artboard ids that read any of `files`: only these reload or reshoot. */
   readonly touchedBy: (files: readonly string[]) => string[];
   /** Send text edits through the document. Never rejects. */
@@ -450,6 +456,8 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
   };
 
   return {
+    anchor: (file: string, offset: number): Anchor | null => anchorAt(current().doc, file, offset),
+    locate: (anchor: Anchor): number | null => offsetOf(current().doc, anchor),
     assets: (files: ProjectFiles): ReadonlyMap<string, string> => {
       const assets = new Map<string, string>();
 

@@ -18,7 +18,7 @@ import {
   checkProjectPath,
   checkSetOp,
   decodeUpdate,
-  diffToEdit,
+  diffToEdits,
   disconnect,
   docFingerprint,
   encodeDiff,
@@ -934,15 +934,15 @@ export class LiveProject {
       throw new LiveError("LIVE_CHANGE", problem);
     }
 
-    // The smallest change between the two texts, so a person's caret and
-    // nearby typing survive as the smallest possible disruption.
-    const edit = diffToEdit(file, current, after);
+    // The smallest changes between the two texts, so a person's selection,
+    // caret and nearby typing survive as the smallest possible disruption.
+    const edits = diffToEdits(file, current, after);
 
     const update =
-      edit === null
+      edits.length === 0
         ? encodeUpdate(new Uint8Array([0, 0]))
         : this.transact(AGENT_ORIGIN, () => {
-            applyTextEdits(this.doc, [edit], AGENT_ORIGIN);
+            applyTextEdits(this.doc, edits, AGENT_ORIGIN);
           });
 
     return {

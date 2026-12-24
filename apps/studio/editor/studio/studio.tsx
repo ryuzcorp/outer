@@ -19,6 +19,7 @@ import type {
   Shot,
   TextEdit,
 } from "areia/live";
+import { diffToEdits } from "areia/live";
 import type { ProjectFiles } from "areia/project";
 import { findText, writeStyle, writeText } from "areia/source";
 import { liveIds } from "areia/stage";
@@ -34,8 +35,8 @@ import { History, Moon, Redo2, Sun, Undo2 } from "lucide";
 
 import { ExportButton } from "../export/export-dialog.tsx";
 import { Icon } from "../icon.tsx";
-import { resolveSelection } from "../selection.ts";
-import type { Selection } from "../selection.ts";
+import { elementAt } from "../selection.ts";
+import type { Anchor, SelectedElement, Selection } from "../selection.ts";
 import { usePlayback } from "../timeline/playback.ts";
 import { showPreview } from "../timeline/preview.ts";
 import { Timeline } from "../timeline/timeline.tsx";
@@ -215,43 +216,11 @@ const styles = stylex.create({
   },
 });
 
-/** Old source to new source, as one `TextEdit`. Null when identical. */
-const diffEdit = (file: string, before: string, after: string): TextEdit | null => {
-  if (before === after) {
-    return null;
-  }
-
-  let start = 0;
-
-  while (start < before.length && before[start] === after[start]) {
-    start += 1;
-  }
-
-  let endBefore = before.length;
-  let endAfter = after.length;
-
-  while (endBefore > start && endAfter > start && before[endBefore - 1] === after[endAfter - 1]) {
-    endBefore -= 1;
-    endAfter -= 1;
-  }
-
-  return { end: endBefore, file, insert: after.slice(start, endAfter), start };
-};
-
-const splitMark = (
-  outline: readonly { file: string; elements: readonly { start: number }[] }[],
-  mark: string,
-): { file: string; index: number } | null => {
+/** A frame's `file:offset` mark, taken apart. */
+const splitMark = (mark: string) => {
   const colon = mark.lastIndexOf(":");
-  const file = mark.slice(0, colon);
-  const start = Number(mark.slice(colon + 1));
 
-  const index =
-    outline
-      .find(({ file: name }) => name === file)
-      ?.elements.findIndex((entry) => entry.start === start) ?? -1;
-
-  return Number.isNaN(start) || index === -1 ? null : { file, index };
+  return { file: mark.slice(0, colon), start: Number(mark.slice(colon + 1)) };
 };
 
 /** Which files differ between two snapshots: what an undo step touched. */
@@ -538,25 +507,46 @@ export const Studio = () => {
     syncLive();
   };
 
+  /** The selection as the sources have it now; null once its element is gone. */
+  const resolve = (at: Selection | null): SelectedElement | null => {
+    if (at === null) {
+      return null;
+    }
+
+    const start = studio.locate(at.at);
+    const source = start === null ? null : elementAt(studio.state(), at.at.file, start);
+
+    return source === null ? null : { copy: at.copy, file: at.at.file, source };
+  };
+
+  /** A selection of the element a frame named, when the sources have it. */
+  const selectionOf = (mark: string, copy: number): Selection | null => {
+    const { file, start } = splitMark(mark);
+
+    if (elementAt(studio.state(), file, start) === null) {
+      return null;
+    }
+
+    const at = studio.anchor(file, start);
+
+    return at === null ? null : { at, copy };
+  };
+
+  /**
+   * The frame's mark for an open draft, wherever its element has moved. Null
+   * when the element is gone, and the frame then hides nothing.
+   */
+  const markOfDraft = (at: Anchor): string | null => {
+    const start = studio.locate(at);
+
+    return start === null ? null : `${at.file}:${String(start)}`;
+  };
+
   /**
    * Queue the newest build on a live frame: the host loop converges on it,
    * so callers never await another caller's load to start one. Failures
    * surface through the host's `onFailed` (dead card plus header note).
    */
-  /**
-   * The frame's mark for an open draft, recomputed against the current
-   * outline: agent edits move offsets but never reorder elements, so the
-   * index still names the element after a reload. Null when the element
-   * is gone, and the frame then hides nothing.
-   */
-  const markOfDraft = (draft: { file: string; index: number }): string | null => {
-    const start = studio.state().outline.find(({ file }) => file === draft.file)?.elements[
-      draft.index
-    ]?.start;
-
-    return start === undefined ? null : `${draft.file}:${String(start)}`;
-  };
-
   const reloadHost = (id: string): void => {
     const host = box().hosts.get(id);
     const state = studio.state();
@@ -569,7 +559,7 @@ export const Studio = () => {
     // An open editor stays open across the reload: the new build hides
     // the same element again, so the typed text never doubles.
     const draft = cards().values.get(id)?.text ?? null;
-    const mark = draft ? markOfDraft(draft) : null;
+    const mark = draft ? markOfDraft(draft.at) : null;
 
     // Live cards hear failures through onFailed; the promise only lands here.
     host
@@ -962,7 +952,7 @@ export const Studio = () => {
       return;
     }
 
-    const element = resolveSelection(studio.state().outline, selection());
+    const element = resolve(selection());
 
     const next: LiveSelection =
       element === null
@@ -1017,7 +1007,7 @@ export const Studio = () => {
     try {
       const hit = await host.hitTest(x, y);
 
-      const found = hit.mark ? splitMark(studio.state().outline, hit.mark) : null;
+      const found = hit.mark ? selectionOf(hit.mark, hit.copy) : null;
 
       if (!found || !hit.mark) {
         selection.set(null);
@@ -1026,7 +1016,7 @@ export const Studio = () => {
         return;
       }
 
-      selection.set({ copy: hit.copy, file: found.file, index: found.index });
+      selection.set(found);
       sendPresence(id);
 
       const measured = await host.measure(hit.mark, hit.copy);
@@ -1054,23 +1044,12 @@ export const Studio = () => {
         return;
       }
 
-      const found = splitMark(studio.state().outline, hit.mark);
-
-      if (!found) {
-        return;
-      }
-
+      const found = selectionOf(hit.mark, hit.copy);
+      const element = resolve(found);
       const { files } = studio.state();
-
-      const element = resolveSelection(studio.state().outline, {
-        copy: hit.copy,
-        file: found.file,
-        index: found.index,
-      });
-
       const text = element && findText(files, element.file, element.source.start);
 
-      if (!text || text.locked !== undefined) {
+      if (!found || !text || text.locked !== undefined) {
         return;
       }
 
@@ -1092,17 +1071,16 @@ export const Studio = () => {
       // that never answers leaves no draft and no hiding behind.
       await host.conceal(hit.mark, hit.copy);
 
-      selection.set({ copy: hit.copy, file: found.file, index: found.index });
+      selection.set(found);
       sendPresence(id);
       studio.note("");
       editing.set(new Set([...editing(), id]));
       writeCard(cards(), id, {
         box: measured.box,
         text: {
+          at: found.at,
           box: measured.box,
           copy: hit.copy,
-          file: found.file,
-          index: found.index,
           style: measured.style,
           value: text.value,
         },
@@ -1133,11 +1111,7 @@ export const Studio = () => {
       // The reveal runs before the commit's own load: the fresh build
       // carries no concealment, so the text shows again either way.
       box().hosts.get(id)?.reveal();
-      editText(value, {
-        copy: draft.copy,
-        file: draft.file,
-        index: draft.index,
-      });
+      editText(value, { at: draft.at, copy: draft.copy });
     }
   };
 
@@ -1152,7 +1126,7 @@ export const Studio = () => {
    * one undo step reverses. */
   const editText = (value: string, at: Selection | null): void => {
     const state = studio.state();
-    const element = resolveSelection(state.outline, at);
+    const element = resolve(at);
 
     if (!element) {
       return;
@@ -1166,11 +1140,7 @@ export const Studio = () => {
       }
 
       const { file, source } = writeText(state.files, text, value);
-      const edit = diffEdit(file, String(state.files.get(file)), source);
-
-      if (edit) {
-        applyText([edit]);
-      }
+      applyText(diffToEdits(file, String(state.files.get(file)), source));
     } catch {
       // Unparseable sources cannot take an edit: the note already names
       // the breakage, and undoing the agent restores the element.
@@ -1178,7 +1148,7 @@ export const Studio = () => {
   };
 
   const editStyle = (styleId: string, property: string, value: string): void => {
-    const picked = selection();
+    const picked = resolve(selection());
     const state = studio.state();
 
     if (!picked) {
@@ -1189,12 +1159,7 @@ export const Studio = () => {
       const { file } = picked;
 
       const after = writeStyle(String(state.files.get(file)), styleId, property, value);
-
-      const edit = diffEdit(file, String(state.files.get(file)), after);
-
-      if (edit) {
-        applyText([edit]);
-      }
+      applyText(diffToEdits(file, String(state.files.get(file)), after));
     } catch {
       // Unparseable sources cannot take an edit: the note already names
       // the breakage, and undoing the agent restores the element.
@@ -1206,13 +1171,10 @@ export const Studio = () => {
     const before = String(studio.state().files.get(file));
 
     try {
-      const edit = diffEdit(file, before, write(before));
-
-      if (edit) {
-        studio.beginDrag();
-        applyText([edit]);
-        studio.beginDrag();
-      }
+      const edits = diffToEdits(file, before, write(before));
+      studio.beginDrag();
+      applyText(edits);
+      studio.beginDrag();
 
       return null;
     } catch (error) {
@@ -1831,7 +1793,7 @@ export const Studio = () => {
       revision: () => box().epoch,
       version: () => studio.version(),
       select,
-      selected: () => ({ element: selection(), id: selectedId() }),
+      selected: () => ({ element: resolve(selection()), id: selectedId() }),
       visible: () => box().visibleIds,
       setZoom: (value: number) => setZoom(value),
       shots: () =>
@@ -1926,7 +1888,7 @@ export const Studio = () => {
 
   const selected = state.manifest.artboards.find((entry) => entry.id === selectedId()) ?? null;
 
-  const picked = resolveSelection(state.outline, selection());
+  const picked = resolve(selection());
   const backed = viewOnly();
   const { undoable } = state;
   const { redoable } = state;
