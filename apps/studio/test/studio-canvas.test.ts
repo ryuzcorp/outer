@@ -1102,6 +1102,42 @@ test("text is edited in editor DOM: the frame never sees a keystroke", async () 
   ).toBe(beforeEscape);
 }, 240_000);
 
+test("shift turns the mouse wheel sideways, whichever axis the system reports", async () => {
+  await load(0);
+  await page.waitForSelector("[data-artboard]", { timeout: 60_000 });
+
+  const canvas = await page.locator("[data-canvas]").first().boundingBox();
+  const card = page.locator("[data-artboard]").first();
+
+  if (!canvas) {
+    throw new Error("the canvas has no box");
+  }
+
+  const at = async (): Promise<{ x: number; y: number }> => {
+    await page.waitForTimeout(200);
+    const box = await card.boundingBox();
+
+    return { x: Math.round(box?.x ?? 0), y: Math.round(box?.y ?? 0) };
+  };
+
+  await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2);
+
+  const start = await at();
+  await page.mouse.wheel(0, 100);
+  const down = await at();
+  expect(down).toEqual({ x: start.x, y: start.y - 100 });
+
+  await page.keyboard.down("Shift");
+  await page.mouse.wheel(0, 100);
+  const side = await at();
+  await page.mouse.wheel(100, 0);
+  const swapped = await at();
+  await page.keyboard.up("Shift");
+
+  expect(side).toEqual({ x: down.x - 100, y: down.y });
+  expect(swapped).toEqual({ x: side.x - 100, y: down.y });
+}, 120_000);
+
 test("pans render no card, one picture renders one card, selection renders two", async () => {
   await load(0);
   await page.evaluate(() => window.__studio.setZoom(1));

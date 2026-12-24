@@ -834,9 +834,14 @@ export const InfiniteCanvas = (props: CanvasProps) => {
         if (event.ctrlKey || event.metaKey) {
           zoomAt(event.clientX, event.clientY, zoom() * Math.exp(-event.deltaY / 200));
         } else {
+          // Shift turns a mouse wheel sideways. Some systems have already
+          // swapped the axes by the time the event arrives, others have not.
+          const sideways = event.shiftKey && event.deltaX === 0;
           const factor = event.deltaMode === 1 ? 16 : 1;
+          const dx = sideways ? event.deltaY : event.deltaX;
+          const dy = sideways ? 0 : event.deltaY;
           const position = untrack(() => pan());
-          actions.setPan(position.x - event.deltaX * factor, position.y - event.deltaY * factor);
+          actions.setPan(position.x - dx * factor, position.y - dy * factor);
         }
       }}
     >
