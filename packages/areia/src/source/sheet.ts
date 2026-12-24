@@ -8,6 +8,7 @@ import { createCallees, importedNames, keyOf, sliceOf, walk } from "./parse.ts";
 import {
   composeEdits,
   editsOf,
+  endsLine,
   indentOf,
   indentUnitOf,
   lineStartOf,
@@ -259,9 +260,21 @@ export const appendProperties = (
   const at = lineStartOf(source, close);
   const added: Splice = { end: at, start: at, text: lines(indent) };
 
-  return last && !/^\s*,/u.test(source.slice(last.end))
-    ? [{ end: last.end, start: last.end, text: "," }, added]
-    : [added];
+  if (!last || /^\s*,/u.test(source.slice(last.end))) {
+    return [added];
+  }
+
+  // Each new entry brings the comma before it, so two people adding at once
+  // leave one between their entries, never two.
+  if (endsLine(source, last.end)) {
+    const text = render(indent)
+      .map((entry) => `,${newline}${indent}${entry}`)
+      .join("");
+
+    return [{ end: last.end, start: last.end, text }];
+  }
+
+  return [{ end: last.end, start: last.end, text: "," }, added];
 };
 
 /** Object text without layout, to tell whether two say the same. */

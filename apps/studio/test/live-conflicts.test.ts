@@ -13,6 +13,7 @@ import {
   textOf,
 } from "areia/live";
 import { findText, removeElement, setStyles, writeText } from "areia/source";
+import type { SourceChange } from "areia/source";
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
@@ -112,8 +113,15 @@ const change = ({ client }: Person, make: (source: string) => string): void => {
   void client.submitEdits(diffToEdits(FILE, source, make(source)));
 };
 
+/** One element edit in a tab, applied as the editor applies it. */
+const edit = ({ client }: Person, make: (source: string) => SourceChange): void => {
+  const { edits } = make(client.view.get(FILE) ?? "");
+  client.beginDrag();
+  void client.submitEdits(edits.map((splice) => ({ ...splice, file: FILE })));
+};
+
 const resize = (person: Person, line: number, fontSize: number): void => {
-  change(person, (source) => setStyles(source, paragraph(source, line), { fontSize }).source);
+  edit(person, (source) => setStyles(source, paragraph(source, line), { fontSize }));
 };
 
 const reword = (person: Person, line: number, words: string): void => {
@@ -230,12 +238,9 @@ test("forty changes at once in different places all stay", async () => {
       } else if (kind === 1) {
         reword(person, line, `New words ${line}`);
       } else if (kind === 2) {
-        change(
-          person,
-          (source) => setStyles(source, paragraph(source, line), { opacity: 0.5 }).source,
-        );
+        edit(person, (source) => setStyles(source, paragraph(source, line), { opacity: 0.5 }));
       } else {
-        change(person, (source) => removeElement(source, paragraph(source, line)).source);
+        edit(person, (source) => removeElement(source, paragraph(source, line)));
       }
     }
 
@@ -268,7 +273,7 @@ test("a new paragraph in front of one someone removes at the same moment stays",
       throw new Error("two tabs");
     }
 
-    change(remover, (source) => removeElement(source, paragraph(source, 2)).source);
+    edit(remover, (source) => removeElement(source, paragraph(source, 2)));
     change(writer, (source) => {
       const at = paragraph(source, 2);
 
@@ -297,7 +302,7 @@ test("two tabs undoing the same removal at once bring it back once", async () =>
     }
 
     for (const person of people) {
-      change(person, (view) => removeElement(view, view.indexOf("<p>Plain")).source);
+      edit(person, (view) => removeElement(view, view.indexOf("<p>Plain")));
     }
 
     expect(await agreed(sim, people)).not.toContain("Plain");
@@ -310,6 +315,110 @@ test("two tabs undoing the same removal at once bring it back once", async () =>
     expect(first.notes).toEqual([]);
     expect(second.notes).toEqual([NOTE]);
   });
+});
+
+/** A sheet written without a trailing comma, and elements styled three ways. */
+const LOOSE = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  own: {
+    fontSize: 10
+  },
+  lead: {
+    fontSize: 20
+  }
+});
+
+const { lead } = styles;
+
+export default function Page() {
+  return (
+    <div>
+      <p {...stylex.attrs(styles.own)}>Own</p>
+      <p {...stylex.attrs(lead)}>Shared</p>
+      <br />
+      <hr />
+    </div>
+  );
+}
+`;
+
+/** Each tab styles one element at the same moment, with names of its own. */
+const styleAtOnce = async (
+  writes: readonly (readonly [string, Readonly<Record<string, string | number>>])[],
+  check: (source: string, notes: readonly (readonly string[])[]) => void,
+): Promise<void> => {
+  await together(LOOSE, writes.length, async (sim, people) => {
+    for (const [index, [opening, values]] of writes.entries()) {
+      const person = people[index];
+
+      if (!person) {
+        throw new Error("a tab for every write");
+      }
+
+      edit(person, (source) =>
+        setStyles(source, source.indexOf(opening), values, { tag: `c${index}` }),
+      );
+    }
+
+    check(
+      await agreed(sim, people),
+      people.map(({ notes }) => notes),
+    );
+  });
+};
+
+test.each([
+  ["<br", { height: 11 }, { height: 22 }],
+  ["<p {...stylex.attrs(styles.own)}", { color: "#110000" }, { color: "#000022" }],
+  ["<p {...stylex.attrs(lead)}", { color: "#110000" }, { color: "#000022" }],
+] as const)(
+  "two tabs styling %s at once keep one style and say so",
+  async (opening, first, second) => {
+    await styleAtOnce(
+      [
+        [opening, first],
+        [opening, second],
+      ],
+      (source, notes) => {
+        const written = [first, second].filter((values) =>
+          Object.values(values).some((value) => source.includes(String(value))),
+        );
+
+        expect(written).toHaveLength(1);
+        expect(notes.flat()).toEqual([NOTE]);
+        expect(notes[written[0] === first ? 1 : 0]).toEqual([NOTE]);
+      },
+    );
+  },
+);
+
+test("new styles on two elements both stay after an entry without a comma", async () => {
+  await styleAtOnce(
+    [
+      ["<br", { height: 11 }],
+      ["<hr", { height: 22 }],
+    ],
+    (source, notes) => {
+      expect(source).toContain("height: 11,");
+      expect(source).toContain("height: 22,");
+      expect(notes.flat()).toEqual([]);
+    },
+  );
+});
+
+test("two new properties of one style both stay after one without a comma", async () => {
+  await styleAtOnce(
+    [
+      ["<p {...stylex.attrs(styles.own)}", { opacity: 0.5 }],
+      ["<p {...stylex.attrs(styles.own)}", { color: "#000022" }],
+    ],
+    (source, notes) => {
+      expect(source).toContain("opacity: 0.5");
+      expect(source).toContain('color: "#000022"');
+      expect(notes.flat()).toEqual([]);
+    },
+  );
 });
 
 const BOARD = { height: 1080, name: "Image", width: 1080, y: 0 };

@@ -284,8 +284,14 @@ const takeInline = ({ source }: Tree, element: JSXElement, changes: Changes): In
   return { moved, splices: taken.map((property) => listRemoval(source, property)) };
 };
 
-/** Where an element's new style argument goes: its StyleX spread, or a new one. */
+/**
+ * Where an element's new style argument goes: its StyleX spread, or a new one.
+ * In a spread, the argument it follows (or the closing bracket) is written
+ * again with it. Two people adding one at once then rewrite the same text, so
+ * the room keeps one and says so, instead of letting one override the other.
+ */
 const addArgument = (
+  source: string,
   element: JSXElement,
   call: CallExpression | undefined,
   declarations: Declarations,
@@ -298,9 +304,14 @@ const addArgument = (
   }
 
   const last = call.arguments.at(-1);
-  const at = last?.end ?? call.end - 1;
+  const kept = last ?? { end: call.end, start: call.end - 1 };
+  const text = sliceOf(source, kept);
 
-  return { end: at, start: at, text: last ? `, ${reference}` : reference };
+  return {
+    end: kept.end,
+    start: kept.start,
+    text: last ? `${text}, ${reference}` : `${reference}${text}`,
+  };
 };
 
 /** A base name for an element's new style. */
@@ -387,7 +398,7 @@ export const restyle = (
         objectText(entries, indent, indentUnitOf(source), newlineOf(source)),
       );
 
-      splices.push(addArgument(element, call, declarations, reference));
+      splices.push(addArgument(source, element, call, declarations, reference));
     }
   }
 
