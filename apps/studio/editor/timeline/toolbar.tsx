@@ -68,7 +68,7 @@ export const Length = ({
 
         return true;
       }}
-      step={0.5}
+      step={0.1}
       value={duration / 1000}
     />
   </div>
