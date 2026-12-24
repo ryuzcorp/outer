@@ -54,6 +54,7 @@ import type { Direct, Pick } from "./direct.ts";
 import type { FrameHost } from "./frames.ts";
 import { swallowRejection } from "./frames.ts";
 import { CELL } from "./grid.ts";
+import { LostTextNotice } from "./lost-text.tsx";
 import { locateLayer, SourceModel } from "./model.ts";
 import { RightPanel } from "./panel.tsx";
 import { useScreen } from "./screen.ts";
@@ -393,6 +394,7 @@ interface StudioBox {
 
 export const Studio = () => {
   const studio = useStudio((files) => {
+    checkDrafts();
     const ids = studio.touchedBy(files);
 
     if (ids.length > 0) {
@@ -413,6 +415,7 @@ export const Studio = () => {
   const pan = atom({ x: 80, y: 60 });
   const recent = atom<readonly string[]>([]);
   const editing = atom<ReadonlySet<string>>(new Set());
+  const lostText = atom<string | null>(null);
 
   const screen = useScreen();
   const { viewOnly } = screen;
@@ -1241,12 +1244,66 @@ export const Studio = () => {
         copy: node.copy,
         shows: shownAt,
         style: measured.style,
+        touched: false,
         value: text.value,
       },
     });
     syncLive();
 
     return true;
+  };
+
+  /** True while the element an open text draft edits still exists in the project. */
+  const draftAlive = (id: string, draft: TextDraft): boolean => {
+    const state = studio.state();
+
+    if (!state.manifest.artboards.some((entry) => entry.id === id)) {
+      return false;
+    }
+
+    const atStart = studio.locate(draft.at);
+    const showStart = studio.locate(draft.shows);
+
+    if (atStart === null || showStart === null) {
+      return false;
+    }
+
+    // While the file compiles cleanly, the anchored element itself must still be there.
+    if (
+      state.files.get(draft.at.file) === state.shown.get(draft.at.file) &&
+      sourceAt(draft.at.file, atStart) === null
+    ) {
+      return false;
+    }
+
+    return true;
+  };
+
+  /** Close a draft whose element was deleted, keeping any typed words to copy. */
+  const dropLostDraft = (id: string, draft: TextDraft, value = draft.value): void => {
+    writeCard(cards(), id, { box: null, text: null });
+    editing.set(new Set([...editing()].filter((entry) => entry !== id)));
+    box().hosts.get(id)?.reveal();
+
+    if (selectedId() === id) {
+      setSelection(null);
+      sendPresence(id);
+    }
+
+    if (draft.touched && value !== "") {
+      lostText.set(value);
+    } else {
+      studio.note("That element was deleted.");
+    }
+  };
+
+  /** Close any open text overlay whose element disappeared in an outside edit. */
+  const checkDrafts = (): void => {
+    for (const [id, value] of cards().values) {
+      if (value.text && !draftAlive(id, value.text)) {
+        dropLostDraft(id, value.text);
+      }
+    }
   };
 
   /** Open the text editor on the selection, when it has text of its own. */
@@ -1265,21 +1322,33 @@ export const Studio = () => {
   const editDraft = (id: string, value: string): void => {
     const draft: TextDraft | null = cards().values.get(id)?.text ?? null;
 
-    if (draft && draft.value !== value) {
-      writeCard(cards(), id, { text: { ...draft, value } });
+    if (draft && (draft.value !== value || !draft.touched)) {
+      writeCard(cards(), id, { text: { ...draft, touched: true, value } });
     }
   };
 
   /** Commit the overlay draft as a normal edit; cancel drops it. */
   const commitText = (id: string, value: string): void => {
     const draft: TextDraft | null = cards().values.get(id)?.text ?? null;
-    writeCard(cards(), id, { text: null });
 
-    if (draft) {
-      editing.set(new Set([...editing()].filter((entry) => entry !== id)));
-      // The reveal runs before the commit's own load: the fresh build
-      // carries no concealment, so the text shows again either way.
-      box().hosts.get(id)?.reveal();
+    if (!draft) {
+      return;
+    }
+
+    if (!draftAlive(id, draft)) {
+      dropLostDraft(id, draft, value);
+
+      return;
+    }
+
+    writeCard(cards(), id, { text: null });
+    editing.set(new Set([...editing()].filter((entry) => entry !== id)));
+    // The reveal runs before the commit's own load: the fresh build
+    // carries no concealment, so the text shows again either way.
+    box().hosts.get(id)?.reveal();
+
+    if (draft.touched) {
+      studio.beginDrag();
       editText(value, { at: draft.at, copy: draft.copy });
     }
   };
@@ -1402,6 +1471,7 @@ export const Studio = () => {
       return false;
     }
 
+    checkDrafts();
     const ids = studio.touchedBy(filesChanged(before, studio.state().files));
 
     touchLive(ids);
@@ -1417,6 +1487,7 @@ export const Studio = () => {
       return false;
     }
 
+    checkDrafts();
     const ids = studio.touchedBy(filesChanged(before, studio.state().files));
 
     touchLive(ids);
@@ -1432,6 +1503,7 @@ export const Studio = () => {
       return false;
     }
 
+    checkDrafts();
     const ids = studio.touchedBy(filesChanged(before, studio.state().files));
 
     touchLive(ids);
@@ -1675,10 +1747,10 @@ export const Studio = () => {
       unmount: (id) => {
         // A board going away drops its editor with it: reveal first, so no
         // hidden element outlives the draft that owned it.
-        if (cards().values.get(id)?.text) {
-          writeCard(cards(), id, { text: null });
-          editing.set(new Set([...editing()].filter((entry) => entry !== id)));
-          box().hosts.get(id)?.reveal();
+        const draft = cards().values.get(id)?.text ?? null;
+
+        if (draft) {
+          dropLostDraft(id, draft);
         }
 
         cards().mounted.delete(id);
@@ -2067,6 +2139,7 @@ export const Studio = () => {
   );
 
   const panels = screen.panels();
+  const lost = lostText();
 
   return (
     <main {...stylex.attrs(styles.root)} data-studio="">
@@ -2157,6 +2230,7 @@ export const Studio = () => {
         </Tooltip>
       </header>
       {backed ? <p {...stylex.attrs(styles.notice)}>{noteText}</p> : null}
+      <LostTextNotice hidden={backed} onDismiss={() => lostText.set(null)} text={lost} />
       {/* Keys keep the canvas and its frames in place when a neighbor comes
           or goes: a node moved into a new parent reloads every frame in it. */}
       <div {...stylex.attrs(styles.main)} key="main">

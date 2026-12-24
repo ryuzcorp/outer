@@ -513,8 +513,7 @@ const TextOverlay = (props: {
     <textarea
       data-text-overlay=""
       onblur={(event: FocusEvent) => {
-        // A blur always commits: an unchanged commit diffs to nothing, so
-        // leaving the field can never lose a keystroke.
+        // A blur commits any typed text; an untouched draft writes nothing.
         props.actions.commitText(
           props.id,
           // SAFETY: the blur target is the textarea this handler is bound to.
