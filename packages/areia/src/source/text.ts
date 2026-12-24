@@ -30,6 +30,7 @@ import {
   walk,
 } from "./parse.ts";
 import { propertyOf } from "./sheet.ts";
+import type { EditOptions } from "./sheet.ts";
 import { splice } from "./splice.ts";
 import { setStyles } from "./styling.ts";
 import { readTree } from "./tree.ts";
@@ -534,6 +535,7 @@ export const writeText = (
   files: ProjectFiles,
   { end, file, host, locked, place, start }: TextSource,
   value: string,
+  options?: EditOptions,
 ): EditedFile => {
   if (locked !== undefined) {
     throw new AreiaError("EDIT_LOCKED", `the text ${locked}`);
@@ -573,7 +575,7 @@ export const writeText = (
 
       return {
         file,
-        source: setStyles(spliced.source, hostStart, { whiteSpace: "pre-line" }).source,
+        source: setStyles(spliced.source, hostStart, { whiteSpace: "pre-line" }, options).source,
       };
     }
   }

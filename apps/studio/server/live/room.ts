@@ -285,6 +285,14 @@ export const onMessage = async (
         sender.send(echo);
       } else {
         sender.broadcast(echo);
+
+        if (result.repair !== undefined && result.repair !== null) {
+          sender.broadcast({
+            type: "sync.update",
+            update: result.repair,
+            version: result.version,
+          });
+        }
       }
 
       return;

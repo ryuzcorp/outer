@@ -94,6 +94,8 @@ export interface AppliedUpdate {
   readonly version: number;
   /** Null when the document already held all of it: nothing to keep or tell. */
   readonly update: string | null;
+  /** Server-side conflict repair to broadcast after the client's update, if any. */
+  readonly repair?: string | null;
 }
 
 interface PendingShot {
@@ -116,26 +118,39 @@ interface AgentAnswer {
   readonly update: string | null;
 }
 
+interface UpdateInspection {
+  readonly foreign: string | null;
+  readonly fileKeys: readonly string[];
+}
+
+interface ArtboardSnapshot {
+  readonly entries: Set<Y.Map<unknown>>;
+  readonly ids: Set<string>;
+}
+
 /**
- * The first root name an update touches that the document must never
- * hold, or null when every touched root is `files` or `canvas`. Read off
- * the decoded structs without applying: a parent that decoded as a
- * root-name string names the root it integrates under, while parents that
- * decoded as struct references are nested types, never roots. Garbage that
- * fails to decode answers null and takes the normal path, which refuses
- * it after the apply like before.
+ * Inspect an incoming update's root touches without applying it: any unknown
+ * root name (to refuse before it leaves an empty stub in `doc.share`) plus
+ * any `files` map keys being created or replaced (so concurrent file adds
+ * can preserve the prior text if LWW overwrites the map entry).
  */
-const unknownRoots = (update: Uint8Array): string | null => {
+const inspectUpdate = (update: Uint8Array): UpdateInspection => {
   let structs: readonly (Y.GC | Y.Item | Y.Skip)[];
 
   try {
     ({ structs } = Y.decodeUpdate(update));
   } catch {
-    return null;
+    return { fileKeys: [], foreign: null };
   }
 
+  const fileKeys: string[] = [];
+
   for (const struct of structs) {
-    const parent = struct instanceof Y.Item ? struct.parent : null;
+    if (!(struct instanceof Y.Item)) {
+      continue;
+    }
+
+    const { parent, parentSub } = struct;
 
     // A struct reference (ID) is a nested type, never a root: anything
     // else the decoder hands back is a root name. An exotic non-string
@@ -144,12 +159,63 @@ const unknownRoots = (update: Uint8Array): string | null => {
       const root = String(parent);
 
       if (root !== FILES_MAP && root !== CANVAS_MAP) {
-        return `unknown document root ${root}`;
+        return { fileKeys: [], foreign: `unknown document root ${root}` };
+      }
+
+      if (root === FILES_MAP && parentSub !== null) {
+        fileKeys.push(parentSub);
       }
     }
   }
 
-  return null;
+  return { fileKeys, foreign: null };
+};
+
+/**
+ * Read the plain text of a newly created file directly from a decoded update,
+ * even when an earlier struct in the same update depends on existing doc state.
+ */
+const extractNewFileText = (update: Uint8Array, file: string): string | null => {
+  let structs: readonly (Y.GC | Y.Item | Y.Skip)[];
+
+  try {
+    ({ structs } = Y.decodeUpdate(update));
+  } catch {
+    return null;
+  }
+
+  let owner: Y.ID | null = null;
+
+  for (const struct of structs) {
+    if (
+      struct instanceof Y.Item &&
+      !(struct.parent instanceof Y.ID) &&
+      String(struct.parent) === FILES_MAP &&
+      struct.parentSub === file
+    ) {
+      owner = struct.id;
+    }
+  }
+
+  if (owner === null) {
+    return null;
+  }
+
+  const parts: string[] = [];
+
+  for (const struct of structs) {
+    if (
+      struct instanceof Y.Item &&
+      struct.parent instanceof Y.ID &&
+      struct.parent.client === owner.client &&
+      struct.parent.clock === owner.clock &&
+      struct.content instanceof Y.ContentString
+    ) {
+      parts.push(struct.content.str);
+    }
+  }
+
+  return parts.length > 0 ? parts.join("") : null;
 };
 
 /** The exact canvas fields a manifest artboard holds. */
@@ -484,7 +550,7 @@ export class LiveProject {
     // root forever. Decoding names costs ~0.01 ms at 1 KB and ~0.1 ms at
     // 500 KB — noise beside the apply itself. The `checkRoots` backstop
     // below still refuses anything this misses.
-    const foreign = unknownRoots(update);
+    const { fileKeys, foreign } = inspectUpdate(update);
 
     if (foreign !== null) {
       throw new LiveError("LIVE_CHANGE", foreign);
@@ -493,6 +559,16 @@ export class LiveProject {
     // Past the bound every update pays one exact measure before it runs, so
     // growth is judged on numbers, never on the estimate.
     const preExact = this.encodedBytes > MAX_ENCODED_BYTES ? this.measureEncoded() : null;
+    const beforeArtboards = this.artboardEntries();
+    const beforeFiles = new Map<string, string>();
+
+    for (const key of fileKeys) {
+      const have = readText(this.doc, key);
+
+      if (have !== null) {
+        beforeFiles.set(key, have);
+      }
+    }
 
     let observed;
 
@@ -515,6 +591,16 @@ export class LiveProject {
       return { changed: [], update: null, version: this.clock };
     }
 
+    const repairBytes = observed.canvasTouched
+      ? this.repairDuplicateArtboards(
+          update,
+          beforeArtboards.entries,
+          beforeArtboards.ids,
+          beforeFiles,
+          observed.changedPaths,
+        )
+      : null;
+
     // Browser updates are never judged on syntax: two valid edits can
     // merge into broken code, and resending the same update after every
     // reconnect must not lock the person out. Only structure and limits.
@@ -525,7 +611,12 @@ export class LiveProject {
     let problem: string | null;
 
     try {
-      problem = this.validateObserved(changed, observed.canvasTouched, update.length, preExact);
+      problem = this.validateObserved(
+        changed,
+        observed.canvasTouched,
+        update.length + (repairBytes?.length ?? 0),
+        preExact,
+      );
     } catch {
       problem = "the update was rejected";
     }
@@ -547,7 +638,227 @@ export class LiveProject {
     this.rebounder.clear();
     this.clock += 1;
 
+    if (repairBytes !== null) {
+      return {
+        changed,
+        repair: encodeUpdate(repairBytes),
+        update: encodeUpdate(Y.mergeUpdates([update, repairBytes])),
+        version: this.clock,
+      };
+    }
+
     return { changed, update: code, version: this.clock };
+  }
+
+  /** Current artboard map entries and their ids before an update lands. */
+  private artboardEntries(): ArtboardSnapshot {
+    const entries = new Set<Y.Map<unknown>>();
+    const ids = new Set<string>();
+    const canvas = this.doc.share.get(CANVAS_MAP);
+    const list = canvas instanceof Y.Map ? canvas.get(ARTBOARDS_KEY) : undefined;
+
+    if (list instanceof Y.Array) {
+      for (const entry of list) {
+        if (entry instanceof Y.Map) {
+          entries.add(entry);
+          const id = stringField(entry, "id");
+
+          if (id !== null) {
+            ids.add(id);
+          }
+        }
+      }
+    }
+
+    return { entries, ids };
+  }
+
+  /**
+   * When two tabs add an artboard of the same kind concurrently, both land in
+   * `canvas.artboards` with the same `id` and `file`. Give the newly arrived
+   * duplicate a free id, file, path and spot instead of refusing it.
+   */
+  private repairDuplicateArtboards(
+    update: Uint8Array,
+    beforeEntries: ReadonlySet<Y.Map<unknown>>,
+    beforeIds: ReadonlySet<string>,
+    replacedFiles: ReadonlyMap<string, string>,
+    changedPaths: Set<string>,
+  ): Uint8Array | null {
+    if (beforeIds.size === 0) {
+      return null;
+    }
+
+    const canvas = this.doc.getMap(CANVAS_MAP);
+    const raw = canvas.get(ARTBOARDS_KEY);
+
+    if (!isPlainArray(raw)) {
+      return null;
+    }
+
+    const all: Y.Map<unknown>[] = [];
+    const colliding: Y.Map<unknown>[] = [];
+
+    for (const entry of raw) {
+      if (!isPlainMap(entry)) {
+        return null;
+      }
+
+      all.push(entry);
+      const id = stringField(entry, "id");
+
+      if (!beforeEntries.has(entry) && id !== null && beforeIds.has(id)) {
+        colliding.push(entry);
+      }
+    }
+
+    if (colliding.length === 0) {
+      return null;
+    }
+
+    const afterClient = Y.encodeStateVector(this.doc);
+
+    const usedIds = new Set<string>(beforeIds);
+    const usedNames = new Set<string>();
+    const usedPaths = new Set<string>();
+    const beforeFiles = new Set<string>();
+    const usedFiles = new Set<string>(this.filesMap().keys());
+    let maxRight = 0;
+
+    for (const entry of all) {
+      const id = stringField(entry, "id");
+      const name = stringField(entry, "name");
+      const path = entry.has("path") ? stringField(entry, "path") : null;
+      const x = numberField(entry, "x") ?? 0;
+      const width = numberField(entry, "width") ?? 0;
+
+      if (id !== null) {
+        usedIds.add(id);
+      }
+
+      if (beforeEntries.has(entry)) {
+        if (name !== null) {
+          usedNames.add(name);
+        }
+
+        if (path !== null) {
+          usedPaths.add(path);
+        }
+
+        const file = stringField(entry, "file");
+
+        if (file !== null) {
+          beforeFiles.add(file);
+        }
+      }
+
+      maxRight = Math.max(maxRight, x + width);
+    }
+
+    const freeSlug = (base: string): string => {
+      let count = 2;
+
+      while (usedIds.has(`${base}-${count}`)) {
+        count += 1;
+      }
+
+      const slug = `${base}-${count}`;
+      usedIds.add(slug);
+
+      return slug;
+    };
+
+    const freeName = (base: string): string => {
+      if (!usedNames.has(base)) {
+        usedNames.add(base);
+
+        return base;
+      }
+
+      let count = 2;
+
+      while (usedNames.has(`${base} ${count}`)) {
+        count += 1;
+      }
+
+      const next = `${base} ${count}`;
+      usedNames.add(next);
+
+      return next;
+    };
+
+    const freeFile = (folder: string, slug: string): string => {
+      let candidate = `${folder}${slug}.tsx`;
+      let count = 2;
+
+      while (usedFiles.has(candidate)) {
+        candidate = `${folder}${slug}-${count}.tsx`;
+        count += 1;
+      }
+
+      usedFiles.add(candidate);
+
+      return candidate;
+    };
+
+    this.doc.transact(() => {
+      for (const entry of colliding) {
+        const oldId = stringField(entry, "id") ?? "artboard";
+        const oldName = stringField(entry, "name") ?? oldId;
+        const oldFile = stringField(entry, "file");
+        const oldPath = entry.has("path") ? stringField(entry, "path") : null;
+        const newId = freeSlug(oldId);
+        const newName = freeName(oldName);
+
+        entry.set("id", newId);
+        entry.set("name", newName);
+
+        if (oldPath !== null && usedPaths.has(oldPath)) {
+          const newPath = `/${newId}`;
+          entry.set("path", newPath);
+          usedPaths.add(newPath);
+        }
+
+        if (oldFile !== null && beforeFiles.has(oldFile)) {
+          const slash = oldFile.lastIndexOf("/");
+          const folder = slash === -1 ? "" : oldFile.slice(0, slash + 1);
+          const newFile = freeFile(folder, newId);
+          const incomingText = extractNewFileText(update, oldFile);
+          const replaced = replacedFiles.get(oldFile);
+
+          if (replaced !== undefined) {
+            const existing = textOf(this.doc, oldFile);
+            existing.delete(0, existing.length);
+            existing.insert(0, replaced);
+            changedPaths.add(oldFile);
+          }
+
+          const copyText = incomingText ?? readText(this.doc, oldFile) ?? "";
+          textOf(this.doc, newFile).insert(0, copyText);
+          changedPaths.add(newFile);
+          entry.set("file", newFile);
+        }
+
+        const x = numberField(entry, "x");
+        const y = numberField(entry, "y");
+        const width = numberField(entry, "width") ?? 1080;
+
+        if (
+          x !== null &&
+          y !== null &&
+          all.some(
+            (other) =>
+              other !== entry && numberField(other, "x") === x && numberField(other, "y") === y,
+          )
+        ) {
+          const nextX = maxRight + 80;
+          entry.set("x", nextX);
+          maxRight = nextX + width;
+        }
+      }
+    }, null);
+
+    return Y.encodeStateAsUpdate(this.doc, afterClient);
   }
 
   /**

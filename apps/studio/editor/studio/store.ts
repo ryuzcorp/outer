@@ -126,6 +126,8 @@ export interface Studio {
   readonly select: (selection: LiveSelection) => void;
   /** This tab's own connection id, once the room welcomed it; null before. */
   readonly connectionId: () => string | null;
+  /** Short per-tab tag in live projects; undefined on the local sample. */
+  readonly tag: () => string | undefined;
   /**
    * Surface a frame failure in the header: the document holds no trace of
    * it, so the message sticks past refresh until an edit's own note or an
@@ -511,6 +513,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       refresh();
     },
     connectionId: () => session.client?.connectionId ?? null,
+    tag: () => session.client?.tag,
     presence: () => present(),
     provideShots: (provide: (maxBytes: number) => Promise<Shot>) => {
       current().provideShots(provide);

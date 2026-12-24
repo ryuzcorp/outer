@@ -1,6 +1,14 @@
 import { readFile } from "node:fs/promises";
 
-import { LiveError, decodeUpdate, encodeUpdate, parseClient, parseServer } from "areia/live";
+import {
+  LiveError,
+  decodeUpdate,
+  encodeUpdate,
+  parseClient,
+  parseServer,
+  readManifest,
+} from "areia/live";
+import { newArtboardSource } from "areia/source";
 import type { JsonValue, ServerMessage, TransactionOrigin } from "areia/live";
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import * as Y from "yjs";
@@ -1961,6 +1969,110 @@ test("200 quick text edits never show the author older text and converge on a se
 
     author.close();
     other.close();
+  } finally {
+    restore();
+  }
+}, 30_000);
+
+test("two tabs adding an artboard of the same kind at once keep both", async () => {
+  const sim = new Sim(() => 0, {
+    delayIn: 0,
+    delayOut: 0,
+    dropIn: 0,
+    dropOut: 0,
+    dupIn: 0,
+    dupOut: 0,
+  });
+
+  const restore = installFakes(sim);
+
+  try {
+    await sim.pool.agentCreate("chaos", {
+      file: "pages/start.tsx",
+      key: "board-seed",
+      text: newArtboardSource("page", "Start"),
+    });
+    await sim.pool.agentCanvas("chaos", {
+      key: "board-canvas",
+      ops: [
+        {
+          file: "pages/start.tsx",
+          height: 1024,
+          id: "start",
+          name: "Start",
+          op: "add",
+          path: "/start",
+          width: 1440,
+          x: 0,
+          y: 0,
+        },
+      ],
+    });
+
+    const tabA = new StudioClient("ws://sim", "c0", {}, { heartbeatMs: 0, retryDelay: () => 0 });
+    const tabB = new StudioClient("ws://sim", "c1", {}, { heartbeatMs: 0, retryDelay: () => 0 });
+    tabA.connect();
+    tabB.connect();
+
+    const pumpUntil = async (remaining: number, done: () => boolean): Promise<void> => {
+      if (remaining === 0 || done()) {
+        return;
+      }
+
+      await sim.pump(4);
+      await pumpUntil(remaining - 1, done);
+    };
+
+    await pumpUntil(
+      20,
+      () =>
+        readManifest(tabA.doc).artboards.length === 1 &&
+        readManifest(tabB.doc).artboards.length === 1,
+    );
+
+    const imgBoard = {
+      file: "images/image.tsx",
+      height: 1080,
+      id: "image",
+      name: "Image",
+      width: 1080,
+      x: 1520,
+      y: 0,
+    };
+
+    expect(
+      tabA.addArtboard({ artboard: imgBoard, source: newArtboardSource("image", "Image A") }),
+    ).toBeNull();
+    expect(
+      tabB.addArtboard({ artboard: imgBoard, source: newArtboardSource("image", "Image B") }),
+    ).toBeNull();
+
+    await pumpUntil(
+      30,
+      () =>
+        readManifest(tabA.doc).artboards.length === 3 &&
+        readManifest(tabB.doc).artboards.length === 3 &&
+        tabA.pendingCount === 0 &&
+        tabB.pendingCount === 0,
+    );
+
+    const boardsA = readManifest(tabA.doc).artboards;
+    const boardsB = readManifest(tabB.doc).artboards;
+    const serverProject = await sim.pool.project("chaos");
+    const serverBoards = serverProject.manifest().artboards;
+
+    expect(serverBoards).toHaveLength(3);
+    expect(boardsA).toEqual(serverBoards);
+    expect(boardsB).toEqual(serverBoards);
+    expect(new Set(serverBoards.map((b) => b.id)).size).toBe(3);
+    expect(new Set(serverBoards.map((b) => b.file)).size).toBe(3);
+
+    const texts = serverBoards.map((b) => tabA.view.get(b.file) ?? "");
+    expect(texts.some((t) => t.includes("Image A"))).toBe(true);
+    expect(texts.some((t) => t.includes("Image B"))).toBe(true);
+
+    tabA.close();
+    tabB.close();
   } finally {
     restore();
   }

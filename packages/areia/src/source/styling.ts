@@ -27,7 +27,7 @@ import {
   sweep,
   usedBy,
 } from "./sheet.ts";
-import type { Sheet } from "./sheet.ts";
+import type { EditOptions, Sheet } from "./sheet.ts";
 import { indentUnitOf, listRemoval, newlineOf, splice } from "./splice.ts";
 import type { Splice } from "./splice.ts";
 import type { StructureEdit } from "./structure.ts";
@@ -478,6 +478,7 @@ export const setStyles = (
   source: string,
   start: number,
   values: Readonly<Record<string, string | number | null>>,
+  options?: EditOptions,
 ): StructureEdit => {
   const changes = new Map(
     Object.entries(values).map(([name, value]) => [name, literalOf(name, value)]),
@@ -485,7 +486,7 @@ export const setStyles = (
 
   const tree = readTree(source);
 
-  return restyle(tree, restyleTarget(tree, start), new Declarations(tree), changes);
+  return restyle(tree, restyleTarget(tree, start), new Declarations(tree, options?.tag), changes);
 };
 
 export type AnimationPreset = "fade" | "pulse" | "rise" | "slide" | "spin" | "zoom";
@@ -577,9 +578,9 @@ const ANIMATION = [
  * Take the animation out of every style of the file's that animates this
  * element, copying the ones others use.
  */
-const stopAnimation = (tree: Tree, element: JSXElement): StructureEdit => {
+const stopAnimation = (tree: Tree, element: JSXElement, tag?: string): StructureEdit => {
   const { source } = tree;
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, tag);
   const call = styleCalls(source, bareAttrs(source, tree.body), element).at(-1);
   const inline = takeInline(tree, element, new Map(ANIMATION.map((name) => [name, null])));
   const splices = [...inline.splices];
@@ -621,16 +622,17 @@ export const animate = (
   source: string,
   start: number,
   preset: AnimationPreset | null,
+  options?: EditOptions,
 ): StructureEdit => {
   const tree = readTree(source);
   const element = restyleTarget(tree, start);
 
   if (preset === null) {
-    return stopAnimation(tree, element);
+    return stopAnimation(tree, element, options?.tag);
   }
 
   const { duration, easing, frames, loops, name } = PRESETS[preset];
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, options?.tag);
   const unit = indentUnitOf(source);
   const keyframes = declarations.keyframes(name, objectText(frames, "", unit, "\n"));
 

@@ -1308,7 +1308,15 @@ export const Studio = () => {
         return;
       }
 
-      const { file, source } = writeText(state.files, text, value);
+      const tag = studio.tag();
+
+      const { file, source } = writeText(
+        state.files,
+        text,
+        value,
+        tag === undefined ? undefined : { tag },
+      );
+
       applyText(diffToEdits(file, String(state.files.get(file)), source));
     } catch {
       // Unparseable sources cannot take an edit: the note already names
@@ -2227,6 +2235,7 @@ export const Studio = () => {
               onPreview={previewSource}
               onWrite={writeSource}
               playback={playback}
+              tag={studio.tag()}
             />
           ) : null}
         </div>

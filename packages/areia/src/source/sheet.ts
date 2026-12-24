@@ -21,6 +21,12 @@ import type { Tree } from "./tree.ts";
 
 const STYLEX = "@stylexjs/stylex";
 
+/** Options shared by source edits that may add style, keyframe or import names. */
+export interface EditOptions {
+  /** Short per-tab tag appended to new names so concurrent authors never collide. */
+  readonly tag?: string;
+}
+
 /** A top-level `const styles = stylex.create({...})`. */
 export interface Sheet {
   readonly name: string;
@@ -274,6 +280,7 @@ interface Pending {
 export class Declarations {
   readonly sheets: readonly Sheet[];
   private readonly tree: Tree;
+  private readonly tag: string;
   private readonly taken: Set<string>;
   private readonly bindings: ReadonlyMap<string, number>;
   private readonly constants: string[] = [];
@@ -282,8 +289,9 @@ export class Declarations {
   private createdName: string | null = null;
   private namespace: string | null = null;
 
-  constructor(tree: Tree) {
+  constructor(tree: Tree, tag?: string) {
     this.tree = tree;
+    this.tag = cleanTag(tag);
     this.sheets = sheetsOf(tree);
     this.bindings = bindingsOf(tree);
     this.taken = new Set(
@@ -332,9 +340,10 @@ export class Declarations {
     if (target === undefined) {
       this.createdName ??= this.freeName("styles");
 
-      const key = freeKey(
+      const key = taggedKey(
         base,
         this.created.map((entry) => entry.key),
+        this.tag,
       );
 
       this.created.push({ body, key });
@@ -344,10 +353,11 @@ export class Declarations {
 
     const pending = this.appended.get(target) ?? [];
 
-    const key = freeKey(base, [
-      ...keysOf(this.tree.source, target.object),
-      ...pending.map((entry) => entry.key),
-    ]);
+    const key = taggedKey(
+      base,
+      [...keysOf(this.tree.source, target.object), ...pending.map((entry) => entry.key)],
+      this.tag,
+    );
 
     this.appended.set(target, [...pending, { body, key }]);
 
@@ -448,12 +458,14 @@ export class Declarations {
   }
 
   private freeName(base: string): string {
-    const name = freeKey(base, [...this.taken]);
+    const name = taggedKey(base, [...this.taken], this.tag);
     this.taken.add(name);
 
     return name;
   }
 }
+
+const cleanTag = (tag?: string): string => (tag ?? "").replaceAll(/[^A-Za-z0-9]/gu, "");
 
 /** `base`, or `base2`, `base3`... when it is taken. */
 export const freeKey = (base: string, taken: readonly string[]): string => {
@@ -469,6 +481,34 @@ export const freeKey = (base: string, taken: readonly string[]): string => {
   }
 
   return `${stem}${count}`;
+};
+
+/**
+ * A free identifier carrying `tag` when present, so two tabs creating keys
+ * against the same base document never choose the same name.
+ */
+export const taggedKey = (base: string, taken: readonly string[], tag?: string): string => {
+  const clean = cleanTag(tag);
+
+  if (clean === "") {
+    return freeKey(base, taken);
+  }
+
+  const suffix = `_${clean}`;
+  const stripped = base.replace(/_\d+$/u, "");
+  const stem = stripped.endsWith(suffix) ? stripped : `${base}${suffix}`;
+
+  if (!taken.includes(stem)) {
+    return stem;
+  }
+
+  let count = 2;
+
+  while (taken.includes(`${stem}_${count}`)) {
+    count += 1;
+  }
+
+  return `${stem}_${count}`;
 };
 
 /** What one pass over a file needs to find the next unused declaration. */

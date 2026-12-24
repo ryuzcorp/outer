@@ -9,6 +9,7 @@ import { AreiaError } from "../runtime/error.ts";
 import { bareAttrs, spreadStyles } from "./elements.ts";
 import { childNodes, importedNames, isStringLiteral, jsxName, sliceOf, walk } from "./parse.ts";
 import { Declarations, objectText, propertyOf, sweep, usedBy } from "./sheet.ts";
+import type { EditOptions } from "./sheet.ts";
 import {
   endsLine,
   indentOf,
@@ -567,11 +568,12 @@ export const insertElement = (
   kind: ElementKind,
   target: number,
   place: Place,
+  options?: EditOptions,
 ): StructureEdit => {
   const tree = readTree(source);
   const { attributes, content, style, tag } = KINDS[kind];
   const slot = destination(tree, elementAt(tree, target), place, tag);
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, options?.tag);
 
   const reference = declarations.addStyle(kind, (indent) =>
     objectText(style, indent, indentUnitOf(source), newlineOf(source)),
@@ -660,7 +662,11 @@ const keyEdit = (source: string, element: JSXElement): Splice[] =>
   });
 
 /** A copy right after the element, with styles of its own. */
-export const duplicateElement = (source: string, start: number): StructureEdit => {
+export const duplicateElement = (
+  source: string,
+  start: number,
+  options?: EditOptions,
+): StructureEdit => {
   const tree = readTree(source);
   const element = elementAt(tree, start);
   const parent = tree.parents.get(element);
@@ -669,7 +675,7 @@ export const duplicateElement = (source: string, start: number): StructureEdit =
     refuse(lockOf(tree, element));
   }
 
-  const declarations = new Declarations(tree);
+  const declarations = new Declarations(tree, options?.tag);
   const copies = new Map<string, string>();
   const renames = keyEdit(source, element);
   const members: MemberExpression[] = [];
