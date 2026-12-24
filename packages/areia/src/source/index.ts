@@ -24,6 +24,12 @@ export {
 
 export type { ElementKind, Layer, Place, StructureEdit } from "./structure.ts";
 
+export { animate, setStyles } from "./styling.ts";
+
+export type { AnimationPreset } from "./styling.ts";
+
+export { newArtboardSource } from "./artboard.ts";
+
 export { copyElement, pasteElement } from "./clipboard.ts";
 
 export type { Clipping } from "./clipboard.ts";
