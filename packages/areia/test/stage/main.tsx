@@ -1,10 +1,10 @@
-import { clipOffset, createClock, exportStill, exportVideo, readAudio } from "areia/stage";
+import { clipOffset, createClock, readAudio } from "areia/stage";
 import type { AudioTrack } from "areia/stage";
+import { encodeVideo } from "areia/stage/export";
 import { mount } from "ilha";
 
 import { AreiaError } from "../../src/runtime/error.ts";
-import { openStage } from "../../src/stage/stage.ts";
-import type { Stage } from "../../src/stage/stage.ts";
+import { syncVideo } from "../../src/stage/render.ts";
 import { viewOf } from "./views.tsx";
 
 // SAFETY: the fixture page always renders a div with id root.
@@ -15,8 +15,6 @@ const composition = viewOf(new URLSearchParams(location.search).get("view") ?? "
 mount(root, composition.view);
 
 const live = createClock(root);
-
-let stage: Stage | undefined;
 
 const blobToBase64 = (blob: Blob): Promise<string> => {
   const reader = new FileReader();
@@ -30,13 +28,41 @@ const blobToBase64 = (blob: Blob): Promise<string> => {
 
 const query = (selector: string): Element | null => root.querySelector(selector);
 
+/** A video of flat frames with the page's own sounds. */
+const encode = (
+  options: { readonly onFrame?: (done: number) => void; readonly signal?: AbortSignal } = {},
+): Promise<Blob> => {
+  const canvas = new OffscreenCanvas(composition.width, composition.height);
+
+  return encodeVideo({
+    ...options,
+    bitrate: 500_000,
+    draw: (ms: number) => {
+      const context = canvas.getContext("2d");
+
+      if (context !== null) {
+        context.fillStyle = `hsl(${String(ms / 10)} 80% 50%)`;
+        context.fillRect(0, 0, canvas.width, canvas.height);
+      }
+
+      return createImageBitmap(canvas);
+    },
+    duration: composition.duration,
+    frameRate: composition.frameRate,
+    height: composition.height,
+    sound: (src: string) => fetch(src).then((response) => response.arrayBuffer()),
+    tracks: readAudio(root),
+    width: composition.width,
+  });
+};
+
 window.__areia = {
   click: (selector: string): void => {
     query(selector)?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   },
   freeze: (): void => {
     // Hold wall-clock time near zero so finished animations cannot vanish
-    // before the first seek; every stop and seek sets absolute times anyway.
+    // before the first seek; every seek sets absolute times anyway.
     for (const animation of document.getAnimations()) {
       animation.pause();
       animation.currentTime = 0;
@@ -47,38 +73,13 @@ window.__areia = {
 
     return element === null ? null : clipOffset(element);
   },
-  disposeStage: (): void => {
-    stage?.dispose();
-    stage = undefined;
-  },
-  drawStage: async (ms: number): Promise<string> => {
-    if (stage === undefined) {
-      throw new Error("no open stage");
-    }
-
-    const canvas = await stage.draw(ms);
-    const { promise, resolve } = Promise.withResolvers<Blob | null>();
-    canvas.toBlob(resolve, "image/png");
-
-    return blobToBase64((await promise) ?? new Blob());
-  },
-  exportStill: (name: string, at: number): Promise<string> =>
-    exportStill({ at, composition: viewOf(name) }).then(blobToBase64),
-  exportVideo: (name: string): Promise<string> =>
-    exportVideo({
-      bitrate: 500_000,
-      codec: "avc",
-      composition: viewOf(name),
-    }).then(blobToBase64),
-  exportVideoAborted: async (name: string): Promise<{ code: string; frames: number }> => {
+  encodeVideo: (): Promise<string> => encode().then(blobToBase64),
+  encodeVideoAborted: async (): Promise<{ code: string; frames: number }> => {
     let frames = 0;
     const controller = new AbortController();
 
     try {
-      await exportVideo({
-        bitrate: 500_000,
-        codec: "avc",
-        composition: viewOf(name),
+      await encode({
         onFrame: (done) => {
           frames = done;
 
@@ -97,10 +98,6 @@ window.__areia = {
       };
     }
   },
-  openStage: async (name: string): Promise<void> => {
-    stage?.dispose();
-    stage = await openStage(viewOf(name));
-  },
   readAudio: (): AudioTrack[] => readAudio(root),
   rect: (selector: string): { height: number; width: number } | null => {
     const box = query(selector)?.getBoundingClientRect();
@@ -110,40 +107,19 @@ window.__areia = {
   seekClock: (ms: number): void => {
     live.seek(ms);
   },
-  stopAt: (ms: number): void => {
-    // Local times first: the clock reveals clips level by level, so newly
-    // appeared animations exist to commit. No cancel: cancelled CSS animations
-    // regenerate from wall-clock time instead of staying frozen.
-    live.seek(ms);
-
-    for (const animation of document.getAnimations()) {
-      if (animation instanceof CSSAnimation) {
-        try {
-          animation.commitStyles();
-        } catch {
-          // Hidden clips are not rendered; there is nothing to commit.
-        }
-      }
-    }
-  },
-  stageRect: (selector: string): { height: number; width: number } | null => {
-    const box = stage?.root.querySelector(selector)?.getBoundingClientRect();
-
-    return box === undefined || box === null ? null : { height: box.height, width: box.width };
-  },
-  stageText: (selector: string): string | null =>
-    stage?.root.querySelector(selector)?.textContent ?? null,
-  stageVideoTime: (selector: string): number | null => {
-    const video = stage?.root.querySelector(selector);
-
-    return video instanceof HTMLVideoElement ? video.currentTime : null;
-  },
-  text: (selector: string): string | null => query(selector)?.textContent ?? null,
-  videoTime: (selector: string): number | null => {
+  syncVideo: async (selector: string, ms: number): Promise<number | null> => {
     const video = query(selector);
 
-    return video instanceof HTMLVideoElement ? video.currentTime : null;
+    if (!(video instanceof HTMLVideoElement)) {
+      return null;
+    }
+
+    live.seek(ms);
+    await syncVideo(video, ms);
+
+    return video.currentTime;
   },
+  text: (selector: string): string | null => query(selector)?.textContent ?? null,
 };
 
 declare global {
@@ -152,21 +128,13 @@ declare global {
       readonly click: (selector: string) => void;
       readonly freeze: () => void;
       readonly clipOffsetOf: (selector: string) => number | null;
-      readonly disposeStage: () => void;
-      readonly drawStage: (ms: number) => Promise<string>;
-      readonly exportStill: (name: string, at: number) => Promise<string>;
-      readonly exportVideo: (name: string) => Promise<string>;
-      readonly exportVideoAborted: (name: string) => Promise<{ code: string; frames: number }>;
-      readonly openStage: (name: string) => Promise<void>;
+      readonly encodeVideo: () => Promise<string>;
+      readonly encodeVideoAborted: () => Promise<{ code: string; frames: number }>;
       readonly readAudio: () => AudioTrack[];
       readonly rect: (selector: string) => { height: number; width: number } | null;
       readonly seekClock: (ms: number) => void;
-      readonly stageRect: (selector: string) => { height: number; width: number } | null;
-      readonly stageText: (selector: string) => string | null;
-      readonly stageVideoTime: (selector: string) => number | null;
-      readonly stopAt: (ms: number) => void;
+      readonly syncVideo: (selector: string, ms: number) => Promise<number | null>;
       readonly text: (selector: string) => string | null;
-      readonly videoTime: (selector: string) => number | null;
     };
   }
 }

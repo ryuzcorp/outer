@@ -4,8 +4,8 @@ Design with real components. One [Ilha](https://ilha.build) component, styled wi
 
 ## Layout
 
-- `editor/` — the browser editor (canvas, cards, frames, inspector, `timeline/`, the `outer/` Outer-channel client). `editor/studio/` holds the artboard pool and live store.
-- `server/` — the worker: `auth.ts` (token cookie), `accounts.ts` (Outer token sign-in), `studio-token.ts` (token verification, shared by pages, sockets and agents), `db.ts` (D1 store), `projects.ts` (project CRUD), `room-auth.ts` (upgrade authorization), `oauth-client.ts`, `signin.ts`, `session.ts` (the cookie jar), `artboard.ts`, `oauth.ts` + `outer.ts` (the publish connection), and `server/live/` (one Y.Doc per project: `room.ts`, `room-actions.ts`, `pool.ts`, `durable.ts`, `memory-store.ts`, `agent.ts`, `budgets.ts`, `limits.ts`, plus `proof/`).
+- `editor/` — the browser editor (canvas, cards, frames, inspector, `timeline/`, `export/`, the `outer/` Outer-channel client). `editor/studio/` holds the artboard pool and live store.
+- `server/` — the worker: `auth.ts` (token cookie), `accounts.ts` (Outer token sign-in), `studio-token.ts` (token verification, shared by pages, sockets and agents), `db.ts` (D1 store), `projects.ts` (project CRUD), `room-auth.ts` (upgrade authorization), `oauth-client.ts`, `signin.ts`, `session.ts` (the cookie jar), `artboard.ts`, `oauth.ts` + `outer.ts` + `site-record.ts` (the publish connection), and `server/live/` (one Y.Doc per project: `room.ts`, `room-actions.ts`, `pool.ts`, `durable.ts`, `memory-store.ts`, `agent.ts`, `budgets.ts`, `limits.ts`, plus `proof/`).
 - `routes/` — `auth/*` (Outer sign-in/sign-out, client document), `outer/*` (the publish connection), `studio/live/[project].ws.ts` (the live socket), `studio/projects.ts` + `studio/projects/[id].ts` (provisioning, rename, delete), `agent.ts` (the agent endpoint, called through Outer), `frame.html.ts` (the sandboxed frame page).
 - `pages/` — `/` (straight to sign-in, or the project list), `/p/[id]` (the editor), `/sample` (local-only canvas without an account).
 - `packages/areia` — the component model: `src/source` (parse `.tsx` to values), `src/stage` (the frame runtime, scheduler, artboard-host pool), `src/live` (Yjs doc, manifest, validation), `src/compiler`, `src/website`, `src/runtime`.
@@ -25,13 +25,17 @@ bun server/live/proof/run.ts --target URL --session-cookie C --outer-token T --k
 bun server/live/proof/keystroke.ts --target URL --session-cookie C --outer-token T --kill-cmd S  # typing proof, real server only
 ```
 
-Preview suites use fixed ports in the 5250s: 5252 canvas, 5253 pictures, 5254 hostile, 5255 website, 5256 live-prod, 5257 exfil, 5259 bench/artboard origins (`vp preview --port 53xx`, kill what you start). The sign-in suites (`studio-live`, the proofs) run the worker in a Void test app with `OUTER_URL` and `STUDIO_SECRET` pointed at the fake Outer in `test/fake-outer.ts`, then drive real HTTP, sockets and `/agent` against it (the real `OUTER_URL` and a real account in `vp preview` for the browser suites).
+Preview suites use fixed ports in the 5250s: 5252 canvas, 5253 pictures, 5254 hostile, 5255 website, 5256 live-prod, 5257 exfil, 5250 export, 5259 bench/artboard origins (`vp preview --port 53xx`, kill what you start). The sign-in suites (`studio-live`, the proofs) run the worker in a Void test app with `OUTER_URL` and `STUDIO_SECRET` pointed at the fake Outer in `test/fake-outer.ts`, then drive real HTTP, sockets and `/agent` against it (the real `OUTER_URL` and a real account in `vp preview` for the browser suites).
 
 TypeScript stays on 7.1.2 (the site catalog holds 6.0.3) because this tree was built and typechecked under 7; unify only after verifying the studio tree under 6.
 
 ## Architecture
 
 Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (no `toBlob`; Chrome runs blob encoding as a 1 s-deferred idle task and it cliffs at ~1 s). Three hidden frames take one picture at a time each; a picture that misses its 3 s deadline costs the frame, and an artboard that silences two fresh frames gets an error card. The editor keeps each picture as a finished `<canvas>`, so a card that scrolls back into view shows it again without a new picture. A hidden frame must really be painted (not covered, not transparent, not off-screen), or Chrome paints it once a second. Live: person and agent share one Y.Doc per project in one Durable Object cell, synced over the existing WebSocket with state vectors; updates are idempotent, so the network may lose, duplicate or reorder them. Persistence lands before broadcast, so a restart can only lose what nobody was told about.
+
+## Export
+
+`editor/export/` draws in a sandboxed frame of its own, never in the editor: the editor asks for one frame at an exact time (`render`), gets an `ImageBitmap`, and encodes it (PNG, or H.264 through `areia/stage/export`). Sounds come back as project file paths or `data:` URLs; the editor reads nothing else. The website (`areia/website`) is the VICE `app` template with one page per artboard that has an address, over only the files those pages import; it passes the template's `check`. Publishing sends that site through `/outer/publish`; the browser remembers the app per project. Each publish records the files it wrote and their git blob ids in `pages/_site/studio-files.json` (`server/site-record.ts`). Publishing again deletes only recorded files the site no longer has. When a recorded file was changed since, or a hand-made page sits at an address the site wants, `/outer/publish` answers 409 with `code: "changed"` and the files, and writes only when asked again with `replace: true`.
 
 ## Security model
 

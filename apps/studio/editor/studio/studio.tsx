@@ -32,6 +32,7 @@ import { atom, untrack, watch } from "ilha";
 import type { AtomHandle } from "ilha";
 import { History, Moon, Redo2, Sun, Undo2 } from "lucide";
 
+import { ExportButton } from "../export/export-dialog.tsx";
 import { Icon } from "../icon.tsx";
 import { resolveSelection } from "../selection.ts";
 import type { Selection } from "../selection.ts";
@@ -1987,6 +1988,16 @@ export const Studio = () => {
           </span>
         ) : (
           <span {...stylex.attrs(styles.status)} role="status" />
+        )}
+        {backed ? null : (
+          <ExportButton
+            key="export"
+            artboards={state.manifest.artboards}
+            build={box().project}
+            files={state.shown}
+            selected={selectedId()}
+            time={timeOf}
+          />
         )}
         <Tooltip>
           <TooltipTrigger

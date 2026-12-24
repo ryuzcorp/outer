@@ -145,6 +145,7 @@ jobs:
           --exclude test/hostile.test.ts
           --exclude test/exfil.test.ts
           --exclude test/studio-auth-loss.test.ts
+          --exclude test/export.test.ts
 
   # Browser suites, one file at a time: each builds the Studio app through
   # the serialized builder in test/serve.ts, so files must not run in
@@ -183,6 +184,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
       - run: cd apps/studio && bunx playwright install --with-deps chromium
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg # the export suite decodes its pictures and videos
+      - run: vp -C apps/studio test run test/export.test.ts
       - run: vp -C apps/studio test run test/website.test.ts
       - run: vp -C apps/studio test run test/hostile.test.ts
       - run: vp -C apps/studio test run test/exfil.test.ts

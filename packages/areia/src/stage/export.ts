@@ -1,49 +1,47 @@
-import type { Composition } from "../runtime/composition.ts";
+/**
+ * Frames in, MP4 out. The caller draws the frames elsewhere (a sandboxed
+ * frame), so this side never touches project code.
+ */
+
 import { frameCount, frameTime } from "../runtime/composition.ts";
 import { AreiaError } from "../runtime/error.ts";
 import type { AudioTrack } from "./audio.ts";
-import { readAudio } from "./audio.ts";
 import { createMp4Sink } from "./sink.ts";
-import { openStage } from "./stage.ts";
 
-export type VideoCodec = "avc" | "vp9" | "av1";
-
-export interface ExportVideoOptions {
-  readonly composition: Composition;
-  readonly codec: VideoCodec;
+export interface VideoFrames {
+  /** Even, in pixels: H.264 cannot hold an odd side. */
+  readonly width: number;
+  readonly height: number;
+  readonly frameRate: number;
+  /** Milliseconds. */
+  readonly duration: number;
   /** Target video bitrate in bits per second. */
   readonly bitrate: number;
+  readonly tracks: readonly AudioTrack[];
+  /** The bytes of one track's source; the caller decides what it may read. */
+  readonly sound: (src: string) => ArrayBuffer | Promise<ArrayBuffer>;
+  /** The picture at `ms`. A pixel larger than the video is cut off. */
+  readonly draw: (ms: number) => Promise<ImageBitmap>;
   readonly onFrame?: (done: number, total: number) => void;
   readonly signal?: AbortSignal;
 }
 
-const aborted = (): AreiaError => new AreiaError("EXPORT_ABORTED", "export aborted");
-
 const checkAborted = (signal: AbortSignal | undefined): void => {
   if (signal?.aborted === true) {
-    throw aborted();
+    throw new AreiaError("EXPORT_ABORTED", "export aborted");
   }
 };
 
 /**
- * Fetch, decode and mix tracks into one buffer of exactly `duration` ms with
- * volume and fades applied. `undefined` durations play to the end.
+ * Decode and mix tracks into one buffer of exactly `duration` ms with volume
+ * and fades applied. `undefined` durations play to the end.
  */
-const mixAudio = async (options: {
-  readonly duration: number;
-  readonly tracks: readonly AudioTrack[];
-  readonly signal?: AbortSignal;
-}): Promise<AudioBuffer> => {
-  const { duration, signal, tracks } = options;
-
-  if (globalThis.OfflineAudioContext === undefined) {
-    throw new AreiaError(
-      "EXPORT_UNSUPPORTED",
-      "audio mixing needs OfflineAudioContext, which is unavailable in this browser",
-    );
-  }
-
-  checkAborted(signal);
+const mixAudio = async ({
+  duration,
+  signal,
+  sound,
+  tracks,
+}: Pick<VideoFrames, "duration" | "signal" | "sound" | "tracks">): Promise<AudioBuffer> => {
   const rate = 48_000;
   const total = Math.max(1, Math.round((duration * rate) / 1000));
 
@@ -52,41 +50,20 @@ const mixAudio = async (options: {
   );
 
   const offline = new OfflineAudioContext(2, total, rate);
-
-  if (active.length === 0) {
-    return offline.startRendering();
-  }
-
   const sources = [...new Set(active.map((track) => track.src))];
 
   const decoded = new Map<string, AudioBuffer>(
     await Promise.all(
       sources.map(async (src): Promise<[string, AudioBuffer]> => {
+        const bytes = await sound(src);
         checkAborted(signal);
 
         try {
-          const response = await fetch(src, { signal });
-
-          if (!response.ok) {
-            throw new Error(`HTTP ${String(response.status)}`);
-          }
-
-          try {
-            return [src, await offline.decodeAudioData(await response.arrayBuffer())];
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-
-            throw new AreiaError("RENDER_FAILED", `cannot decode audio "${src}": ${detail}`);
-          }
+          return [src, await offline.decodeAudioData(bytes)];
         } catch (error) {
-          checkAborted(signal);
-
-          if (error instanceof AreiaError) {
-            throw error;
-          }
-
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new AreiaError("RENDER_FAILED", `cannot fetch audio "${src}": ${detail}`);
+          throw new AreiaError("RENDER_FAILED", "a sound in this video could not be read", {
+            cause: error,
+          });
         }
       }),
     ),
@@ -145,109 +122,114 @@ const mixAudio = async (options: {
   return offline.startRendering();
 };
 
-/** Render one frame and return it as a PNG blob. */
-export const exportStill = async (options: {
-  readonly at: number;
-  readonly composition: Composition;
-}): Promise<Blob> => {
-  const { at, composition } = options;
-  const stage = await openStage(composition);
-
-  try {
-    const canvas = await stage.draw(at);
-
-    const { promise, reject, resolve } = Promise.withResolvers<Blob>();
-    canvas.toBlob((result) => {
-      if (result === null) {
-        reject(new AreiaError("RENDER_FAILED", `failed encoding PNG at ${String(at)}ms`));
-      } else {
-        resolve(result);
-      }
-    }, "image/png");
-
-    return promise;
-  } finally {
-    stage.dispose();
-  }
-};
-
 /**
  * Render every frame to MP4 through WebCodecs, with an AAC audio track when
- * the composition has any. The file is buffered in memory.
+ * there is sound. The file is buffered in memory.
  */
-export const exportVideo = async (options: ExportVideoOptions): Promise<Blob> => {
-  const { bitrate, codec, composition, onFrame, signal } = options;
+export const encodeVideo = async (options: VideoFrames): Promise<Blob> => {
+  const { bitrate, draw, duration, frameRate, height, onFrame, signal, tracks, width } = options;
 
   if (globalThis.VideoEncoder === undefined) {
-    throw new AreiaError(
-      "EXPORT_UNSUPPORTED",
-      "video export needs HTTPS or localhost (WebCodecs is unavailable on insecure pages)",
-    );
+    throw new AreiaError("EXPORT_UNSUPPORTED", "this browser cannot make videos");
   }
 
   checkAborted(signal);
-  const stage = await openStage(composition);
+  const audio = tracks.length === 0 ? undefined : await mixAudio(options);
+  const chunks: { readonly data: Uint8Array; readonly position: number }[] = [];
+
+  const sink = await createMp4Sink({
+    audio,
+    bitrate,
+    frameRate,
+    height,
+    width,
+    write: (data, position) => {
+      chunks.push({ data, position });
+    },
+  });
+
+  /** Cuts an odd last row or column off a picture larger than the video. */
+  let cut: OffscreenCanvasRenderingContext2D | null = null;
+
+  const fit = (bitmap: ImageBitmap): CanvasImageSource => {
+    if (bitmap.width === width && bitmap.height === height) {
+      return bitmap;
+    }
+
+    cut ??= new OffscreenCanvas(width, height).getContext("2d");
+
+    if (cut === null) {
+      throw new AreiaError("EXPORT_UNSUPPORTED", "this browser cannot make videos");
+    }
+
+    cut.drawImage(bitmap, 0, 0);
+
+    return cut.canvas;
+  };
+
+  const total = frameCount({ duration, frameRate });
+
+  // The next frame is drawn while this one encodes, so one is always on the
+  // way; its failure is heard when the loop awaits it.
+  const request = (frame: number): Promise<ImageBitmap> => {
+    const drawn = draw(frameTime({ frameRate }, frame));
+    drawn.catch(() => null);
+
+    return drawn;
+  };
+
+  let next = request(0);
 
   try {
-    const tracks: readonly AudioTrack[] = readAudio(stage.root);
+    for (let frame = 0; frame < total; frame += 1) {
+      checkAborted(signal);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- frames encode in order.
+      const bitmap = await next;
 
-    const mixed =
-      tracks.length === 0
-        ? undefined
-        : await mixAudio({ duration: composition.duration, signal, tracks });
+      try {
+        checkAborted(signal);
 
-    const chunks: { readonly data: Uint8Array; readonly position: number }[] = [];
+        if (frame + 1 < total) {
+          next = request(frame + 1);
+        }
 
-    const sink = await createMp4Sink({
-      audio: mixed,
-      bitrate,
-      codec,
-      frameRate: composition.frameRate,
-      height: composition.height,
-      width: composition.width,
-      write: (data, position) => {
-        chunks.push({ data, position });
-      },
-    });
+        // oxlint-disable-next-line eslint/no-await-in-loop -- encoder backpressure.
+        await sink.add(fit(bitmap), frame / frameRate, 1 / frameRate);
+      } finally {
+        bitmap.close();
+      }
+
+      onFrame?.(frame + 1, total);
+    }
+
+    await sink.finalize();
+  } catch (error) {
+    // Closing a picture already closed does nothing.
+    void next.then(
+      (bitmap) => bitmap.close(),
+      () => null,
+    );
 
     try {
-      const total = frameCount(composition);
-
-      for (let frame = 0; frame < total; frame += 1) {
-        checkAborted(signal);
-        // oxlint-disable-next-line eslint/no-await-in-loop -- frames must encode in order under encoder backpressure.
-        const canvas = await stage.draw(frameTime(composition, frame));
-        checkAborted(signal);
-        // oxlint-disable-next-line eslint/no-await-in-loop -- frames must encode in order under encoder backpressure.
-        await sink.add(canvas, frame / composition.frameRate, 1 / composition.frameRate);
-        onFrame?.(frame + 1, total);
-      }
-
-      await sink.finalize();
-    } catch (error) {
-      try {
-        await sink.cancel();
-      } catch {
-        // Keep the original error; a broken sink must not mask it.
-      }
-
-      throw error;
+      await sink.cancel();
+    } catch {
+      // Keep the original error; a broken sink must not mask it.
     }
 
-    let size = 0;
-
-    for (const chunk of chunks) {
-      size = Math.max(size, chunk.position + chunk.data.length);
-    }
-
-    const file = new Uint8Array(size);
-
-    for (const chunk of chunks) {
-      file.set(chunk.data, chunk.position);
-    }
-
-    return new Blob([file], { type: "video/mp4" });
-  } finally {
-    stage.dispose();
+    throw error;
   }
+
+  let size = 0;
+
+  for (const chunk of chunks) {
+    size = Math.max(size, chunk.position + chunk.data.length);
+  }
+
+  const file = new Uint8Array(size);
+
+  for (const chunk of chunks) {
+    file.set(chunk.data, chunk.position);
+  }
+
+  return new Blob([file], { type: "video/mp4" });
 };

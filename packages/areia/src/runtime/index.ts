@@ -2,7 +2,7 @@
  * What a project imports as `areia`. These files also ship inside exported
  * websites, so this directory imports nothing but Ilha and StyleX.
  */
-export { composition, frameCount, frameTime } from "./composition.ts";
+export { composition, frameCount, frameTime, viewOf } from "./composition.ts";
 
 export type { Composition, Size } from "./composition.ts";
 

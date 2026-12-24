@@ -13,10 +13,14 @@ import * as ilha from "ilha";
 
 import { runEntry } from "../compiler/run.ts";
 import { SOURCE_ATTRIBUTE } from "../project.ts";
+import { readAudio } from "./audio.ts";
+import { clipOffset } from "./clips.ts";
 import { createClock } from "./clock.ts";
 import type { Clock } from "./clock.ts";
-import { parseEditorMessage } from "./protocol.ts";
+import { MAX_PICTURE_SIDE, MAX_SHOT_PIXELS, parseEditorMessage } from "./protocol.ts";
 import type { EditorMessage, FrameBox, FrameMessage, FrameStyle } from "./protocol.ts";
+import { createSurface, mediaReady, settledTime } from "./render.ts";
+import type { Surface } from "./render.ts";
 
 interface PaintCanvas extends HTMLCanvasElement {
   readonly requestPaint: () => void;
@@ -127,9 +131,13 @@ interface Loaded {
   unmount: (() => void) | undefined;
   clock: Clock | null;
   time: number;
-  duration: number | null;
   playing: boolean;
   playHandle: number;
+  /** The artboard's own size; a full-length picture grows past it. */
+  readonly width: number;
+  readonly height: number;
+  /** Imported files back from their data URLs, to name a sound by its file. */
+  readonly files: ReadonlyMap<string, string>;
 }
 
 const post = (message: FrameMessage, transfer?: Transferable[]): void =>
@@ -196,10 +204,9 @@ const seekTo = (loaded: Loaded, ms: number): void => {
  * hidden frame just before each picture, and the new size arrives here on
  * its own time: until then `100vh` still means the previous artboard.
  */
-const sized = async (stage: HTMLElement): Promise<void> => {
+const sized = async (width: number, height: number): Promise<void> => {
   const fits = (): boolean =>
-    Math.abs(window.innerWidth - stage.clientWidth) <= 1 &&
-    Math.abs(window.innerHeight - stage.clientHeight) <= 1;
+    Math.abs(window.innerWidth - width) <= 1 && Math.abs(window.innerHeight - height) <= 1;
 
   if (fits()) {
     return;
@@ -235,7 +242,7 @@ const snapshot = async (
     return;
   }
 
-  await sized(stage);
+  await sized(stage.clientWidth, stage.clientHeight);
 
   const width = Math.max(1, Math.round(stage.clientWidth * scale));
   const height = Math.max(1, Math.round(stage.clientHeight * scale));
@@ -333,6 +340,122 @@ const snapshot = async (
   }
 };
 
+const supportsElementImage = (): boolean => {
+  // SAFETY: CanvasRenderingContext2D exists in any browser; the shape only names the one property read.
+  const rendering = globalThis.CanvasRenderingContext2D as { prototype: object };
+
+  return "drawElementImage" in rendering.prototype;
+};
+
+/** Hold everything on the stage at `ms`, script-driven animations included. */
+const holdAt = (loaded: Loaded, stage: HTMLElement, ms: number): void => {
+  seekTo(loaded, ms);
+
+  for (const animation of stage.getAnimations({ subtree: true })) {
+    if (animation instanceof CSSAnimation) {
+      continue;
+    }
+
+    // SAFETY: animations found under the stage target elements or their pseudo-elements.
+    const target = (animation.effect as KeyframeEffect | null)?.target;
+
+    if (target) {
+      animation.currentTime = ms - clipOffset(target);
+    }
+  }
+};
+
+/** Draw one export frame and post it back. */
+const render = async (
+  loaded: Loaded,
+  stage: HTMLElement,
+  surface: () => Surface,
+  message: Extract<EditorMessage, { kind: "render" }>,
+): Promise<void> => {
+  const { requestId } = message;
+  const { token } = loaded;
+
+  try {
+    if (!supportsElementImage()) {
+      throw new Error("exporting needs Chrome or Edge 157 or later");
+    }
+
+    if (loaded.clock === null) {
+      throw new Error("the artboard has not loaded");
+    }
+
+    stopPlay(loaded);
+    await sized(loaded.width, loaded.height);
+    const drawing = surface();
+    stage.style.height = `${String(loaded.height)}px`;
+    stage.style.background = message.transparent ? "transparent" : "#fff";
+
+    const ms = message.ms ?? settledTime(stage, loaded.clock);
+    holdAt(loaded, stage, ms);
+    await mediaReady(stage, ms);
+
+    if (message.full && stage.scrollHeight > loaded.height) {
+      stage.style.height = `${String(stage.scrollHeight)}px`;
+      holdAt(loaded, stage, ms);
+      await mediaReady(stage, ms);
+    }
+
+    const width = Math.round(stage.clientWidth * message.scale);
+    const height = Math.round(stage.clientHeight * message.scale);
+
+    if (width > MAX_PICTURE_SIDE || height > MAX_PICTURE_SIDE || width * height > MAX_SHOT_PIXELS) {
+      throw new Error(
+        `a ${String(width)} by ${String(height)} picture is too large; pick a smaller size`,
+      );
+    }
+
+    const bitmap = await drawing.draw(message.scale);
+
+    post(
+      {
+        bitmap,
+        height: bitmap.height,
+        kind: "rendered",
+        ok: true,
+        requestId,
+        token,
+        width: bitmap.width,
+      },
+      [bitmap],
+    );
+  } catch (error) {
+    post({
+      error: (error instanceof Error ? error.message : String(error)).slice(0, 1024),
+      kind: "rendered",
+      ok: false,
+      requestId,
+      token,
+    });
+  }
+};
+
+/** List the artboard's sounds, naming an imported file by its project path. */
+const listTracks = (loaded: Loaded, stage: HTMLElement, requestId: number): void => {
+  const { token } = loaded;
+
+  try {
+    const tracks = readAudio(stage).map((track) => ({
+      ...track,
+      src: loaded.files.get(track.src) ?? track.src,
+    }));
+
+    post({ kind: "tracks", ok: true, requestId, token, tracks });
+  } catch (error) {
+    post({
+      error: (error instanceof Error ? error.message : String(error)).slice(0, 1024),
+      kind: "tracks",
+      ok: false,
+      requestId,
+      token,
+    });
+  }
+};
+
 const load = async (
   loaded: Loaded | null,
   message: Extract<EditorMessage, { kind: "load" }>,
@@ -357,7 +480,9 @@ const load = async (
 
   const next: Loaded = {
     clock: null,
-    duration: message.duration,
+    files: new Map(Object.entries(message.assets).map(([path, url]) => [url, path])),
+    height: message.height,
+    width: message.width,
     playHandle: 0,
     playing: false,
     time: message.time,
@@ -486,6 +611,14 @@ const main = (): void => {
   document.body.append(stage);
 
   let loaded: Loaded | null = null;
+  /** One drawing surface per document, made by the first export frame. */
+  let drawing: Surface | null = null;
+
+  const surface = (): Surface => {
+    drawing ??= createSurface(stage);
+
+    return drawing;
+  };
 
   /**
    * The latest load's token, kept ahead of the load itself: a slow boot
@@ -645,6 +778,22 @@ const main = (): void => {
         if (loaded) {
           stopPlay(loaded);
           void snapshot(loaded, stage, message.scale, message.requestId);
+        }
+
+        break;
+      }
+
+      case "render": {
+        if (loaded) {
+          void render(loaded, stage, surface, message);
+        }
+
+        break;
+      }
+
+      case "tracks": {
+        if (loaded) {
+          listTracks(loaded, stage, message.requestId);
         }
 
         break;

@@ -10,7 +10,6 @@ import {
 } from "mediabunny";
 
 import { AreiaError } from "../runtime/error.ts";
-import type { VideoCodec } from "./export.ts";
 
 /** One video track fed canvas by canvas, finalized to MP4. */
 export interface VideoSink {
@@ -44,33 +43,29 @@ const ensureAac = async (buffer: AudioBuffer): Promise<void> => {
   }
 
   if (!(await canEncodeAudio("aac", config))) {
-    throw new AreiaError(
-      "EXPORT_UNSUPPORTED",
-      `AAC audio is not encodable in this browser (${String(buffer.sampleRate)} Hz)`,
-    );
+    throw new AreiaError("EXPORT_UNSUPPORTED", "this browser cannot add sound to an MP4 video");
   }
 };
 
 /**
- * MP4 through WebCodecs, with an AAC track when `audio` is mixed. `write`
+ * H.264 in MP4 through WebCodecs, with an AAC track when `audio` is mixed. `write`
  * receives every chunk with its byte position (positions may repeat or go
  * back; the muxer patches headers).
  */
 export const createMp4Sink = async (options: {
   readonly audio?: AudioBuffer;
   readonly bitrate: number;
-  readonly codec: VideoCodec;
   readonly frameRate: number;
   readonly height: number;
   readonly width: number;
   readonly write: (chunk: Uint8Array, position: number) => void | Promise<void>;
 }): Promise<VideoSink> => {
-  const { audio, bitrate, codec, frameRate, height, width, write } = options;
+  const { audio, bitrate, frameRate, height, width, write } = options;
 
-  if (!(await canEncodeVideo(codec, { bitrate, frameRate, height, width }))) {
+  if (!(await canEncodeVideo("avc", { bitrate, frameRate, height, width }))) {
     throw new AreiaError(
       "EXPORT_UNSUPPORTED",
-      `codec "${codec}" is not encodable at ${String(width)}x${String(height)}@${String(frameRate)}fps`,
+      `this browser cannot make a ${String(width)} by ${String(height)} MP4 video`,
     );
   }
 
@@ -87,7 +82,7 @@ export const createMp4Sink = async (options: {
     target: new StreamTarget(writable),
   });
 
-  const source = new VideoSampleSource({ bitrate, codec });
+  const source = new VideoSampleSource({ bitrate, codec: "avc" });
   output.addVideoTrack(source, { frameRate });
 
   const audioSource =

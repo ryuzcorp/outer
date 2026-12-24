@@ -16,6 +16,10 @@ export interface Composition extends Size {
   readonly view: Component;
 }
 
+/** What a website shows for a file's default export. */
+export const viewOf = (entry: Component | Composition): Component =>
+  "view" in entry ? entry.view : entry;
+
 const requirePositive = (label: string, value: number): void => {
   if (!Number.isFinite(value) || value <= 0) {
     throw new AreiaError("COMPOSITION_INVALID", `${label} must be a positive number, got ${value}`);
