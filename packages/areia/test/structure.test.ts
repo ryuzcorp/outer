@@ -4,6 +4,7 @@ import { AreiaError } from "../src/runtime/error.ts";
 import { newArtboardSource } from "../src/source/artboard.ts";
 import { diffToEdit } from "../src/live/index.ts";
 import { readElements } from "../src/source/elements.ts";
+import { readStyle } from "../src/source/style.ts";
 import {
   duplicateElement,
   insertElement,
@@ -527,5 +528,94 @@ test("random sequences of 200 structure edits always compile and undo by diff", 
     }
 
     expect(files).toEqual(start);
+  }
+});
+
+const parseHex = (value: string): readonly [number, number, number] => [
+  Number.parseInt(value.slice(1, 3), 16),
+  Number.parseInt(value.slice(3, 5), 16),
+  Number.parseInt(value.slice(5, 7), 16),
+];
+
+const luminance = (hex: string): number => {
+  const [r, g, b] = parseHex(hex).map((channel) => {
+    const unit = channel / 255;
+
+    return unit <= 0.03928 ? unit / 12.92 : ((unit + 0.055) / 1.055) ** 2.4;
+  });
+
+  return 0.2126 * (r ?? 0) + 0.7152 * (g ?? 0) + 0.0722 * (b ?? 0);
+};
+
+const contrast = (first: string, second: string): number => {
+  const [light, dark] = [luminance(first), luminance(second)].toSorted((a, b) => b - a);
+
+  return ((light ?? 0) + 0.05) / ((dark ?? 0) + 0.05);
+};
+
+const colorDistance = (first: string, second: string): number => {
+  const [r1, g1, b1] = parseHex(first);
+  const [r2, g2, b2] = parseHex(second);
+
+  return Math.hypot(r1 - r2, g1 - g2, b1 - b2);
+};
+
+test("new element default colors stay visible on page, image and video artboards", () => {
+  const kinds: readonly ElementKind[] = [
+    "box",
+    "button",
+    "circle",
+    "column",
+    "heading",
+    "line",
+    "link",
+    "row",
+    "text",
+  ];
+
+  for (const board of ["page", "image", "video"] as const) {
+    const base = newArtboardSource(board, "Demo");
+    const rootStyle = new Map(readStyle(base, "styles.root").map((s) => [s.property, s.value]));
+    const bg = rootStyle.get("backgroundColor") ?? "#ffffff";
+    const fg = rootStyle.get("color") ?? "#0f172a";
+
+    for (const kind of kinds) {
+      const edit = insertElement(base, kind, at(base, "<div"), "inside");
+
+      if (edit.start === null) {
+        throw new Error(`insert ${kind} failed`);
+      }
+
+      const element = readElements(edit.source).find((entry) => entry.start === edit.start);
+      const styleId = element?.styles.at(-1);
+
+      if (styleId === undefined) {
+        throw new Error(`no style for ${kind}`);
+      }
+
+      const props = new Map(readStyle(edit.source, styleId).map((s) => [s.property, s.value]));
+      const fill = props.get("backgroundColor");
+      const border = props.get("borderColor");
+      const text = props.get("color");
+
+      if (fill?.startsWith("#")) {
+        const visible =
+          contrast(fill, bg) >= 1.45 ||
+          colorDistance(fill, bg) >= 120 ||
+          (border?.startsWith("#") === true && contrast(border, bg) >= 1.45);
+
+        expect(visible, `${kind} fill ${fill} on ${board} (${bg})`).toBe(true);
+      }
+
+      if (text !== undefined) {
+        const effectiveText = text === "inherit" ? fg : text;
+        const surface = fill?.startsWith("#") ? fill : bg;
+
+        expect(
+          contrast(effectiveText, surface),
+          `${kind} text ${effectiveText} on ${board} surface ${surface}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   }
 });
