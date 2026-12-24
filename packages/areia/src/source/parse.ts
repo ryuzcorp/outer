@@ -105,26 +105,30 @@ export const isStringLiteral = (source: string, node: Node): node is StringLiter
 const isNode = (value: unknown): value is Node =>
   value instanceof Object && "type" in value && "start" in value && "end" in value;
 
+/** The nodes directly under `node`. */
+export const childNodes = (node: Node): Node[] =>
+  Object.values(node)
+    .flatMap((value) => (Array.isArray(value) ? value : [value]))
+    .filter((item) => isNode(item));
+
 /** Every node under `roots`, parents before children. oxc's own `Visitor`
  *  is Node-only, so the walk stays: the browser entry does not export it. */
-export const walk = (roots: readonly Node[], visit: (node: Node) => void): void => {
-  const stack: Node[] = [...roots];
-  let node = stack.pop();
+export const walk = (
+  roots: readonly Node[],
+  visit: (node: Node, parent: Node | undefined) => void,
+): void => {
+  const stack: [Node, Node | undefined][] = roots.map((root) => [root, undefined]);
+  let next = stack.pop();
 
-  while (node !== undefined) {
-    visit(node);
+  while (next !== undefined) {
+    const [node, parent] = next;
+    visit(node, parent);
 
-    for (const value of Object.values(node)) {
-      const items = Array.isArray(value) ? value : [value];
-
-      for (const item of items) {
-        if (isNode(item)) {
-          stack.push(item);
-        }
-      }
+    for (const child of childNodes(node)) {
+      stack.push([child, node]);
     }
 
-    node = stack.pop();
+    next = stack.pop();
   }
 };
 
@@ -181,7 +185,7 @@ export const importedNames = (
 };
 
 /** Texts that call StyleX `create` in this module, e.g. `stylex.create`. */
-const createCallees = (source: string, body: readonly Node[]): Set<string> => {
+export const createCallees = (source: string, body: readonly Node[]): Set<string> => {
   const { named, namespaces } = importedNames(source, body, "@stylexjs/stylex");
   const callees = new Set<string>();
 
