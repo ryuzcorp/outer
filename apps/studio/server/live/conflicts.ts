@@ -114,7 +114,10 @@ export const beforeUpdate = (
   const { ds, structs } = Y.decodeUpdate(update);
 
   // Text goes in front of the next character its author sees, so in front of
-  // a removed one means they missed the removal. An undo puts text back there.
+  // a removed one means they missed the removal. With the text behind it
+  // removed too, by someone else or by this update replacing it, it lands
+  // inside what was removed; else it only stands beside it. An undo puts
+  // text back there.
   const overlaps =
     deletesGone(doc, ds) ||
     structs.some((struct) => {
@@ -122,9 +125,18 @@ export const beforeUpdate = (
         return false;
       }
 
-      return restores
-        ? alreadyBack(doc, struct, since)
-        : struct.rightOrigin !== null && isGone(structAt(doc, struct.rightOrigin));
+      if (restores) {
+        return alreadyBack(doc, struct, since);
+      }
+
+      const { origin, rightOrigin } = struct;
+
+      return (
+        origin !== null &&
+        rightOrigin !== null &&
+        isGone(structAt(doc, rightOrigin)) &&
+        (Y.isDeleted(ds, origin) || isGone(structAt(doc, origin)))
+      );
     });
 
   const unseen = [...state].some(([client, clock]) => (since.get(client) ?? 0) < clock);

@@ -1,5 +1,15 @@
 import { compileEntries } from "areia/compiler";
-import { StudioClient, diffToEdits, parseClient, parseCode, walkCode } from "areia/live";
+import {
+  FILES_MAP,
+  StudioClient,
+  decodeUpdate,
+  diffToEdits,
+  encodeUpdate,
+  faultsIn,
+  parseClient,
+  parseCode,
+  walkCode,
+} from "areia/live";
 import type { ServerMessage } from "areia/live";
 import {
   findText,
@@ -11,6 +21,7 @@ import {
 } from "areia/source";
 import type { ElementKind, Layer } from "areia/source";
 import { expect, test } from "vite-plus/test";
+import * as Y from "yjs";
 
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
@@ -25,7 +36,9 @@ import type { RoomSender } from "../server/live/room.ts";
  * attribute must be exactly one written value; an element's words may hold two
  * authors' words side by side, but only whole ones. Every tab must end with the
  * room's copy. The room may leave out a change it cannot put together with
- * another. A failure names its seed, and the same seed replays it.
+ * another, but only one that meets something its author had not seen: it
+ * touches or borders a place someone else changed, or would break the file.
+ * A failure names its seed, and the same seed replays it.
  */
 
 const FILE = "pages/a.tsx";
@@ -275,6 +288,96 @@ const textTargets = (source: string): Layer[] =>
     );
   });
 
+/** An item's characters from the first to the last, counted in what still stands. */
+interface Span {
+  readonly from: number;
+  readonly item: Y.Item;
+  readonly to: number;
+}
+
+/** Every item of `text` in order, removed ones at the point where they were. */
+const spansOf = (text: Y.Text): Span[] => {
+  const spans: Span[] = [];
+  let at = 0;
+
+  for (let item = text._start; item !== null; item = item.right) {
+    const to = item.deleted ? at : at + item.length;
+    spans.push({ from: at, item, to });
+    at = to;
+  }
+
+  return spans;
+};
+
+/** The places of `clocks` items from `id` on, as far as `spans` hold them. */
+const placesOf = (spans: readonly Span[], id: Y.ID, clocks: number): [number, number][] =>
+  spans.flatMap(({ from, item, to }) => {
+    const first = Math.max(id.clock, item.id.clock);
+    const last = Math.min(id.clock + clocks, item.id.clock + item.length);
+
+    if (item.id.client !== id.client || first >= last) {
+      return [];
+    }
+
+    return [
+      item.deleted ? [from, to] : [from + first - item.id.clock, from + last - item.id.clock],
+    ];
+  });
+
+/** The places others changed that the author, holding `seen`, did not know of. */
+const unseenPlaces = (spans: readonly Span[], seen: Y.Snapshot): [number, number][] =>
+  spans.flatMap(({ from, item, to }) => {
+    const { client, clock } = item.id;
+    const known = seen.sv.get(client) ?? 0;
+
+    for (let at = clock; item.deleted && at < clock + item.length; at += 1) {
+      if (!Y.isDeleted(seen.ds, Y.createID(client, at))) {
+        return [[from, to]];
+      }
+    }
+
+    return clock + item.length > known
+      ? [[item.deleted ? from : from + Math.max(0, known - clock), to]]
+      : [];
+  });
+
+/**
+ * Whether `update`, made by an author who held `seen`, meets something they
+ * had not: a character it removes or writes next to stands where someone else
+ * changed the page, or the page with it in would be broken.
+ */
+const meetsUnseen = (before: Y.Doc, update: Uint8Array, seen: Y.Snapshot): boolean => {
+  const text = before.getMap<Y.Text>(FILES_MAP).get(FILE);
+
+  if (!text) {
+    return false;
+  }
+
+  const spans = spansOf(text);
+  const { ds, structs } = Y.decodeUpdate(update);
+
+  const touched = [
+    ...[...ds.clients].flatMap(([client, ranges]) =>
+      ranges.flatMap(({ clock, len }) => placesOf(spans, Y.createID(client, clock), len)),
+    ),
+    ...structs.flatMap((struct) =>
+      struct instanceof Y.Item
+        ? [struct.origin, struct.rightOrigin].flatMap((id) => (id ? placesOf(spans, id, 1) : []))
+        : [],
+    ),
+  ];
+
+  const unseen = unseenPlaces(spans, seen);
+
+  if (touched.some(([from, to]) => unseen.some(([start, end]) => from <= end && start <= to))) {
+    return true;
+  }
+
+  Y.applyUpdate(before, update);
+
+  return faultsIn(text.toString()).length > 0;
+};
+
 /** The room, its tabs and everything any of them ever wrote. */
 const openRoom = async (seed: number, tabs: number) => {
   const draw = generator(seed);
@@ -287,6 +390,11 @@ const openRoom = async (seed: number, tabs: number) => {
   const counts = new Map<string, number>();
   const values = new Set<string>();
   const texts = new Set<string>();
+
+  /** What a tab's document held when it made each of its updates. */
+  const held = new Map<string, Y.Snapshot>();
+  /** The tabs the room told that their last change was left out. */
+  const told = new Set<number>();
 
   /** The values and texts each tab has had on screen. */
   const shown = Array.from({ length: tabs }, () => ({
@@ -356,6 +464,7 @@ const openRoom = async (seed: number, tabs: number) => {
         wires[index]?.toClient.push(message);
       } else if (message.reason.startsWith("Someone changed")) {
         count("left out");
+        told.add(index);
       } else {
         throw new Error(`seed ${seed}: the room refused tab ${index}: ${message.reason}`);
       }
@@ -377,8 +486,26 @@ const openRoom = async (seed: number, tabs: number) => {
       }
     }
 
+    // The room's page as it was, in case this change is left out of it.
+    const before = new Y.Doc({ gc: false });
+
+    if (message.type === "sync.update") {
+      Y.applyUpdate(before, Y.encodeStateAsUpdate(project["doc"]));
+    }
+
     await onMessage(pool, rates, PROJECT, `c${index}`, `c${index}`, message, senderFor(index));
     check(`tab ${index} sent`);
+
+    if (told.delete(index) && message.type === "sync.update") {
+      const seen = held.get(message.update);
+      const overlapping = seen && meetsUnseen(before, decodeUpdate(message.update), seen);
+
+      if (!overlapping) {
+        throw new Error(
+          `seed ${seed}: the room left out tab ${index}'s change, which met nothing unseen\n${serverFile()}`,
+        );
+      }
+    }
   };
 
   const toTab = (index: number): void => {
@@ -439,6 +566,18 @@ const openRoom = async (seed: number, tabs: number) => {
     );
 
     client.doc.clientID = 10 + index;
+    const snapshots = new WeakMap<Y.Transaction, Y.Snapshot>();
+
+    client.doc.on("beforeTransaction", (transaction: Y.Transaction) => {
+      snapshots.set(transaction, Y.snapshot(client.doc));
+    });
+    client.doc.on("update", (update: Uint8Array, _origin, _doc, transaction) => {
+      const snapshot = snapshots.get(transaction);
+
+      if (transaction.local && snapshot) {
+        held.set(encodeUpdate(update), snapshot);
+      }
+    });
     wires.push(wire);
     clients.push(client);
     client.connect();
