@@ -15,7 +15,7 @@ import { writeCard } from "./cards.ts";
 import type { CardStore } from "./cards.ts";
 import type { Commands } from "./commands.ts";
 import type { FrameHost } from "./frames.ts";
-import { locateLayer, pixels, styleValues } from "./model.ts";
+import { locateLayer, pixels, sizeStyles, styleValues } from "./model.ts";
 import type { SourceModel } from "./model.ts";
 import type { Studio } from "./store.ts";
 
@@ -373,8 +373,16 @@ export const createDirect = (context: DirectContext): Direct => {
         },
         edge,
         (size) => {
-          if (stillSelected(held)) {
-            context.commands().styles(size);
+          if (!stillSelected(held)) {
+            return;
+          }
+
+          const element = context.element();
+
+          if (element) {
+            const code = String(studio.state().files.get(element.file) ?? "");
+            const values = styleValues(code, element.source.styles);
+            context.commands().styles(sizeStyles(values, element.source.tag, size));
           }
         },
       );

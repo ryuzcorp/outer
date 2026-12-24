@@ -314,8 +314,8 @@ export class SnapshotQueue {
         entry.reject(
           new ArtboardShotError(
             message === "frame flooded, rebooted"
-              ? "the artboard kept flooding the picture frame while photographed"
-              : "the artboard never answered the picture frame; it may hang while photographed",
+              ? "This artboard kept flooding Studio with messages. Check it for a loop that posts them."
+              : "This artboard stopped answering while it was pictured. Check it for an endless loop.",
           ),
         );
 

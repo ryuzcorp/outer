@@ -30,7 +30,7 @@ import type { Artboard } from "areia/stage";
 
 import { freeSpot, identityFor, newArtboard } from "../insert/placement.ts";
 import { isContainer } from "../layers/rows.ts";
-import type { SelectedElement } from "../selection.ts";
+import type { Anchor, SelectedElement } from "../selection.ts";
 import type { ArtboardActions } from "./artboard-form.tsx";
 import { locateLayer, pixels, styleValues } from "./model.ts";
 import type { SourceModel } from "./model.ts";
@@ -64,7 +64,7 @@ export interface Commands {
   };
   readonly insert: (kind: ElementKind) => void;
   readonly move: (start: number, to: number, place: Place) => void;
-  /** Remove the element at `start`, or the selected one. */
+  /** Remove the element at `start`, or the selected element or artboard. */
   readonly remove: (start?: number | null) => void;
   readonly duplicate: () => void;
   readonly copy: () => boolean;
@@ -85,6 +85,10 @@ export interface Commands {
 export const createCommands = (context: CommandContext): Commands => {
   const { studio, model } = context;
   let clipboard: Clipping | null = null;
+  /** The copied element, or its last paste: the next copy goes beside it. */
+  let twin: Anchor | null = null;
+  /** The artboard an element was just deleted from; its own deletion asks first. */
+  let spared: string | null = null;
 
   const sourceOf = (file: string): string => String(studio.state().files.get(file) ?? "");
 
@@ -135,26 +139,64 @@ export const createCommands = (context: CommandContext): Commands => {
     return drawn?.owner ?? null;
   };
 
-  /** Where something new goes: into the selected box, else after it. */
-  const target = (): { start: number; place: Place } | null => {
+  /** Candidate places to insert or paste: inside a container, after selection, else end of board. */
+  const placements = (file: string): { start: number; place: Place }[] => {
     const tree = layers();
+    const code = sourceOf(file);
     const own = ownElement();
     const found = own === null ? null : locateLayer(tree, own);
+    const spots: { start: number; place: Place }[] = [];
+
+    const add = (start: number, place: Place): void => {
+      if (!spots.some((entry) => entry.start === start && entry.place === place)) {
+        spots.push({ place, start });
+      }
+    };
 
     if (found) {
-      return {
-        place: isContainer(found.layer) ? "inside" : "after",
-        start: found.layer.start,
-      };
+      if (isContainer(found.layer, code)) {
+        add(found.layer.start, "inside");
+      }
+
+      add(found.layer.start, "after");
     }
 
     const root = tree.at(-1);
 
-    if (!root) {
-      return null;
+    if (root) {
+      add(root.start, tree.length === 1 ? "inside" : "after");
     }
 
-    return { place: tree.length === 1 ? "inside" : "after", start: root.start };
+    return spots;
+  };
+
+  /** Try each candidate placement in order; report only when every one is refused. */
+  const placeEdit = (
+    file: string,
+    spots: readonly { start: number; place: Place }[],
+    make: (source: string, start: number, place: Place) => StructureEdit,
+  ): StructureEdit | null => {
+    const before = sourceOf(file);
+    let refusal: string | null = null;
+
+    for (const spot of spots) {
+      try {
+        const result = make(before, spot.start, spot.place);
+        studio.beginDrag();
+        context.apply(diffToEdits(file, before, result.source));
+        studio.note("");
+
+        return result;
+      } catch (error) {
+        refusal = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    if (refusal !== null) {
+      studio.note(refusal);
+    }
+
+    return null;
   };
 
   const options = () => {
@@ -165,16 +207,16 @@ export const createCommands = (context: CommandContext): Commands => {
 
   const insert = (kind: ElementKind): void => {
     const board = context.board();
-    const at = target();
+    const spots = board ? placements(board.file) : [];
 
-    if (!board || !at) {
-      studio.note("Select an artboard with something to insert into.");
+    if (!board || spots.length === 0) {
+      studio.note("Select an artboard to insert into.");
 
       return;
     }
 
-    const result = edit(board.file, (source) =>
-      insertElement(source, kind, at.start, at.place, options()),
+    const result = placeEdit(board.file, spots, (source, start, place) =>
+      insertElement(source, kind, start, place, options()),
     );
 
     if (result) {
@@ -201,10 +243,30 @@ export const createCommands = (context: CommandContext): Commands => {
     }
   };
 
-  const remove = (start: number | null = ownElement()): void => {
+  const remove = (start?: number | null): void => {
     const board = context.board();
 
-    if (board && start !== null && edit(board.file, (source) => removeElement(source, start))) {
+    if (!board) {
+      return;
+    }
+
+    const chosen = start === undefined ? ownElement() : start;
+
+    if (chosen === null) {
+      if (context.element() !== null) {
+        studio.note("This is part of a component. Select the whole component to delete it.");
+      } else if (spared === board.id) {
+        spared = null;
+        studio.note("Press Delete again to delete the artboard.");
+      } else {
+        removeArtboard(board.id);
+      }
+
+      return;
+    }
+
+    if (edit(board.file, (source) => removeElement(source, chosen))) {
+      spared = board.id;
       context.select(board.file, null);
     }
   };
@@ -234,6 +296,7 @@ export const createCommands = (context: CommandContext): Commands => {
 
     try {
       clipboard = copyElement(sourceOf(board.file), board.file, start);
+      twin = studio.anchor(board.file, start);
 
       return true;
     } catch (error) {
@@ -253,19 +316,25 @@ export const createCommands = (context: CommandContext): Commands => {
   const paste = (): void => {
     const board = context.board();
     const clipping = clipboard;
-    const own = ownElement();
-    // Beside the selected element, else at the end of the artboard.
-    const at = own === null ? target() : { place: "after" as const, start: own };
 
-    if (!board || !clipping || !at) {
+    if (!board || !clipping) {
       return;
     }
 
-    const result = edit(board.file, (source) =>
-      pasteElement(source, board.file, clipping, at.start, at.place, options()),
+    const own = ownElement();
+    const beside = own !== null && twin?.file === board.file && studio.locate(twin) === own;
+    const spots = placements(board.file);
+
+    if (beside) {
+      spots.sort((a, b) => Number(b.place === "after") - Number(a.place === "after"));
+    }
+
+    const result = placeEdit(board.file, spots, (source, start, place) =>
+      pasteElement(source, board.file, clipping, start, place, options()),
     );
 
     if (result) {
+      twin = result.start === null ? null : studio.anchor(board.file, result.start);
       context.select(board.file, result.start);
     }
   };
@@ -363,6 +432,14 @@ export const createCommands = (context: CommandContext): Commands => {
     }
   };
 
+  const removeArtboard = (id: string): void => {
+    studio.beginDrag();
+
+    if (report(studio.removeArtboard(id)) && context.board() === null) {
+      context.selectBoard(null);
+    }
+  };
+
   const boardOf = (id: string): Artboard | undefined =>
     studio.state().manifest.artboards.find((entry) => entry.id === id);
 
@@ -403,13 +480,7 @@ export const createCommands = (context: CommandContext): Commands => {
       length: (id: string, milliseconds: number): void => {
         studio.canvas([{ duration: milliseconds === 0 ? null : milliseconds, id, op: "set" }]);
       },
-      remove: (id: string): void => {
-        studio.beginDrag();
-
-        if (report(studio.removeArtboard(id)) && context.board() === null) {
-          context.selectBoard(null);
-        }
-      },
+      remove: removeArtboard,
       rename: (id: string, name: string): void => {
         studio.beginDrag();
         studio.canvas([{ id, name, op: "rename" }]);

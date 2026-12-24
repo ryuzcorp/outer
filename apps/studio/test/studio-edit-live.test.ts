@@ -329,6 +329,126 @@ test("the layers drop line follows when the agent writes during a drag", async (
   expect(await source()).toBe(written);
 }, 180_000);
 
+test("leaving an untouched canvas text draft writes nothing; a touched one wins and undoes to remote", async () => {
+  await click(onPage(pageA), await labelled("Harbour news"));
+  const box = await onCanvas(onPage(pageA), await labelled("Harbour news"));
+  await pageA.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+
+  const overlay = boardOf(onPage(pageA)).locator("[data-text-overlay]");
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+
+  // Remote changes the text while the overlay is open and untouched.
+  await agentCall(base, "edit", [project, FILE, "Harbour news", "Remote headline"]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain("Remote headline");
+
+  // Click elsewhere on the header without typing: nothing is written back.
+  await pageA.locator("h1").first().click();
+  await expect.poll(() => overlay.count()).toBe(0);
+  await expect.poll(() => source(pageA)).toContain("Remote headline");
+  await expect.poll(() => source(pageB)).toContain("Remote headline");
+
+  // Reopen untouched and close with Enter: still writes nothing.
+  const box2 = await onCanvas(onPage(pageA), await labelled("Remote headline"));
+  await pageA.mouse.dblclick(box2.x + box2.width / 2, box2.y + box2.height / 2);
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await agentCall(base, "edit", [project, FILE, "Remote headline", "Second remote"]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain("Second remote");
+  await pageA.keyboard.press("Enter");
+  await expect.poll(() => overlay.count()).toBe(0);
+  await expect.poll(() => source(pageA)).toContain("Second remote");
+  await expect.poll(() => source(pageB)).toContain("Second remote");
+
+  // Now type into the overlay while remote also edits it: person wins, undo brings remote back.
+  const box3 = await onCanvas(onPage(pageA), await labelled("Second remote"));
+  await pageA.mouse.dblclick(box3.x + box3.width / 2, box3.y + box3.height / 2);
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await pageA.keyboard.type("Person version");
+  await agentCall(base, "edit", [project, FILE, "Second remote", "Agent version"]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain("Agent version");
+  await pageA.keyboard.press("Enter");
+  await expect.poll(() => overlay.count()).toBe(0);
+  await expect.poll(() => source(pageA)).toContain("Person version");
+  await expect.poll(() => source(pageB)).toContain("Person version");
+
+  await pageA.keyboard.press("Control+z");
+  await expect.poll(() => source(pageA)).toContain("Agent version");
+  await expect.poll(() => source(pageB)).toContain("Agent version");
+}, 180_000);
+
+test("deleting an element while typing closes the overlay at once and offers the text to copy", async () => {
+  const box = await onCanvas(onPage(pageA), await labelled("Agent version"));
+  await pageA.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+
+  const overlay = boardOf(onPage(pageA)).locator("[data-text-overlay]");
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await pageA.keyboard.type("Unsaved draft words");
+
+  const layer = await labelled("Agent version");
+  const text = await source();
+  await agentCall(base, "edit", [project, FILE, text.slice(layer.start, layer.end), ""]);
+
+  // Overlay and selection chrome close at once without clicking away.
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(0);
+  await expect.poll(() => boardOf(onPage(pageA)).locator("[data-selection]").count()).toBe(0);
+  await expect.poll(() => boardOf(onPage(pageA)).locator("[data-handle-edge]").count()).toBe(0);
+
+  const notice = pageA.locator("[data-lost-text]");
+  await expect.poll(() => notice.count()).toBe(1);
+  const body = (await notice.textContent()) ?? "";
+  expect(body).toContain("deleted");
+  expect(body).toContain("Unsaved draft words");
+
+  await notice.getByRole("button", { name: "Copy text" }).click();
+  await expect.poll(() => notice.textContent()).toContain("Copied");
+  await notice.getByRole("button", { name: "Dismiss" }).click();
+  await expect.poll(() => notice.count()).toBe(0);
+}, 180_000);
+
+test("words added to a text keep what someone else changed elsewhere in it", async () => {
+  const box = await onCanvas(onPage(pageA), await labelled("Third note"));
+  await click(onPage(pageA), await labelled("Third note"));
+  await pageA.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+
+  const overlay = boardOf(onPage(pageA)).locator("[data-text-overlay]");
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await pageA.keyboard.press("End");
+  await pageA.keyboard.type(" today");
+  await agentCall(base, "edit", [project, FILE, ">Third note<", ">Fourth note<"]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain(">Fourth note<");
+  await pageA.keyboard.press("Enter");
+
+  await expect.poll(() => source(pageA)).toContain(">Fourth note today<");
+  await expect.poll(() => source(pageB)).toContain(">Fourth note today<");
+}, 180_000);
+
+test("words in the panel's Text field are offered to copy when their element is deleted", async () => {
+  await click(onPage(pageA), await labelled("Fourth note today"));
+  const field = pageA.locator('[data-panel] textarea[name="text"]');
+  await field.fill("Panel words");
+
+  const layer = await labelled("Fourth note today");
+  const text = await source();
+  await agentCall(base, "edit", [project, FILE, text.slice(layer.start, layer.end), ""]);
+
+  const notice = pageA.locator("[data-lost-text]");
+  await expect.poll(() => notice.textContent(), { timeout: 30_000 }).toContain("Panel words");
+  expect(await source()).not.toContain("Panel words");
+}, 180_000);
+
+test("undo leaves what someone else changed since and says so", async () => {
+  await insert("heading", "Tide table");
+  await agentCall(base, "edit", [project, FILE, ">Tide table<", ">Ferry table<"]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain(">Ferry table<");
+
+  await pageA.keyboard.press("Control+z");
+
+  await expect
+    .poll(() => pageA.getByRole("status").allTextContents())
+    .toContain("Someone changed this since, so undo left it.");
+  expect(await source()).toContain(">Ferry table<");
+  await expect.poll(() => source(pageB)).toContain(">Ferry table<");
+}, 180_000);
+
 test("neither tab threw", () => {
   expect(problems).toEqual([]);
 });

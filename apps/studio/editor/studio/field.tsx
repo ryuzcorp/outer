@@ -73,14 +73,39 @@ const revert = (value: string) => (event: KeyboardEvent) => {
   }
 };
 
+/** The latest document value each mounted control represents. */
+const known = new WeakMap<Element, string>();
+
 /** Show `value` unless the person is typing in this field right now. */
 export const follow =
   (value: string) =>
   (element: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null): void => {
-    if (element !== null && element !== document.activeElement && element.value !== value) {
-      element.value = value;
+    if (element !== null) {
+      known.set(element, value);
+
+      if (element !== document.activeElement && element.value !== value) {
+        element.value = value;
+      }
     }
   };
+
+/**
+ * A field someone else changed while the person was in it shows the document
+ * again once it is left, after any commit of its own has landed.
+ */
+export const resync = (event: FocusEvent): void => {
+  const element = event.currentTarget;
+
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    queueMicrotask(() => {
+      const latest = known.get(element);
+
+      if (latest !== undefined && element !== document.activeElement) {
+        element.value = latest;
+      }
+    });
+  }
+};
 
 export const valueOf = (event: Event): string =>
   event.currentTarget instanceof HTMLInputElement ||
@@ -105,7 +130,7 @@ export interface FieldProps {
 }
 
 const Locked = ({ reason }: { readonly reason: string }) => (
-  <p {...stylex.attrs(styles.locked)}>Locked: this value {reason}.</p>
+  <p {...stylex.attrs(styles.locked)}>Locked: this value {reason}. Change it in the code.</p>
 );
 
 export const Field = ({ label, value, locked, onChange, name, color, required }: FieldProps) => (
@@ -129,6 +154,7 @@ export const Field = ({ label, value, locked, onChange, name, color, required }:
           {...stylex.attrs(styles.wide)}
           class={input({ size: "sm" })}
           name={name}
+          onblur={resync}
           onchange={(event: Event) => onChange(valueOf(event).trim())}
           onkeydown={revert(value)}
           ref={follow(value)}

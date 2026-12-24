@@ -516,3 +516,57 @@ test("the timeline remembers its shape and stays off small screens", async () =>
   await expect.poll(() => timeline().count()).toBe(0);
   await page.setViewportSize({ height: 900, width: 1600 });
 }, 180_000);
+
+const isValid = (locator: Locator): Promise<boolean> =>
+  locator.evaluate((el) => el instanceof HTMLInputElement && el.validity.valid);
+
+test("timeline number fields stay valid for accepted values and arrow keys step by 0.1 s or 1 s with Shift", async () => {
+  await open("seq-hero");
+  const length = timeline().getByLabel("Length (s)");
+
+  await length.fill("2");
+  await length.press("Enter");
+  expect(await isValid(length)).toBe(true);
+
+  await length.fill("5");
+  await length.press("Enter");
+  expect(await isValid(length)).toBe(true);
+
+  await length.fill("0.6");
+  await length.press("Enter");
+  await length.press("ArrowUp");
+  await expect.poll(() => length.inputValue()).toBe("0.7");
+  expect(await isValid(length)).toBe(true);
+
+  await length.press("Shift+ArrowUp");
+  await expect.poll(() => length.inputValue()).toBe("1.7");
+  expect(await isValid(length)).toBe(true);
+
+  await length.press("Shift+ArrowDown");
+  await expect.poll(() => length.inputValue()).toBe("0.7");
+
+  await bar("motion/hero.tsx#styles.line").click();
+  const fields = timeline().getByRole("region", { name: "Selected bar" });
+  const duration = fields.getByLabel("Duration (s)");
+  const delay = fields.getByLabel("Delay (s)");
+
+  await duration.fill("1");
+  await duration.press("Enter");
+  expect(await isValid(duration)).toBe(true);
+
+  await duration.press("ArrowUp");
+  await expect.poll(() => duration.inputValue()).toBe("1.1");
+  await duration.press("Shift+ArrowUp");
+  await expect.poll(() => duration.inputValue()).toBe("2.1");
+  expect(await isValid(duration)).toBe(true);
+
+  await delay.fill("0.25");
+  await delay.press("Enter");
+  expect(await isValid(delay)).toBe(true);
+  await delay.press("ArrowUp");
+  await expect.poll(() => delay.inputValue()).toBe("0.35");
+  await delay.press("Shift+ArrowUp");
+  await expect.poll(() => delay.inputValue()).toBe("1.35");
+  expect(await isValid(delay)).toBe(true);
+  expect(problems).toEqual([]);
+}, 180_000);

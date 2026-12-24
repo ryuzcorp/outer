@@ -105,6 +105,7 @@ interface NumberFieldProps {
   /** False when refused: the field goes back to what it showed. */
   readonly onCommit: (value: number) => boolean;
   readonly placeholder?: string;
+  readonly shiftStep?: number;
   readonly step: number;
   readonly value: number | undefined;
 }
@@ -138,9 +139,38 @@ export const NumberField = (props: NumberFieldProps) => {
           }
         }}
         oninput={(event: Event) => typed(event, true)}
+        onkeydown={(event: KeyboardEvent) => {
+          if (event.key !== "ArrowUp" && event.key !== "ArrowDown") {
+            return;
+          }
+
+          const element = event.currentTarget;
+
+          if (!(element instanceof HTMLInputElement)) {
+            return;
+          }
+
+          event.preventDefault();
+          const direction = event.key === "ArrowUp" ? 1 : -1;
+          const delta = event.shiftKey ? (props.shiftStep ?? props.step * 10) : props.step;
+          const raw = element.value.trim();
+          const parsed = raw === "" ? (props.value ?? props.min ?? 0) : Number(raw);
+          const base = Number.isFinite(parsed) ? parsed : (props.value ?? props.min ?? 0);
+          const unclamped = Number((base + direction * delta).toFixed(4));
+          const next = Math.min(props.max ?? Infinity, Math.max(props.min ?? -Infinity, unclamped));
+          const formatted = String(Number(next.toFixed(3)));
+
+          if (props.onCommit(next)) {
+            delete element.dataset["typing"];
+            element.value = formatted;
+          } else {
+            element.value = shown;
+          }
+        }}
         placeholder={props.placeholder}
         ref={liveValue(shown)}
-        step={props.step}
+        // Accept any number within [min, max]; arrow keys handle stepping from the current value.
+        step="any"
         type="number"
       />
     </label>

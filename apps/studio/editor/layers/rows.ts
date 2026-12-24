@@ -1,6 +1,8 @@
 import type { Layer, Place } from "areia/source";
 import type { Artboard } from "areia/stage";
 
+import { pixels, styleValues } from "../studio/model.ts";
+
 interface RowBase {
   /** Stable while the tree keeps its shape: an artboard id or a path. */
   readonly key: string;
@@ -35,8 +37,50 @@ const CONTAINERS = new Set([
   "ul",
 ]);
 
-export const isContainer = (layer: Layer): boolean =>
-  layer.children.length > 0 || CONTAINERS.has(layer.tag);
+/** An empty `div` styled as a circle or a line. */
+const isGraphic = (layer: Layer, code: string): boolean => {
+  if (layer.tag !== "div" || layer.styles.length === 0) {
+    return false;
+  }
+
+  const values = styleValues(code, layer.styles);
+  const display = values.get("display")?.value;
+
+  if (display === "grid" || display === "flex" || display === "inline-flex") {
+    return false;
+  }
+
+  if (values.get("borderRadius")?.value === "50%") {
+    return true;
+  }
+
+  const height = pixels(values.get("height"));
+
+  return height !== null && height <= 4;
+};
+
+/** Elements whose words are their content, whatever sits among them. */
+const TEXT_ELEMENTS = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "p"]);
+
+/**
+ * Elements that take new ones inside: boxes, even empty ones, and whatever
+ * already holds elements. Not text (a line break holds nothing), circles,
+ * lines, images or components without children.
+ */
+export const isContainer = (layer: Layer, code: string): boolean => {
+  if (layer.component) {
+    return layer.children.length > 0;
+  }
+
+  if (TEXT_ELEMENTS.has(layer.tag)) {
+    return false;
+  }
+
+  return (
+    layer.children.some((child) => child.tag !== "br") ||
+    (CONTAINERS.has(layer.tag) && !isGraphic(layer, code))
+  );
+};
 
 export const layerKey = (path: readonly number[]): string => `l:${path.join(".")}`;
 
@@ -103,8 +147,8 @@ export const buildRows = (
 };
 
 /** Where a drag over `row` would put the element, by the pointer's height in it. */
-export const placeIn = (layer: Layer, fraction: number): Place => {
-  if (isContainer(layer)) {
+export const placeIn = (layer: Layer, fraction: number, code: string): Place => {
+  if (isContainer(layer, code)) {
     if (fraction < 0.25) {
       return "before";
     }

@@ -46,6 +46,8 @@ const TABS: readonly { readonly value: Tab; readonly label: string }[] = [
   { label: "Website", value: "website" },
 ];
 
+const DELETED = "The export stopped because the artboard was deleted.";
+
 /** The dialog's body: what the project can become. */
 const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonProps) => {
   const board = artboards.find((entry) => entry.id === selected) ?? null;
@@ -53,14 +55,40 @@ const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonPro
   const tab = atom<Tab>(board === null ? "website" : "picture");
   // Another tab would drop the panel that is exporting, so they wait.
   const busy = atom(false);
+
+  const tracker = atom.lazy<{ deleted: boolean; exporting: string | null }>(
+    () => ({ deleted: false, exporting: null }),
+    { snapshot: false },
+  )();
+
   const { assets, compiled } = build.current;
   const source = board === null || compiled === null ? null : { artboard: board, assets, compiled };
   const current = tab();
-  const onBusy = (value: boolean): void => busy.set(value);
+
+  if (tracker.exporting !== null && !artboards.some((entry) => entry.id === tracker.exporting)) {
+    tracker.deleted = true;
+    tracker.exporting = null;
+  } else if (source !== null) {
+    tracker.deleted = false;
+  }
+
+  const onBusy = (value: boolean): void => {
+    if (value) {
+      tracker.exporting = board?.id ?? null;
+      tracker.deleted = false;
+    } else {
+      tracker.exporting = null;
+    }
+
+    busy.set(value);
+  };
 
   return (
     <Tabs
-      onValueChange={(value) => tab.set(value ?? "picture")}
+      onValueChange={(value) => {
+        tracker.deleted = false;
+        tab.set(value ?? "picture");
+      }}
       value={current}
       {...stylex.attrs(styles.panel)}
     >
@@ -97,7 +125,16 @@ const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonPro
           />
         ) : null}
       </TabsPanel>
-      {current !== "website" && source === null ? (
+      {current !== "website" && source === null && tracker.deleted ? (
+        <p
+          {...stylex.attrs(styles.status, styles.failed)}
+          data-export-status="failed"
+          role="status"
+        >
+          {DELETED}
+        </p>
+      ) : null}
+      {current !== "website" && source === null && !tracker.deleted ? (
         <p {...stylex.attrs(styles.note)}>Select an artboard to export it.</p>
       ) : null}
       <TabsPanel value="website">

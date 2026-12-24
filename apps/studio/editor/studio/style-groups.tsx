@@ -5,6 +5,7 @@ import type { StyleValue } from "areia/source";
 import { colors } from "coatx/tokens.stylex";
 
 import { Field, Segments, Select } from "./field.tsx";
+import { sizeStyles } from "./model.ts";
 
 const styles = stylex.create({
   group: {
@@ -20,6 +21,9 @@ const styles = stylex.create({
 });
 
 const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)$/u;
+
+/** Every property that gives an element a size of its own. */
+const SIZES = ["width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight"];
 
 export type StyleChange = Readonly<Record<string, string | number | null>>;
 
@@ -62,6 +66,7 @@ const WEIGHTS = [
 ] as const;
 
 export interface StyleGroupsProps {
+  readonly tag: string;
   /** Every property the element's styles set, later styles winning. */
   readonly values: ReadonlyMap<string, StyleValue>;
   /** Show direction, gap and alignment: the element holds others. */
@@ -69,7 +74,7 @@ export interface StyleGroupsProps {
   readonly onChange: (change: StyleChange) => void;
 }
 
-export const StyleGroups = ({ values, layout, onChange }: StyleGroupsProps) => {
+export const StyleGroups = ({ tag, values, layout, onChange }: StyleGroupsProps) => {
   const read = (property: string) => {
     const found = values.get(property);
 
@@ -86,6 +91,32 @@ export const StyleGroups = ({ values, layout, onChange }: StyleGroupsProps) => {
       label={label}
       name={property}
       onChange={(value) => onChange(styleChange(property, value))}
+    />
+  );
+
+  const sizeChange = (property: "height" | "width", value: string): StyleChange => {
+    const change = styleChange(property, value);
+    const written = change[property];
+
+    if (written !== null && written !== undefined) {
+      return sizeStyles(values, tag, { [property]: written });
+    }
+
+    // Without any size left, how it is counted no longer matters.
+    const sized = SIZES.some((other) => other !== property && values.has(other));
+
+    return !sized && read("boxSizing").value === "border-box"
+      ? { ...change, boxSizing: null }
+      : change;
+  };
+
+  const sizeField = (property: "height" | "width", label: string) => (
+    <Field
+      key={property}
+      {...read(property)}
+      label={label}
+      name={property}
+      onChange={(value) => onChange(sizeChange(property, value))}
     />
   );
 
@@ -132,8 +163,8 @@ export const StyleGroups = ({ values, layout, onChange }: StyleGroupsProps) => {
       ) : null}
       <section {...stylex.attrs(styles.group)} aria-label="Size">
         <h3 {...stylex.attrs(styles.heading)}>Size</h3>
-        {field("width", "Width")}
-        {field("height", "Height")}
+        {sizeField("width", "Width")}
+        {sizeField("height", "Height")}
         {layout ? null : field("padding", "Padding")}
       </section>
       <section {...stylex.attrs(styles.group)} aria-label="Text style">

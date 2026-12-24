@@ -14,7 +14,7 @@ import { colors } from "coatx/tokens.stylex";
 import type { SelectedElement } from "./selection.ts";
 import { ArtboardForm } from "./studio/artboard-form.tsx";
 import type { ArtboardActions } from "./studio/artboard-form.tsx";
-import { Field, follow, valueOf } from "./studio/field.tsx";
+import { Field, follow, resync, valueOf } from "./studio/field.tsx";
 import { kindName } from "./layers/names.ts";
 import { StyleGroups } from "./studio/style-groups.tsx";
 import type { StyleChange } from "./studio/style-groups.tsx";
@@ -56,6 +56,12 @@ const styles = stylex.create({
   summary: { cursor: "pointer", fontSize: 12, fontWeight: 600 },
 });
 
+/** What the Text field read when the person went into it. */
+const baseOf = (event: Event): string =>
+  event.currentTarget instanceof HTMLTextAreaElement
+    ? (event.currentTarget.dataset["base"] ?? "")
+    : "";
+
 /** One namespace's properties, and the namespace they belong to. */
 interface Sheet {
   readonly id: string;
@@ -81,7 +87,10 @@ export interface InspectorProps {
   readonly files: ProjectFiles;
   readonly onStyle: (id: string, property: string, value: string) => void;
   readonly onStyles: (change: StyleChange) => void;
-  readonly onText: (value: string) => void;
+  /** The Text field changed `base`, what it read when typing began, to `value`. */
+  readonly onText: (value: string, base: string) => void;
+  /** Words being typed into the Text field; null once it is left. */
+  readonly onTyping: (draft: { readonly value: string; readonly base: string } | null) => void;
   readonly artboard: ArtboardActions;
 }
 
@@ -124,11 +133,27 @@ export const Inspector = (props: InspectorProps) => {
             class={textarea()}
             disabled={text.locked !== undefined}
             name="text"
-            onchange={(event: Event) => props.onText(valueOf(event))}
+            onblur={(event: FocusEvent) => {
+              props.onTyping(null);
+              resync(event);
+            }}
+            onchange={(event: Event) => props.onText(valueOf(event), baseOf(event))}
+            onfocus={(event: FocusEvent) => {
+              const field = event.currentTarget;
+
+              if (field instanceof HTMLTextAreaElement) {
+                field.dataset["base"] = field.value;
+              }
+            }}
+            oninput={(event: Event) =>
+              props.onTyping({ base: baseOf(event), value: valueOf(event) })
+            }
             ref={follow(text.value)}
           />
           {text.locked === undefined ? null : (
-            <p {...stylex.attrs(styles.hint)}>Locked: this text {text.locked}.</p>
+            <p {...stylex.attrs(styles.hint)}>
+              Locked: this text {text.locked}. Change it in the code.
+            </p>
           )}
         </label>
       ) : null}
@@ -141,6 +166,7 @@ export const Inspector = (props: InspectorProps) => {
           key={`${file}:${String(source.start)}`}
           layout={props.layout}
           onChange={props.onStyles}
+          tag={source.tag}
           values={values}
         />
       )}

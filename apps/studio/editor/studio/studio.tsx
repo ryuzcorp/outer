@@ -54,7 +54,9 @@ import type { Direct, Pick } from "./direct.ts";
 import type { FrameHost } from "./frames.ts";
 import { swallowRejection } from "./frames.ts";
 import { CELL } from "./grid.ts";
-import { locateLayer, SourceModel } from "./model.ts";
+import { LostTextNotice } from "./lost-text.tsx";
+import type { LostText } from "./lost-text.tsx";
+import { locateLayer, mergeText, SourceModel } from "./model.ts";
 import { RightPanel } from "./panel.tsx";
 import { useScreen } from "./screen.ts";
 import { ShortcutHelp, onShortcut, releaseTimeline } from "./shortcuts.tsx";
@@ -178,7 +180,7 @@ const layerView = (
   const file = board?.file ?? "";
   const code = String(files.get(file) ?? "");
 
-  return { code, file, layout: layer !== null && isContainer(layer), own, tree };
+  return { code, file, layout: layer !== null && isContainer(layer, code), own, tree };
 };
 
 /** Static header button classes: one string each, shared by every render. */
@@ -267,6 +269,26 @@ const filesChanged = (before: ProjectFiles, after: ProjectFiles): string[] => {
   }
 
   return out;
+};
+
+/** True when the board's middle sits inside the visible canvas. */
+const inViewport = (
+  board: { x: number; y: number; width: number; height: number },
+  viewport: { x: number; y: number; width: number; height: number },
+): boolean => {
+  if (viewport.width === 0) {
+    return true;
+  }
+
+  const cx = board.x + board.width / 2;
+  const cy = board.y + board.height / 2;
+
+  return (
+    cx >= viewport.x &&
+    cx <= viewport.x + viewport.width &&
+    cy >= viewport.y &&
+    cy <= viewport.y + viewport.height
+  );
 };
 
 /** World-unit gap between a board and the viewport (0 when overlapping). */
@@ -379,6 +401,8 @@ interface StudioBox {
   pickTurn: number;
   /** Open the text editor on the selection once it is on screen. */
   typing: boolean;
+  /** Words in the panel's Text field that are not saved yet. */
+  field: { readonly at: Selection; readonly base: string; readonly value: string } | null;
   epoch: number;
   shotWorker: Worker | null;
   shotQueue: Promise<void>;
@@ -393,6 +417,7 @@ interface StudioBox {
 
 export const Studio = () => {
   const studio = useStudio((files) => {
+    checkDrafts();
     const ids = studio.touchedBy(files);
 
     if (ids.length > 0) {
@@ -413,6 +438,7 @@ export const Studio = () => {
   const pan = atom({ x: 80, y: 60 });
   const recent = atom<readonly string[]>([]);
   const editing = atom<ReadonlySet<string>>(new Set());
+  const lostText = atom<LostText | null>(null);
 
   const screen = useScreen();
   const { viewOnly } = screen;
@@ -459,6 +485,7 @@ export const Studio = () => {
       loads: new Map<string, number>(),
       pickTurn: 0,
       typing: false,
+      field: null,
       epoch: 0,
       shotWorker: null,
       shotQueue: Promise.resolve(),
@@ -897,7 +924,7 @@ export const Studio = () => {
 
         if (tried > 5) {
           box().blankAttempts.delete(board.id);
-          throw new ArtboardShotError(`shot for ${board.id} came out blank`);
+          throw new ArtboardShotError("This artboard came out blank. Reload it to try again.");
         }
 
         const gate = Promise.withResolvers<undefined>();
@@ -952,7 +979,9 @@ export const Studio = () => {
         error.message !== "superseded" &&
         !box().snapshots.closed
       ) {
-        writeCard(cards(), board.id, { dead: error.message });
+        writeCard(cards(), board.id, {
+          dead: "This artboard could not be pictured. Reload it to try again.",
+        });
       }
     } finally {
       box().snapping.delete(board.id);
@@ -1241,12 +1270,78 @@ export const Studio = () => {
         copy: node.copy,
         shows: shownAt,
         style: measured.style,
+        base: text.value.replaceAll(/\r\n?/gu, "\n"),
         value: text.value,
       },
     });
     syncLive();
 
     return true;
+  };
+
+  /** True while the element an open text draft edits still exists in the project. */
+  const draftAlive = (id: string, draft: TextDraft): boolean => {
+    const state = studio.state();
+
+    if (!state.manifest.artboards.some((entry) => entry.id === id)) {
+      return false;
+    }
+
+    const atStart = studio.locate(draft.at);
+    const showStart = studio.locate(draft.shows);
+
+    if (atStart === null || showStart === null) {
+      return false;
+    }
+
+    // While the file compiles cleanly, the anchored element itself must still be there.
+    if (
+      state.files.get(draft.at.file) === state.shown.get(draft.at.file) &&
+      sourceAt(draft.at.file, atStart) === null
+    ) {
+      return false;
+    }
+
+    return true;
+  };
+
+  /** Close a draft whose element was deleted, keeping any typed words to copy. */
+  const dropLostDraft = (id: string, draft: TextDraft, value = draft.value): void => {
+    writeCard(cards(), id, { box: null, text: null });
+    editing.set(new Set([...editing()].filter((entry) => entry !== id)));
+    box().hosts.get(id)?.reveal();
+
+    if (selectedId() === id) {
+      setSelection(null);
+      sendPresence(id);
+    }
+
+    loseText(value, draft.base);
+  };
+
+  /** Say that the element being typed into is gone, and keep any new words. */
+  const loseText = (value: string, base: string): void => {
+    if (value !== "" && value !== base) {
+      lostText.set({ reason: "That element was deleted while you were typing.", text: value });
+    } else {
+      studio.note("That element was deleted.");
+    }
+  };
+
+  /** Close any open text editor whose element disappeared in an outside edit. */
+  const checkDrafts = (): void => {
+    for (const [id, value] of cards().values) {
+      if (value.text && !draftAlive(id, value.text)) {
+        dropLostDraft(id, value.text);
+      }
+    }
+
+    const { field } = box();
+
+    if (field && resolve(field.at) === null) {
+      box().field = null;
+      loseText(field.value, field.base);
+    }
   };
 
   /** Open the text editor on the selection, when it has text of its own. */
@@ -1273,15 +1368,24 @@ export const Studio = () => {
   /** Commit the overlay draft as a normal edit; cancel drops it. */
   const commitText = (id: string, value: string): void => {
     const draft: TextDraft | null = cards().values.get(id)?.text ?? null;
-    writeCard(cards(), id, { text: null });
 
-    if (draft) {
-      editing.set(new Set([...editing()].filter((entry) => entry !== id)));
-      // The reveal runs before the commit's own load: the fresh build
-      // carries no concealment, so the text shows again either way.
-      box().hosts.get(id)?.reveal();
-      editText(value, { at: draft.at, copy: draft.copy });
+    if (!draft) {
+      return;
     }
+
+    if (!draftAlive(id, draft)) {
+      dropLostDraft(id, draft, value);
+
+      return;
+    }
+
+    writeCard(cards(), id, { text: null });
+    editing.set(new Set([...editing()].filter((entry) => entry !== id)));
+    // The reveal runs before the commit's own load: the fresh build
+    // carries no concealment, so the text shows again either way.
+    box().hosts.get(id)?.reveal();
+
+    editText(value, draft.base, { at: draft.at, copy: draft.copy });
   };
 
   const cancelText = (id: string): void => {
@@ -1290,14 +1394,16 @@ export const Studio = () => {
     box().hosts.get(id)?.reveal();
   };
 
-  /** One replacement of the element's current range: the person's typed
-   * text wins over whatever an agent wrote underneath, as a single edit
-   * one undo step reverses. */
-  const editText = (value: string, at: Selection | null): void => {
+  /**
+   * Save what the person typed over `base`, keeping what someone else changed
+   * elsewhere in the same text meanwhile, as one step to undo. Words that
+   * cannot be saved are offered to copy instead.
+   */
+  const editText = (value: string, base: string, at: Selection | null): void => {
     const state = studio.state();
     const element = resolve(at);
 
-    if (!element) {
+    if (value === base || !element) {
       return;
     }
 
@@ -1305,6 +1411,18 @@ export const Studio = () => {
       const text = findText(state.files, element.file, element.source.start);
 
       if (!text || text.locked !== undefined) {
+        lostText.set({
+          reason: "That element changed, so your text was not saved. Copy it to keep it.",
+          text: value,
+        });
+
+        return;
+      }
+
+      const current = text.value.replaceAll(/\r\n?/gu, "\n");
+      const next = mergeText(base, value, current);
+
+      if (next === current) {
         return;
       }
 
@@ -1313,14 +1431,17 @@ export const Studio = () => {
       const { file, source } = writeText(
         state.files,
         text,
-        value,
+        next,
         tag === undefined ? undefined : { tag },
       );
 
+      studio.beginDrag();
       applyText(diffToEdits(file, String(state.files.get(file)), source));
-    } catch {
-      // Unparseable sources cannot take an edit: the note already names
-      // the breakage, and undoing the agent restores the element.
+    } catch (error) {
+      lostText.set({
+        reason: error instanceof Error ? error.message : String(error),
+        text: value,
+      });
     }
   };
 
@@ -1410,6 +1531,7 @@ export const Studio = () => {
       return false;
     }
 
+    checkDrafts();
     const ids = studio.touchedBy(filesChanged(before, studio.state().files));
 
     touchLive(ids);
@@ -1425,6 +1547,7 @@ export const Studio = () => {
       return false;
     }
 
+    checkDrafts();
     const ids = studio.touchedBy(filesChanged(before, studio.state().files));
 
     touchLive(ids);
@@ -1440,6 +1563,7 @@ export const Studio = () => {
       return false;
     }
 
+    checkDrafts();
     const ids = studio.touchedBy(filesChanged(before, studio.state().files));
 
     touchLive(ids);
@@ -1683,10 +1807,10 @@ export const Studio = () => {
       unmount: (id) => {
         // A board going away drops its editor with it: reveal first, so no
         // hidden element outlives the draft that owned it.
-        if (cards().values.get(id)?.text) {
-          writeCard(cards(), id, { text: null });
-          editing.set(new Set([...editing()].filter((entry) => entry !== id)));
-          box().hosts.get(id)?.reveal();
+        const draft = cards().values.get(id)?.text ?? null;
+
+        if (draft) {
+          commitText(id, draft.value);
         }
 
         cards().mounted.delete(id);
@@ -2075,6 +2199,7 @@ export const Studio = () => {
   );
 
   const panels = screen.panels();
+  const lost = lostText();
 
   return (
     <main {...stylex.attrs(styles.root)} data-studio="">
@@ -2165,6 +2290,7 @@ export const Studio = () => {
         </Tooltip>
       </header>
       {backed ? <p {...stylex.attrs(styles.notice)}>{noteText}</p> : null}
+      <LostTextNotice hidden={backed} lost={lost} onDismiss={() => lostText.set(null)} />
       {/* Keys keep the canvas and its frames in place when a neighbor comes
           or goes: a node moved into a new parent reloads every frame in it. */}
       <div {...stylex.attrs(styles.main)} key="main">
@@ -2190,7 +2316,9 @@ export const Studio = () => {
             onRemoveArtboard={(id) => commands().artboard.remove(id)}
             onRename={(id, name) => commands().artboard.rename(id, name)}
             onSelect={(id) => {
-              if (!box().visibleIds.includes(id)) {
+              const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
+
+              if (board && !inViewport(board, box().viewport)) {
                 panTo(id);
               }
 
@@ -2250,7 +2378,14 @@ export const Studio = () => {
               layout,
               onStyle: (id, property, value) => commands().style(id, property, value),
               onStyles: (change) => commands().styles(change),
-              onText: (value) => editText(value, selection()),
+              onText: (value, base) => {
+                box().field = null;
+                editText(value, base, selection());
+              },
+              onTyping: (draft) => {
+                const at = selection();
+                box().field = draft && at ? { ...draft, at } : null;
+              },
             }}
           />
         ) : null}
