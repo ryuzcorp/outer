@@ -17,6 +17,7 @@ import {
   tokenCookie,
 } from "./auth.ts";
 import type { StudioEnv } from "./auth.ts";
+import { respond } from "./http.ts";
 import {
   OuterFetchError,
   authorizeUrl,
@@ -25,6 +26,7 @@ import {
   outerUrl,
   tradeTokens,
 } from "./oauth-client.ts";
+import { signOut as disconnect } from "./oauth.ts";
 import { studioOrigin, unconfigured } from "./origin.ts";
 import { verifyStudioToken } from "./studio-token.ts";
 import { darkClasses, firstPaintTheme } from "./theme-script.ts";
@@ -175,8 +177,8 @@ export const finishSignIn = async (req: Request, env: StudioEnv): Promise<Respon
 
 /**
  * `POST /auth/sign-out`: revoke the token at Outer (ending Outer's
- * session itself), clear the cookie, and lead to Outer's address.
- * Same-origin only.
+ * session itself), end the publish connection the same way, clear both
+ * cookies, and lead to Outer's address. Same-origin only.
  */
 export const signOut = async (req: Request, env: StudioEnv): Promise<Response> => {
   const origin = studioOrigin(env, req);
@@ -200,10 +202,13 @@ export const signOut = async (req: Request, env: StudioEnv): Promise<Response> =
     }).catch(() => null);
   }
 
+  const published = await respond(disconnect({ env, req: { raw: req } }));
+
   return new Response(null, {
     headers: [
       ["Location", outerUrl(env)],
       ["Set-Cookie", tokenCookie(origin, null, 0)],
+      ...published.headers.getSetCookie().map((cookie): [string, string] => ["Set-Cookie", cookie]),
     ],
     status: 302,
   });

@@ -2,6 +2,7 @@ import { expect, test } from "vite-plus/test";
 
 import { ExportError } from "../editor/export/errors.ts";
 import { evenSize, fileName, slugOf, soundBytes } from "../editor/export/files.ts";
+import { websiteZip } from "../editor/outer/zip.ts";
 
 test("an artboard's name becomes a file name every system takes", () => {
   expect(fileName("Story: night shift", "png", "@2x")).toBe("Story night shift@2x.png");
@@ -9,6 +10,14 @@ test("an artboard's name becomes a file name every system takes", () => {
   expect(fileName(" .hidden. ", "png")).toBe("hidden.png");
   expect(fileName("///", "png")).toBe("artboard.png");
   expect(fileName("Zażółć gęślą", "png")).toBe("Zażółć gęślą.png");
+});
+
+test("a ZIP refuses an address Windows cannot keep as a folder", async () => {
+  const page = { file: "a.tsx", name: "Console", path: "/shop/con", x: 0, y: 0 };
+
+  await expect(websiteZip(new Map([["a.tsx", ""]]), [page], "site")).rejects.toThrow(
+    '"Console" has the address /shop/con, which Windows cannot keep as a folder.',
+  );
 });
 
 test("a page name suggests an app address", () => {

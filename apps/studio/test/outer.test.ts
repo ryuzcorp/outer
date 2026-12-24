@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server } from "node:http";
 import { text } from "node:stream/consumers";
 
+import type { FileContent } from "areia/project";
 import { createWebsite } from "areia/website";
 import { Effect, Schema } from "effect";
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
@@ -11,6 +12,7 @@ import { readExample } from "../../../packages/areia/test/example.ts";
 import { requireSameOrigin, respond } from "../server/http.ts";
 import type { RouteContext } from "../server/http.ts";
 import { finishSignIn, signOut, startSignIn } from "../server/oauth.ts";
+import { signOut as endStudioSession } from "../server/signin.ts";
 import { account, deployStatus, publish, PublishRequest } from "../server/outer.ts";
 import { writeCookie } from "../server/session.ts";
 
@@ -51,6 +53,15 @@ const readAnswer = (app: ReadonlyMap<string, Buffer>, path: string) => {
 
   if (bytes === undefined) {
     return { code: "not_found", error: `${path} not found`, path };
+  }
+
+  // Outer's read cap, refused before anything looks at the content.
+  if (bytes.length > 262_144) {
+    return {
+      code: "invalid_argument",
+      error: `${path} is ${String(bytes.length)} bytes, over the 262144-byte read cap`,
+      path,
+    };
   }
 
   if (bytes.includes(0)) {
@@ -240,11 +251,15 @@ const cookiesOf = (response: Response): string =>
     .map((cookie) => cookie.split(";")[0])
     .join("; ");
 
+/** The Studio account whose connection the tests use. */
+const STUDIO = "account-a";
+
 const signedIn = (accessToken = "access", expiresIn = 3_600_000): string =>
   writeCookie(
     contextFor("/"),
     "session",
     {
+      studio: STUDIO,
       accessToken,
       expiresAt: Date.now() + expiresIn,
       refreshToken: "refresh-1",
@@ -273,7 +288,7 @@ test("signing in, using, renewing and leaving an account", async () => {
   });
 
   const landed = await respond(
-    finishSignIn(contextFor(`/outer/callback?${back}`, cookiesOf(start))),
+    finishSignIn(contextFor(`/outer/callback?${back}`, cookiesOf(start)), STUDIO),
   );
 
   expect(await landed.text()).toContain("Connected");
@@ -282,7 +297,7 @@ test("signing in, using, renewing and leaving an account", async () => {
     expect(cookie).toMatch(/Path=\/; HttpOnly; SameSite=Lax; Secure$/u);
   }
 
-  const apps = await respond(account(contextFor("/outer/apps", cookiesOf(landed))));
+  const apps = await respond(account(contextFor("/outer/apps", cookiesOf(landed)), STUDIO));
 
   expect(await apps.json()).toEqual({
     apps: [{ slug: "mine", url: "https://mine.outer.now" }],
@@ -311,7 +326,7 @@ test.each(["state=other", "state=STATE&iss=https://evil.test", "code="])(
     });
 
     const landed = await respond(
-      finishSignIn(contextFor(`/outer/callback?${query}`, cookiesOf(start))),
+      finishSignIn(contextFor(`/outer/callback?${query}`, cookiesOf(start)), STUDIO),
     );
 
     expect(await landed.text()).toContain("did not work");
@@ -325,6 +340,7 @@ test("without a session, or with one Outer no longer accepts, it asks to connect
     contextFor("/"),
     "session",
     {
+      studio: STUDIO,
       accessToken: "access",
       expiresAt: 0,
       refreshToken: "revoked",
@@ -334,7 +350,7 @@ test("without a session, or with one Outer no longer accepts, it asks to connect
 
   const responses = await Promise.all(
     ["", "__Host-areia_outer=garbage", expired, signedIn("revoked")].map((cookie) =>
-      respond(account(contextFor("/outer/apps", cookie))),
+      respond(account(contextFor("/outer/apps", cookie), STUDIO)),
     ),
   );
 
@@ -381,16 +397,19 @@ const publishLaunch = async (
   cookie = signedIn(),
   addresses: readonly string[] = ["/"],
   replace = false,
+  /** Project files beyond the example, or in place of a page's. */
+  extra: readonly (readonly [string, FileContent])[] = [],
 ) => {
   const example = await readExample("launch");
 
-  const files = new Map([
+  const files = new Map<string, FileContent>([
     ...example,
     ...addresses.slice(1).map((address) => {
       const name = `pages${address}.tsx`;
 
       return [name, "export default () => <p>page</p>;\n"] as const;
     }),
+    ...extra,
   ]);
 
   const { deletes, writes } = createWebsite(
@@ -412,7 +431,7 @@ const publishLaunch = async (
 
   const context = contextFor("/outer/publish", cookie);
 
-  return respond(publish(context, { deletes, files: written, isNew, replace, slug }));
+  return respond(publish(context, STUDIO, { deletes, files: written, isNew, replace, slug }));
 };
 
 test("a new website creates the app and commits every file where it belongs", async () => {
@@ -431,7 +450,9 @@ test("a new website creates the app and commits every file where it belongs", as
   );
   expect(commit?.deletes).toContain("pages/settings.tsx");
 
-  const status = await respond(deployStatus(contextFor("/outer/status", signedIn()), "fresh"));
+  const status = await respond(
+    deployStatus(contextFor("/outer/status", signedIn()), STUDIO, "fresh"),
+  );
 
   expect(await status.json()).toEqual({
     status: "success",
@@ -556,6 +577,67 @@ test("the refusal names five files and counts the rest", async () => {
   });
 });
 
+test("a file too large for Outer to read is published again, guarded and removed", async () => {
+  // A drawing of 400 KB: text, but past what `read_files` returns.
+  const art = new TextEncoder().encode(`<svg>${" ".repeat(400_000)}</svg>`);
+
+  const big = [
+    ["big.svg", art],
+    ["pages/big.tsx", 'import art from "../big.svg";\nexport default () => <img src={art} />;\n'],
+  ] as const;
+
+  const publishBig = (isNew: boolean) =>
+    publishLaunch("fresh", isNew, signedIn(), ["/", "/big"], false, big);
+
+  await publishBig(true);
+  const app = appFiles("fresh");
+  const drawing = "pages/_site/big.svg";
+  expect(app.get(drawing)?.length).toBe(art.length);
+
+  const unchanged = await publishBig(false);
+  expect(unchanged.status).toBe(200);
+
+  app.set(drawing, Buffer.from("<svg/>"));
+  const refused = await publishBig(false);
+  expect(await refused.json()).toMatchObject({ error: expect.stringContaining(drawing) });
+
+  app.set(drawing, Buffer.from(art));
+  const removed = await again(["/"]);
+  expect(removed.status).toBe(200);
+  expect(app.has(drawing)).toBe(false);
+});
+
+test("signing out of Studio ends its publish connection, which no other account can use", async () => {
+  const start = await respond(startSignIn(contextFor("/outer/connect")));
+  const state = new URL(start.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+  const back = new URLSearchParams({ code: "code-1", iss: outerAddress, state });
+
+  const landed = await respond(
+    finishSignIn(contextFor(`/outer/callback?${back}`, cookiesOf(start)), "account-a"),
+  );
+
+  const cookie = cookiesOf(landed);
+
+  // Another account in the same browser, had the cookie outlived the first.
+  const other = await respond(account(contextFor("/outer/apps", cookie), "account-b"));
+  expect(other.status).toBe(401);
+  expect(await other.json()).toEqual({ error: "Connect Outer first." });
+  expect(recorded.grants).toEqual(["authorization_code"]);
+
+  const left = await endStudioSession(
+    new Request(`${EDITOR}/auth/sign-out`, {
+      headers: { cookie, origin: EDITOR },
+      method: "POST",
+    }),
+    { OUTER_URL: outerAddress, STUDIO_ORIGIN: EDITOR },
+  );
+
+  expect(recorded.revoked).toEqual(["refresh-1", "access-1"]);
+  expect(left.headers.getSetCookie()).toContainEqual(
+    expect.stringMatching(/^__Host-areia_outer=; Max-Age=0/u),
+  );
+});
+
 test("publish decodes slugs and payloads within bounds", () => {
   const decode = Schema.decodeUnknownSync(PublishRequest);
 
@@ -583,7 +665,7 @@ test("publish refuses paths the document would never hold", async () => {
   const context = contextFor("/outer/publish", signedIn());
 
   const response = await respond(
-    publish(context, {
+    publish(context, STUDIO, {
       deletes: [],
       files: [{ content: "evil", path: "pages/_site/a\\b.tsx" }],
       isNew: true,
@@ -609,7 +691,9 @@ test("Outer's own words reach the user", async () => {
   const taken = await publishLaunch("taken", true);
   expect(await taken.json()).toEqual({ error: "That address is taken." });
 
-  const blocked = await respond(deployStatus(contextFor("/outer/status", signedIn()), "blocked"));
+  const blocked = await respond(
+    deployStatus(contextFor("/outer/status", signedIn()), STUDIO, "blocked"),
+  );
 
   expect(await blocked.json()).toMatchObject({
     status: "blocked",
@@ -625,14 +709,14 @@ test("a renewed session reaches the browser even when the action fails", async (
 });
 
 test("a session that was not renewed is not written again", async () => {
-  const response = await respond(account(contextFor("/outer/apps", signedIn())));
+  const response = await respond(account(contextFor("/outer/apps", signedIn()), STUDIO));
 
   expect(response.headers.get("Set-Cookie")).toBeNull();
 });
 
 test("a file Outer would refuse is caught before the app is created", async () => {
   const response = await respond(
-    publish(contextFor("/outer/publish", signedIn()), {
+    publish(contextFor("/outer/publish", signedIn()), STUDIO, {
       deletes: [],
       files: [{ content: "x".repeat(300_000), path: "pages/_site/big.tsx" }],
       isNew: true,

@@ -190,7 +190,22 @@ test("hostile paths never reach the zip", () => {
     ["PARTS/CARD.tsx", "export default 2"],
   ]);
 
-  expect(() => createWebsite(clash, [page("site.composition.tsx", "/")])).toThrow();
+  expect(() => createWebsite(clash, [page("site.composition.tsx", "/")])).toThrow(
+    "PARTS/CARD.tsx differs from parts/card.tsx only in case. Rename it",
+  );
+});
+
+test("a file the site would overwrite is refused by name", () => {
+  for (const taken of ["areia/index.ts", "Areia/Pages.json"]) {
+    const files: ProjectFiles = new Map([
+      ["home.tsx", `import "./${taken}";\nexport default () => <p>home</p>;\n`],
+      [taken, "{}"],
+    ]);
+
+    expect(() => createWebsite(files, [page("home.tsx", "/")])).toThrow(
+      `${taken} has the name of a file the website adds.`,
+    );
+  }
 });
 
 test("nested files resolve from their own directory", () => {

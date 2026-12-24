@@ -9,6 +9,8 @@ import type { OuterError, RouteContext } from "./http.ts";
  * id is the static document at `/oauth/client.json`, so it is not stored.
  */
 const SessionSchema = Schema.Struct({
+  /** The Studio account that connected; nobody else may use these. */
+  studio: Schema.String,
   accessToken: Schema.String,
   expiresAt: Schema.Number,
   refreshToken: Schema.String,

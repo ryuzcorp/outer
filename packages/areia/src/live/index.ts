@@ -68,5 +68,6 @@ export {
   checkId,
   checkName,
   checkPagePath,
+  badWindowsSegment,
   checkProjectPath,
 } from "./paths.ts";

@@ -96,7 +96,7 @@ const hasForbidden = (text: string): boolean => {
 };
 
 /** One segment Windows refuses: reserved, or trailing space or dot. */
-const badWindowsSegment = (segment: string): boolean => {
+export const badWindowsSegment = (segment: string): boolean => {
   const [base] = segment.split(".");
 
   if (base !== undefined && WINDOWS_RESERVED.has(base.toUpperCase())) {

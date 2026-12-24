@@ -37,10 +37,11 @@ const ToolAnswer = Schema.Struct({
 /** Run `use` as the signed-in user and answer its result as JSON. */
 const withTools = <A>(
   context: RouteContext,
+  studio: string,
   use: (call: CallTool) => Effect.Effect<A, OuterError>,
 ): Effect.Effect<Response, OuterError> =>
   Effect.gen(function* steps() {
-    const { cookie, session } = yield* currentSession(context);
+    const { cookie, session } = yield* currentSession(context, studio);
 
     const call: CallTool = (name, args, result) =>
       Effect.gen(function* toolSteps() {
@@ -94,8 +95,8 @@ const withTools = <A>(
     return response;
   });
 
-export const account = (context: RouteContext) =>
-  withTools(context, (call) =>
+export const account = (context: RouteContext, studio: string) =>
+  withTools(context, studio, (call) =>
     Effect.gen(function* steps() {
       const { email } = yield* call("whoami", {}, Schema.Struct({ email: Schema.String }));
 
@@ -111,8 +112,8 @@ export const account = (context: RouteContext) =>
     }),
   );
 
-export const deployStatus = (context: RouteContext, app: string) =>
-  withTools(context, (call) =>
+export const deployStatus = (context: RouteContext, studio: string, app: string) =>
+  withTools(context, studio, (call) =>
     call(
       "deploy_status",
       { app, wait: true },
@@ -201,6 +202,9 @@ type Content = (typeof Contents.Type)["files"][number];
 /** Every website this editor publishes contains this file. */
 const MARKER = "pages/_site/areia/index.ts";
 
+/** Outer refuses to read a file over this; its size is all there is. */
+const READ_CAP = 256 * 1024;
+
 /** What one `read_files` call takes without cutting anything. */
 const READ_FILES = 20;
 const READ_BYTES = 128 * 1024;
@@ -214,7 +218,7 @@ const readContents = (
 ): Effect.Effect<ReadonlyMap<string, Content>, OuterError> =>
   Effect.gen(function* steps() {
     const contents = new Map<string, Content>();
-    let waiting = [...paths];
+    let waiting = paths.filter((path) => (sizes.get(path) ?? 0) <= READ_CAP);
 
     while (waiting.length > 0) {
       let bytes = 0;
@@ -386,9 +390,10 @@ const written = (files: (typeof PublishRequest.Type)["files"]) =>
 /** Commit the website to a new app, or over one it published before. */
 export const publish = (
   context: RouteContext,
+  studio: string,
   { deletes, files, isNew, replace, slug }: typeof PublishRequest.Type,
 ) =>
-  withTools(context, (call) =>
+  withTools(context, studio, (call) =>
     Effect.gen(function* steps() {
       yield* checkSizes(files);
       yield* checkPaths([...files.map(({ path }) => path), ...deletes]);

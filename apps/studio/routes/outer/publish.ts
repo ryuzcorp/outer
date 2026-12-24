@@ -12,7 +12,7 @@ export const POST = defineHandler((context) =>
   respond(
     Effect.gen(function* steps() {
       yield* requireSameOrigin(context);
-      yield* requireStudioAccount(context);
+      const studio = yield* requireStudioAccount(context);
 
       // The length check and the chunked read both cap before parsing, so a
       // lying header cannot smuggle an unbounded body into `JSON.parse`.
@@ -40,7 +40,7 @@ export const POST = defineHandler((context) =>
         Effect.mapError(() => new OuterError({ message: "Not a website.", status: 400 })),
       );
 
-      return yield* publish(context, body);
+      return yield* publish(context, studio, body);
     }),
   ),
 );

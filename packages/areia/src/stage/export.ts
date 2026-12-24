@@ -32,6 +32,23 @@ const checkAborted = (signal: AbortSignal | undefined): void => {
   }
 };
 
+/** Most memory one video's sounds may take once decoded, the mix included. */
+const MAX_AUDIO_BYTES = 256 * 1024 * 1024;
+
+/** A decoded sample is a 32-bit float in every channel. */
+const holdAudio = (held: number, samples: number, channels: number): number => {
+  const bytes = held + samples * channels * Float32Array.BYTES_PER_ELEMENT;
+
+  if (bytes > MAX_AUDIO_BYTES) {
+    throw new AreiaError(
+      "VALUE_INVALID",
+      "the sounds in this video need more than 256 MB of memory; use fewer or shorter ones",
+    );
+  }
+
+  return bytes;
+};
+
 /**
  * Decode and mix tracks into one buffer of exactly `duration` ms with volume
  * and fades applied. `undefined` durations play to the end.
@@ -49,25 +66,29 @@ const mixAudio = async ({
     (track) => track.start < duration && (track.duration ?? Infinity) > 0,
   );
 
+  let held = holdAudio(0, total, 2);
   const offline = new OfflineAudioContext(2, total, rate);
-  const sources = [...new Set(active.map((track) => track.src))];
+  const decoded = new Map<string, AudioBuffer>();
 
-  const decoded = new Map<string, AudioBuffer>(
-    await Promise.all(
-      sources.map(async (src): Promise<[string, AudioBuffer]> => {
-        const bytes = await sound(src);
-        checkAborted(signal);
+  // One at a time, so sounds past the budget are never all in memory at once.
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (const src of new Set(active.map((track) => track.src))) {
+    const bytes = await sound(src);
+    checkAborted(signal);
+    let buffer: AudioBuffer;
 
-        try {
-          return [src, await offline.decodeAudioData(bytes)];
-        } catch (error) {
-          throw new AreiaError("RENDER_FAILED", "a sound in this video could not be read", {
-            cause: error,
-          });
-        }
-      }),
-    ),
-  );
+    try {
+      buffer = await offline.decodeAudioData(bytes);
+    } catch (error) {
+      throw new AreiaError("RENDER_FAILED", "a sound in this video could not be read", {
+        cause: error,
+      });
+    }
+
+    held = holdAudio(held, buffer.length, buffer.numberOfChannels);
+    decoded.set(src, buffer);
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
 
   for (const track of active) {
     // SAFETY: every active src was decoded in the loop above.

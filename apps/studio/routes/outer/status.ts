@@ -7,9 +7,9 @@ import { deployStatus } from "../../server/outer.ts";
 export const GET = defineHandler((context) =>
   respond(
     Effect.gen(function* steps() {
-      yield* requireStudioAccount(context);
+      const studio = yield* requireStudioAccount(context);
 
-      return yield* deployStatus(context, context.req.query("app") ?? "");
+      return yield* deployStatus(context, studio, context.req.query("app") ?? "");
     }),
   ),
 );

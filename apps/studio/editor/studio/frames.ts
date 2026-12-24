@@ -280,7 +280,7 @@ export class FrameHost {
     this.note(`dead:${message.slice(0, 40)}`);
 
     this.dead = true;
-    this.failAll(new Error(message));
+    this.abandon(new Error(message));
     this.unwatch();
 
     // Destroy the document on the spot: a spinning renderer cannot be
@@ -535,6 +535,10 @@ export class FrameHost {
     timeoutMs: number,
     accept?: (message: FrameMessage) => boolean,
   ): Promise<FrameMessage> {
+    if (this.dead || this.stopped) {
+      return Promise.reject(new Error("frame closed"));
+    }
+
     const { requestId } = message;
     const { promise, reject, resolve } = Promise.withResolvers<FrameMessage>();
 
@@ -553,6 +557,17 @@ export class FrameHost {
     this.requests = (this.requests + 1) % 2_147_483_647;
 
     return this.requests;
+  }
+
+  /** Fail every answer and build still waited for: none will come. */
+  private abandon(error: Error): void {
+    this.failAll(error);
+
+    for (const job of this.waiters.keys()) {
+      this.settle(job, { error });
+    }
+
+    this.paintGate.resolve(undefined);
   }
 
   private failAll(error: Error): void {
@@ -603,7 +618,6 @@ export class FrameHost {
     this.note(`hang-${String(this.hangs.count)}`);
 
     if (this.hangs.count >= MAX_HANGS) {
-      this.failAll(new Error(HANG_RETIRED));
       this.kill(HANG_RETIRED);
 
       return true;
@@ -702,7 +716,12 @@ export class FrameHost {
       this.settle(previous, { name: previous.artboard.file });
     }
 
+    // Kept even when nothing can load it now: `retry` loads the newest want.
     this.wanted = job;
+
+    if (this.dead || this.stopped) {
+      return Promise.reject(new Error("frame closed"));
+    }
 
     let waiter = this.waiters.get(job);
 
@@ -1082,6 +1101,6 @@ export class FrameHost {
   dispose(): void {
     this.stopped = true;
     this.unwatch();
-    this.failAll(new Error("frame closed"));
+    this.abandon(new Error("frame closed"));
   }
 }

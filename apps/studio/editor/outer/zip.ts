@@ -1,5 +1,7 @@
+import { AreiaError } from "areia/error";
+import { badWindowsSegment } from "areia/live";
 import type { ProjectFiles } from "areia/project";
-import { createWebsite } from "areia/website";
+import { createWebsite, websitePages } from "areia/website";
 import type { PageArtboard } from "areia/website";
 import { strToU8, zipSync } from "fflate";
 
@@ -25,6 +27,17 @@ export const websiteZip = async (
   artboards: readonly PageArtboard[],
   folder: string,
 ): Promise<Blob> => {
+  // A page is a folder of the same name, which a ZIP unpacked on Windows
+  // cannot create for a device name.
+  for (const { name, path } of websitePages(artboards).pages) {
+    if (path !== "/" && path.slice(1).split("/").some(badWindowsSegment)) {
+      throw new AreiaError(
+        "VALUE_INVALID",
+        `"${name}" has the address ${path}, which Windows cannot keep as a folder. Give it another address to download the ZIP.`,
+      );
+    }
+  }
+
   const { template } = await import("./template.ts");
   const { deletes, writes } = createWebsite(files, artboards);
 
