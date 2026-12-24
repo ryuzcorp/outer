@@ -11,6 +11,7 @@ import { childNodes, importedNames, isStringLiteral, jsxName, sliceOf, walk } fr
 import { Declarations, objectText, propertyOf, sweep, usedBy } from "./sheet.ts";
 import type { EditOptions } from "./sheet.ts";
 import {
+  editsOf,
   endsLine,
   indentOf,
   indentUnitOf,
@@ -21,7 +22,7 @@ import {
   splice,
   startsLine,
 } from "./splice.ts";
-import type { Splice } from "./splice.ts";
+import type { SourceChange, Splice } from "./splice.ts";
 import { decode } from "./text.ts";
 import {
   anchorOf,
@@ -69,9 +70,8 @@ export type ElementKind =
   | "row"
   | "text";
 
-/** New source plus where the affected element now starts; null when gone. */
-export interface StructureEdit {
-  readonly source: string;
+/** A change of the source, plus where the affected element now starts; null when gone. */
+export interface StructureEdit extends SourceChange {
   readonly start: number | null;
 }
 
@@ -461,11 +461,16 @@ export const destination = (
   return { mode: place === "before" ? "first" : "last", node: target };
 };
 
-/** The splices that put markup, rendered for its indentation, into a slot. */
+/**
+ * The splices that put markup, rendered for its indentation, into a slot.
+ * With `inPlace`, an element written on one line stays on it instead of
+ * opening up, so nothing of it is touched but the place the markup goes.
+ */
 export const placement = (
   tree: Tree,
   { mode, node }: Slot,
   render: (indent: string) => string,
+  inPlace = false,
 ): Splice[] => {
   const { source } = tree;
   const newline = newlineOf(source);
@@ -546,7 +551,7 @@ export const placement = (
   }
 
   // Content that would lose a space on its own lines stays where it is.
-  if (/^\s|\s$/u.test(content)) {
+  if (inPlace || /^\s|\s$/u.test(content)) {
     return [{ end: close, mark: 0, start: close, text: markup }];
   }
 
@@ -559,7 +564,7 @@ export const placement = (
 const edited = (source: string, splices: readonly Splice[]): StructureEdit => {
   const spliced = splice(source, splices);
 
-  return { source: spliced.source, start: spliced.marked };
+  return { edits: editsOf(source, splices), source: spliced.source, start: spliced.marked };
 };
 
 /** Add a new element of `kind`, styled with plain values the inspector edits. */
@@ -610,7 +615,7 @@ export const moveElement = (
   refuse(lockOf(tree, element));
 
   if (element === other && place !== "inside") {
-    return { source, start };
+    return { edits: [], source, start };
   }
 
   if (element.start <= other.start && other.end <= element.end) {
@@ -627,7 +632,7 @@ export const moveElement = (
     const content = slot.node.children.filter((child) => isContent(tree, child));
 
     if (content.at(slot.mode === "first" ? 0 : -1) === element) {
-      return { source, start };
+      return { edits: [], source, start };
     }
   }
 
@@ -637,7 +642,10 @@ export const moveElement = (
     return spliced.source.slice(element.start, spliced.at(element.end));
   };
 
-  return edited(source, [removal(source, element), ...placement(tree, slot, render)]);
+  const moved = edited(source, [removal(source, element), ...placement(tree, slot, render, true)]);
+
+  // Beside the neighbor it already stands by, it is cut and put back as it was.
+  return moved.source === source ? { ...moved, edits: [] } : moved;
 };
 
 /** The copy's own `key`: a literal gets a suffix, a computed one is dropped. */
@@ -728,7 +736,7 @@ export const removeElement = (source: string, start: number): StructureEdit => {
   const element = elementAt(tree, start);
   refuse(lockOf(tree, element));
 
-  const without = splice(source, [removal(source, element)]).source;
+  const swept = sweep(source, [removal(source, element)], usedBy(tree, element), 0);
 
-  return { source: sweep(without, usedBy(tree, element), 0).source, start: null };
+  return { edits: swept.edits, source: swept.source, start: null };
 };

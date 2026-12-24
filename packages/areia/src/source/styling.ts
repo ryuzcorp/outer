@@ -391,14 +391,25 @@ export const restyle = (
     }
   }
 
+  return swept(source, element, splices, declarations, used);
+};
+
+/** The element's new styles written, and what they no longer use removed. */
+const swept = (
+  source: string,
+  element: JSXElement,
+  splices: readonly Splice[],
+  declarations: Declarations,
+  used: ReadonlySet<string>,
+): StructureEdit => {
   if (splices.length === 0) {
-    return { source, start: element.start };
+    return { edits: [], source, start: element.start };
   }
 
-  const spliced = splice(source, [...splices, ...declarations.splices()]);
-  const swept = sweep(spliced.source, used, spliced.at(element.start));
+  const all = [...splices, ...declarations.splices()];
+  const { at, edits, source: result } = sweep(source, all, used, element.start);
 
-  return { source: swept.source, start: swept.at };
+  return { edits, source: result, start: at };
 };
 
 const PROPERTY = /^[A-Za-z][A-Za-z0-9]*$/u;
@@ -607,14 +618,7 @@ const stopAnimation = (tree: Tree, element: JSXElement, tag?: string): Structure
     splices.push({ end: style.end, start: style.start, text: reference });
   }
 
-  if (splices.length === 0) {
-    return { source, start: element.start };
-  }
-
-  const spliced = splice(source, [...splices, ...declarations.splices()]);
-  const swept = sweep(spliced.source, used, spliced.at(element.start));
-
-  return { source: swept.source, start: swept.at };
+  return swept(source, element, splices, declarations, used);
 };
 
 /** Give the element at `start` a preset animation; null stops its animation. */

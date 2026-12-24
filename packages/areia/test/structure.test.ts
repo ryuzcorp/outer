@@ -299,9 +299,9 @@ test("moving an element where it already is changes nothing", () => {
   const row = at(source, "<div {...stylex.attrs(row)}");
   const hero = at(source, "<section");
 
-  expect(moveElement(source, logos, row, "after")).toEqual({ source, start: logos });
-  expect(moveElement(source, logos, hero, "inside")).toEqual({ source, start: logos });
-  expect(moveElement(source, row, logos, "before")).toEqual({ source, start: row });
+  expect(moveElement(source, logos, row, "after")).toEqual({ edits: [], source, start: logos });
+  expect(moveElement(source, logos, hero, "inside")).toEqual({ edits: [], source, start: logos });
+  expect(moveElement(source, row, logos, "before")).toEqual({ edits: [], source, start: row });
 });
 
 test("a copy gets styles of its own", () => {
@@ -372,7 +372,7 @@ export default () => (
 );
 `;
 
-  expect(removeElement(source, at(source, "<Clip"))).toEqual({
+  expect(removeElement(source, at(source, "<Clip"))).toMatchObject({
     source: `import * as stylex from "@stylexjs/stylex";
 
 import { Card } from "../ui.tsx";

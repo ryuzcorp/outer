@@ -14,6 +14,8 @@ export { readStyle, writeStyle } from "./style.ts";
 
 export type { StyleValue } from "./style.ts";
 
+export type { SourceChange, SourceEdit } from "./splice.ts";
+
 export { findText, writeText } from "./text.ts";
 
 export type { TextSource } from "./text.ts";

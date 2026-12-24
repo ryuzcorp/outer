@@ -9,7 +9,7 @@ import { AreiaError } from "../runtime/error.ts";
 import { importedNames, keyOf, moduleOf, sliceOf, walk } from "./parse.ts";
 import { Declarations, propertyOf, referencesIn, sheetsOf, taggedKey } from "./sheet.ts";
 import type { EditOptions, Sheet } from "./sheet.ts";
-import { newlineOf, reindent, splice } from "./splice.ts";
+import { editsOf, newlineOf, reindent, splice } from "./splice.ts";
 import type { Splice } from "./splice.ts";
 import { destination, placement, stringsIn } from "./structure.ts";
 import type { Place, StructureEdit } from "./structure.ts";
@@ -457,11 +457,13 @@ export const pasteElement = (
 
   const markup = renamed(clipping, renames);
 
-  const placed = splice(source, [
+  const splices = [
     ...imports,
     ...declarations.splices(),
     ...placement(tree, slot, (indent) => markup.replaceAll("\n", `\n${indent}`)),
-  ]);
+  ];
 
-  return { source: placed.source, start: placed.marked };
+  const placed = splice(source, splices);
+
+  return { edits: editsOf(source, splices), source: placed.source, start: placed.marked };
 };

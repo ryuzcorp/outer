@@ -12,6 +12,20 @@ export interface Splice {
   readonly mark?: number;
 }
 
+/** One change of a source: `insert` replaces what stood from `start` to `end`. */
+export interface SourceEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly insert: string;
+}
+
+/** A new source, with the changes of the old one that make it. */
+export interface SourceChange {
+  readonly source: string;
+  /** In order and apart from each other; offsets refer to the old source. */
+  readonly edits: readonly SourceEdit[];
+}
+
 export interface Spliced {
   readonly source: string;
   /** Where the marked offset landed, or null without a mark. */
@@ -20,9 +34,12 @@ export interface Spliced {
   readonly at: (position: number) => number;
 }
 
+const inOrder = (splices: readonly Splice[]): Splice[] =>
+  splices.toSorted((a, b) => a.start - b.start || a.end - b.end);
+
 /** Apply splices that do not overlap; offsets all refer to `source`. */
 export const splice = (source: string, splices: readonly Splice[]): Spliced => {
-  const ordered = splices.toSorted((a, b) => a.start - b.start || a.end - b.end);
+  const ordered = inOrder(splices);
   let result = "";
   let cursor = 0;
   let marked: number | null = null;
@@ -50,6 +67,98 @@ export const splice = (source: string, splices: readonly Splice[]): Spliced => {
     marked,
     source: result + source.slice(cursor),
   };
+};
+
+/**
+ * The splices of `source` as edits. Ones that meet become one, so no two edits
+ * start at the same place, and one that changes nothing is left out.
+ */
+export const editsOf = (source: string, splices: readonly Splice[]): SourceEdit[] => {
+  const edits: SourceEdit[] = [];
+
+  for (const { end, start, text } of inOrder(splices)) {
+    const last = edits.at(-1);
+
+    if (last && start <= last.end) {
+      edits[edits.length - 1] = { end, insert: last.insert + text, start: last.start };
+    } else {
+      edits.push({ end, insert: text, start });
+    }
+  }
+
+  return edits.filter(({ end, insert, start }) => source.slice(start, end) !== insert);
+};
+
+const spliceOf = ({ end, insert, start }: SourceEdit): Splice => ({ end, start, text: insert });
+
+/** A stretch of the middle source that either round of edits changed. */
+interface Touched {
+  readonly from: number;
+  readonly to: number;
+  /** How much the first and the second round grew it. */
+  readonly first: number;
+  readonly second: number;
+}
+
+/**
+ * The edits of `source` that do `first` and then `second`, whose offsets refer
+ * to the source `first` leaves behind.
+ */
+export const composeEdits = (
+  source: string,
+  first: readonly SourceEdit[],
+  second: readonly SourceEdit[],
+): SourceEdit[] => {
+  const middle = splice(source, first.map(spliceOf)).source;
+  const result = splice(middle, second.map(spliceOf)).source;
+  const touched: Touched[] = [];
+  let shift = 0;
+
+  for (const { end, insert, start } of first) {
+    const grown = insert.length - (end - start);
+    const from = start + shift;
+    touched.push({ first: grown, from, second: 0, to: from + insert.length });
+    shift += grown;
+  }
+
+  for (const { end, insert, start } of second) {
+    touched.push({ first: 0, from: start, second: insert.length - (end - start), to: end });
+  }
+
+  const merged: Touched[] = [];
+
+  for (const next of touched.toSorted((a, b) => a.from - b.from || a.to - b.to)) {
+    const last = merged.at(-1);
+
+    if (last && next.from <= last.to) {
+      merged[merged.length - 1] = {
+        first: last.first + next.first,
+        from: last.from,
+        second: last.second + next.second,
+        to: Math.max(last.to, next.to),
+      };
+    } else {
+      merged.push(next);
+    }
+  }
+
+  let firstBefore = 0;
+  let secondBefore = 0;
+  const edits: SourceEdit[] = [];
+
+  for (const { first: firstGrown, from, second: secondGrown, to } of merged) {
+    const start = from - firstBefore;
+    const end = to - firstBefore - firstGrown;
+    const insert = result.slice(from + secondBefore, to + secondBefore + secondGrown);
+    firstBefore += firstGrown;
+    secondBefore += secondGrown;
+
+    if (source.slice(start, end) !== insert) {
+      edits.push({ end, insert, start });
+    }
+  }
+
+  return edits;
 };
 
 export const newlineOf = (source: string): string => (source.includes("\r\n") ? "\r\n" : "\n");

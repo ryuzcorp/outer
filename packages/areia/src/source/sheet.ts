@@ -6,6 +6,8 @@ import type { Node, ObjectExpression, ObjectProperty, ObjectPropertyKind } from 
 
 import { createCallees, importedNames, keyOf, sliceOf, walk } from "./parse.ts";
 import {
+  composeEdits,
+  editsOf,
   indentOf,
   indentUnitOf,
   lineStartOf,
@@ -15,7 +17,7 @@ import {
   startsLine,
   statementRemoval,
 } from "./splice.ts";
-import type { Splice } from "./splice.ts";
+import type { SourceChange, Splice } from "./splice.ts";
 import { isFunction, readTree } from "./tree.ts";
 import type { Tree } from "./tree.ts";
 
@@ -626,29 +628,37 @@ const nextUnused = (tree: Tree, candidates: Set<string>): Splice | null => {
 };
 
 /** The swept source and where the position to keep is now. */
-export interface Swept {
-  readonly source: string;
+export interface Swept extends SourceChange {
   readonly at: number;
 }
 
 /**
- * Remove the styles, keyframes and imports among `candidates` that nothing
- * reads any more, then whatever only those read. `at` follows `keep`.
+ * Apply `splices`, then remove the styles, keyframes and imports among
+ * `candidates` that nothing reads any more, then whatever only those read.
+ * `at` follows `keep`, a position of `source`.
  */
-export const sweep = (source: string, candidates: ReadonlySet<string>, keep: number): Swept => {
+export const sweep = (
+  source: string,
+  splices: readonly Splice[],
+  candidates: ReadonlySet<string>,
+  keep: number,
+): Swept => {
   const pending = new Set(candidates);
-  let current = source;
-  let at = keep;
+  const spliced = splice(source, splices);
+  let edits = editsOf(source, splices);
+  let current = spliced.source;
+  let at = spliced.at(keep);
 
   for (;;) {
     const cut = pending.size > 0 ? nextUnused(readTree(current), pending) : null;
 
     if (cut === null) {
-      return { at, source: current };
+      return { at, edits, source: current };
     }
 
-    const spliced = splice(current, [cut]);
-    current = spliced.source;
-    at = spliced.at(at);
+    const next = splice(current, [cut]);
+    edits = composeEdits(source, edits, editsOf(current, [cut]));
+    current = next.source;
+    at = next.at(at);
   }
 };

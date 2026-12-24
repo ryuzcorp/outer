@@ -16,6 +16,8 @@ import {
   sliceOf,
   styleNamespaces,
 } from "./parse.ts";
+import { editsOf, splice } from "./splice.ts";
+import type { SourceChange } from "./splice.ts";
 import { invalidCssReason } from "./styling.ts";
 
 /** Escape a value for a JS string literal, keeping its quote style. */
@@ -138,7 +140,12 @@ const findEntries = (source: string, id: string): Entry[] => {
 export const readStyle = (source: string, id: string): StyleValue[] =>
   findEntries(source, id).map((entry) => entry.value);
 
-export const writeStyle = (source: string, id: string, property: string, value: string): string => {
+export const writeStyle = (
+  source: string,
+  id: string,
+  property: string,
+  value: string,
+): SourceChange => {
   const reason = invalidCssReason(value);
 
   if (reason !== null) {
@@ -164,9 +171,7 @@ export const writeStyle = (source: string, id: string, property: string, value: 
     text = `${entry.quote}${escapeJs(value, entry.quote)}${entry.quote}`;
   }
 
-  if (sliceOf(source, entry.node) === text) {
-    return source;
-  }
+  const splices = [{ end: entry.node.end, start: entry.node.start, text }];
 
-  return source.slice(0, entry.node.start) + text + source.slice(entry.node.end);
+  return { edits: editsOf(source, splices), source: splice(source, splices).source };
 };

@@ -181,35 +181,39 @@ test("a spread namespace lists every value locked", () => {
 });
 
 test("a number literal stays a number when the new value is numeric", () => {
-  const out = writeStyle(styleSource, "styles.box", "count", "700");
+  const out = writeStyle(styleSource, "styles.box", "count", "700").source;
   expect(out).toContain("count: 700,");
   expect(out.replace("count: 700,", "count: 650,")).toBe(styleSource);
 });
 
 test("a number literal becomes a quoted string otherwise", () => {
-  const out = writeStyle(styleSource, "styles.box", "ratio", "auto");
+  const out = writeStyle(styleSource, "styles.box", "ratio", "auto").source;
   expect(out).toContain('ratio: "auto",');
 });
 
 test("strings keep the quote style they were written in", () => {
-  expect(writeStyle(styleSource, "styles.box", "quoted", "blue")).toContain("quoted: 'blue',");
-  expect(writeStyle(styleSource, "styles.box", "backtick", "blue")).toContain("backtick: `blue`,");
+  expect(writeStyle(styleSource, "styles.box", "quoted", "blue").source).toContain(
+    "quoted: 'blue',",
+  );
+  expect(writeStyle(styleSource, "styles.box", "backtick", "blue").source).toContain(
+    "backtick: `blue`,",
+  );
 });
 
 test("writes only the default branch of a condition", () => {
-  const out = writeStyle(styleSource, "styles.box", "conditional", "11px");
+  const out = writeStyle(styleSource, "styles.box", "conditional", "11px").source;
   expect(out).toContain('{ default: "11px", ":hover": "10px" }');
   expect(out.replace('"11px"', '"9px"')).toBe(styleSource);
 });
 
 test("writes a default branch in the real hero file", () => {
-  const out = writeStyle(hero, "styles.headline", "fontSize", "12vmin");
+  const out = writeStyle(hero, "styles.headline", "fontSize", "12vmin").source;
   expect(out).toContain('[PORTRAIT]: "13vw", default: "12vmin"');
   expect(out.replace('"12vmin"', '"15vmin"')).toBe(hero);
 });
 
 test("equal style values return the identical source", () => {
-  expect(writeStyle(styleSource, "styles.box", "color", "red")).toBe(styleSource);
+  expect(writeStyle(styleSource, "styles.box", "color", "red").source).toBe(styleSource);
 });
 
 test("locked styles and unknown ids throw EDIT_LOCKED", () => {

@@ -5,7 +5,6 @@
  * everyone sees.
  */
 
-import { diffToEdits } from "areia/live";
 import type { TextEdit } from "areia/live";
 import {
   copyElement,
@@ -24,6 +23,7 @@ import type {
   ElementKind,
   Layer,
   Place,
+  SourceChange,
   StructureEdit,
 } from "areia/source";
 import type { Artboard } from "areia/stage";
@@ -92,14 +92,19 @@ export const createCommands = (context: CommandContext): Commands => {
 
   const sourceOf = (file: string): string => String(studio.state().files.get(file) ?? "");
 
-  /** Make one structural edit; a refusal is said in the header. */
-  const edit = (file: string, make: (source: string) => StructureEdit): StructureEdit | null => {
-    const before = sourceOf(file);
+  const write = (file: string, { edits }: SourceChange): void => {
+    studio.beginDrag();
+    context.apply(edits.map((change) => ({ ...change, file })));
+  };
 
+  /** Make one edit of a file; a refusal is said in the header. */
+  const edit = <Change extends SourceChange>(
+    file: string,
+    make: (source: string) => Change,
+  ): Change | null => {
     try {
-      const result = make(before);
-      studio.beginDrag();
-      context.apply(diffToEdits(file, before, result.source));
+      const result = make(sourceOf(file));
+      write(file, result);
       studio.note("");
 
       return result;
@@ -182,8 +187,7 @@ export const createCommands = (context: CommandContext): Commands => {
     for (const spot of spots) {
       try {
         const result = make(before, spot.start, spot.place);
-        studio.beginDrag();
-        context.apply(diffToEdits(file, before, result.source));
+        write(file, result);
         studio.note("");
 
         return result;
@@ -364,10 +368,7 @@ export const createCommands = (context: CommandContext): Commands => {
 
     const { file } = element;
 
-    edit(file, (source) => ({
-      source: writeStyle(source, id, property, value),
-      start: element.source.start,
-    }));
+    edit(file, (source) => writeStyle(source, id, property, value));
   };
 
   const nudge = (dx: number, dy: number): boolean => {
