@@ -22,19 +22,28 @@ export interface RowDrag {
   readonly done: (from: number, drop: Drop) => void;
 }
 
+export interface RowDragging {
+  /** The rows changed under the pointer: find the drop again. */
+  readonly refresh: () => void;
+}
+
+/** The list scrolls while the pointer moves at either edge. */
+const nudgeScroll = (scroll: HTMLElement, y: number): void => {
+  const rect = scroll.getBoundingClientRect();
+
+  if (y < rect.top + ROW_HEIGHT / 2) {
+    scroll.scrollTop -= ROW_HEIGHT / 2;
+  } else if (y > rect.bottom - ROW_HEIGHT / 2) {
+    scroll.scrollTop += ROW_HEIGHT / 2;
+  }
+};
+
 const dropAt = (drag: RowDrag, y: number): Drop | null => {
   const { scroll } = drag;
   const rect = scroll.getBoundingClientRect();
   const held = drag.held();
   // Found again each time: others may have edited the file meanwhile.
   const dragged = drag.rows().find((row) => row.kind === "layer" && row.layer.start === held);
-
-  // The list scrolls while the pointer rests at either edge.
-  if (y < rect.top + ROW_HEIGHT / 2) {
-    scroll.scrollTop -= ROW_HEIGHT / 2;
-  } else if (y > rect.bottom - ROW_HEIGHT / 2) {
-    scroll.scrollTop += ROW_HEIGHT / 2;
-  }
 
   const offset = y - rect.top + scroll.scrollTop;
   const index = Math.floor(offset / ROW_HEIGHT);
@@ -53,14 +62,15 @@ const dropAt = (drag: RowDrag, y: number): Drop | null => {
 };
 
 /** Follow the pointer from a press on an element's row until it lets go. */
-export const startRowDrag = (event: PointerEvent, row: Row, drag: RowDrag): void => {
+export const startRowDrag = (event: PointerEvent, row: Row, drag: RowDrag): RowDragging | null => {
   if (event.button !== 0 || row.kind !== "layer" || row.layer.locked !== undefined) {
-    return;
+    return null;
   }
 
   const abort = new AbortController();
   const { signal } = abort;
   let moved = false;
+  let pointerY = event.clientY;
 
   const end = (): void => {
     drag.over(null);
@@ -73,7 +83,9 @@ export const startRowDrag = (event: PointerEvent, row: Row, drag: RowDrag): void
       moved ||= Math.abs(move.clientX - event.clientX) + Math.abs(move.clientY - event.clientY) > 4;
 
       if (moved) {
-        drag.over(dropAt(drag, move.clientY));
+        pointerY = move.clientY;
+        nudgeScroll(drag.scroll, pointerY);
+        drag.over(dropAt(drag, pointerY));
       }
     },
     { signal },
@@ -102,4 +114,12 @@ export const startRowDrag = (event: PointerEvent, row: Row, drag: RowDrag): void
     },
     { capture: true, signal },
   );
+
+  return {
+    refresh: () => {
+      if (moved && !signal.aborted) {
+        drag.over(dropAt(drag, pointerY));
+      }
+    },
+  };
 };

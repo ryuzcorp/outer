@@ -18,13 +18,22 @@ export interface Marks {
 }
 
 export interface Sibling {
-  readonly start: number;
   readonly box: FrameBox;
+  /** The element being dragged: dropping on it changes nothing. */
+  readonly dragged: boolean;
+  /** Where it starts now, through others' edits; null once it is gone. */
+  readonly held: () => number | null;
 }
 
 export type MovePlan =
   /** Positioned: the drag writes left and top. */
-  | { readonly kind: "offset"; readonly left: number; readonly top: number }
+  | {
+      readonly kind: "offset";
+      readonly left: number;
+      readonly top: number;
+      /** Where the element sits now. */
+      readonly box: FrameBox;
+    }
   /** In the flow: the drag picks a place among the siblings. */
   | {
       readonly kind: "order";
@@ -38,6 +47,16 @@ export type Edge = "e" | "s" | "se";
 export interface Gesture {
   /** True once the pointer travelled: the release is not a click. */
   readonly moved: () => boolean;
+}
+
+export interface Move extends Gesture {
+  /** The artboard was rebuilt under the pointer: measure where things are now. */
+  readonly replan: () => void;
+}
+
+interface Tracked extends Gesture {
+  /** The pointer is still down and Escape has not given the gesture up. */
+  readonly active: () => boolean;
 }
 
 interface GestureInput {
@@ -67,7 +86,7 @@ interface Delta {
 const track = (
   input: GestureInput,
   handlers: { readonly at: (delta: Delta) => void; readonly release: (delta: Delta) => void },
-): Gesture => {
+): Tracked => {
   const { event, surface } = input;
   const scale = input.width / surface.width;
   const abort = new AbortController();
@@ -126,7 +145,7 @@ const track = (
     { capture: true, signal },
   );
 
-  return { moved: () => moved };
+  return { active: () => !signal.aborted && !cancelled, moved: () => moved };
 };
 
 const shifted = (box: FrameBox, dx: number, dy: number): FrameBox => ({
@@ -139,10 +158,9 @@ const shifted = (box: FrameBox, dx: number, dy: number): FrameBox => ({
 /** The sibling nearest the pointer, and which side of it the pointer is on. */
 const dropBeside = (
   plan: MovePlan & { kind: "order" },
-  start: number,
   x: number,
   y: number,
-): { target: number; place: Place; line: FrameBox } | null => {
+): { target: Sibling; place: Place; line: FrameBox } | null => {
   let best: Sibling | null = null;
   let distance = Infinity;
 
@@ -162,7 +180,7 @@ const dropBeside = (
   }
 
   // Over its own place: nothing changes.
-  if (best === null || best.start === start) {
+  if (best === null || best.dragged) {
     return null;
   }
 
@@ -183,33 +201,37 @@ const dropBeside = (
         y: before ? box.y - LINE : box.y + box.height,
       };
 
-  return { line, place: before ? "before" : "after", target: best.start };
+  return { line, place: before ? "before" : "after", target: best };
 };
 
 export interface MoveCommit {
   readonly offset: (left: number, top: number) => void;
-  readonly order: (target: number, place: Place) => void;
+  readonly order: (target: Sibling, place: Place) => void;
 }
 
 /**
- * Drag the element at `start`. The plan needs the frame to measure the
- * siblings, so it arrives a moment after the press; until then the drag only
- * shows where the element would go.
+ * Drag an element. `measure` asks the frame where things are, so the plan
+ * arrives a moment after the press; until then the drag only shows where the
+ * element would go.
  */
 export const dragElement = (
   input: GestureInput,
-  start: number,
-  plan: Promise<MovePlan | null>,
+  measure: () => Promise<MovePlan | null>,
   commit: MoveCommit,
-): Gesture => {
+): Move => {
   let ready: MovePlan | null = null;
+  /** The newest measurement still on its way. */
+  let pending: Promise<MovePlan | null> | null = null;
   let latest: Delta | null = null;
+  // Released before the measurement arrived: it commits when that does.
+  let waiting: Delta | null = null;
 
   const draw = (delta: Delta): void => {
-    const ghost = shifted(input.box, delta.dx, delta.dy);
+    // A positioned element lands relative to its parent, which may have moved.
+    const ghost = shifted(ready?.kind === "offset" ? ready.box : input.box, delta.dx, delta.dy);
 
     if (ready?.kind === "order") {
-      const drop = dropBeside(ready, start, delta.x, delta.y);
+      const drop = dropBeside(ready, delta.x, delta.y);
       input.show(drop ? { drop: drop.line, ghost } : { ghost });
     } else {
       input.show(
@@ -230,41 +252,57 @@ export const dragElement = (
       return;
     }
 
-    const drop = dropBeside(known, start, delta.x, delta.y);
+    const drop = dropBeside(known, delta.x, delta.y);
 
     if (drop) {
       commit.order(drop.target, drop.place);
     }
   };
 
-  // Released before the plan arrived: it commits when it does.
-  let waiting: Delta | null = null;
-
-  void plan.then((known) => {
-    ready = known;
-
-    if (waiting && known) {
-      release(waiting, known);
-    } else if (latest) {
-      draw(latest);
-    }
-  });
-
-  return track(input, {
+  const gesture = track(input, {
     at: (delta) => {
       latest = delta;
       draw(delta);
     },
     release: (delta) => {
-      latest = null;
-
-      if (ready) {
-        release(delta, ready);
-      } else {
+      if (pending) {
         waiting = delta;
+      } else if (ready) {
+        release(delta, ready);
       }
     },
   });
+
+  const read = (): void => {
+    const next = measure().catch(() => null);
+    pending = next;
+
+    void next.then((known) => {
+      if (pending !== next) {
+        return;
+      }
+
+      pending = null;
+      ready = known;
+
+      if (waiting && known) {
+        release(waiting, known);
+      } else if (latest && gesture.active()) {
+        draw(latest);
+      }
+    });
+  };
+
+  read();
+
+  return {
+    moved: gesture.moved,
+    replan: () => {
+      if (gesture.active()) {
+        read();
+      }
+    },
+  };
 };
 
 /** Drag an edge or the corner; Shift keeps the proportions. */

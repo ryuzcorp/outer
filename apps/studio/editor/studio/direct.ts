@@ -10,13 +10,13 @@ import type { Artboard, FrameBox } from "areia/stage";
 
 import type { SelectedElement } from "../selection.ts";
 import { dragElement, resizeElement } from "./arrange.ts";
-import type { Edge, Gesture, Marks, MovePlan } from "./arrange.ts";
+import type { Edge, Gesture, Marks, Move, MovePlan } from "./arrange.ts";
 import { writeCard } from "./cards.ts";
 import type { CardStore } from "./cards.ts";
 import type { Commands } from "./commands.ts";
 import type { FrameHost } from "./frames.ts";
 import { locateLayer, pixels, styleValues } from "./model.ts";
-import type { Located, SourceModel } from "./model.ts";
+import type { SourceModel } from "./model.ts";
 import type { Studio } from "./store.ts";
 
 /** A node a frame can measure. */
@@ -131,6 +131,8 @@ export interface DirectContext {
 export interface Direct {
   /** Measure the selection again and draw its outline. */
   readonly outline: () => void;
+  /** A build reached the artboard: outline it, and let a drag follow it. */
+  readonly landed: () => void;
   /** Point at the element of the artboard starting at `start`. */
   readonly hover: (start: number | null) => void;
   readonly grabElement: (id: string, event: PointerEvent, surface: DOMRect) => Gesture | null;
@@ -147,6 +149,7 @@ export const createDirect = (context: DirectContext): Direct => {
   let outlined = 0;
   let hovered = 0;
   let hoveredOn: string | null = null;
+  let dragging: Move | null = null;
 
   const nodes = (board: Artboard, at: Pick): readonly Node[] =>
     nodesOf(model.drawnBy(studio.state().shown, board.file), board.file, at);
@@ -239,50 +242,63 @@ export const createDirect = (context: DirectContext): Direct => {
     return at !== null && context.element()?.source.start === at;
   };
 
-  /** Where the drag can take the element: an offset, or a place in its parent. */
+  /**
+   * Where the drag can take the element: an offset, or a place in its parent.
+   * Read from the sources and the frame as they are now, so it can be asked
+   * again after others' edits.
+   */
   const planFor = async (
     board: Artboard,
-    found: Located,
-    box: FrameBox,
+    held: () => number | null,
+    copy: number,
   ): Promise<MovePlan | null> => {
     const host = context.host(board.id);
-    const source = String(studio.state().files.get(board.file) ?? "");
-    const values = styleValues(source, found.layer.styles);
-    const position = values.get("position")?.value;
+    const start = held();
+    const { files } = studio.state();
 
-    if (!host) {
+    const found = start === null ? null : locateLayer(model.layersOf(files, board.file), start);
+
+    if (!host || start === null || !found) {
       return null;
     }
 
-    if (position === "absolute" || position === "fixed") {
-      const parent = found.parent
-        ? await measureNodes(
-            host,
-            nodes(board, { copy: 0, file: board.file, start: found.parent.start }),
-          )
-        : null;
+    // Every offset is used before the first await: others' edits shift them.
+    const measure = (at: number, of = 0): Promise<FrameBox | null> =>
+      measureNodes(host, nodes(board, { copy: of, file: board.file, start: at }));
 
-      return {
-        kind: "offset",
-        left: pixels(values.get("left")) ?? Math.round(box.x - (parent?.x ?? 0)),
-        top: pixels(values.get("top")) ?? Math.round(box.y - (parent?.y ?? 0)),
-      };
+    const values = styleValues(String(files.get(board.file) ?? ""), found.layer.styles);
+    const position = values.get("position")?.value;
+
+    if (position === "absolute" || position === "fixed") {
+      const [box, parent] = await Promise.all([
+        measure(start, copy),
+        found.parent ? measure(found.parent.start) : null,
+      ]);
+
+      return box
+        ? {
+            box,
+            kind: "offset",
+            left: pixels(values.get("left")) ?? Math.round(box.x - (parent?.x ?? 0)),
+            top: pixels(values.get("top")) ?? Math.round(box.y - (parent?.y ?? 0)),
+          }
+        : null;
     }
 
     const siblings = await Promise.all(
-      found.siblings.map(async (layer) => ({
-        box: await measureNodes(
-          host,
-          nodes(board, { copy: 0, file: board.file, start: layer.start }),
-        ),
-        start: layer.start,
-      })),
+      found.siblings.map(async (layer) => {
+        const sibling = {
+          dragged: layer.start === start,
+          held: context.hold(board.file, layer.start),
+        };
+
+        const box = await measure(layer.start);
+
+        return box ? { ...sibling, box } : null;
+      }),
     );
 
-    const measured = siblings.flatMap((sibling) =>
-      sibling.box ? [{ box: sibling.box, start: sibling.start }] : [],
-    );
-
+    const measured = siblings.flatMap((sibling) => sibling ?? []);
     const [first, second] = measured;
 
     // Side by side when the second sibling starts right of the first.
@@ -316,14 +332,9 @@ export const createDirect = (context: DirectContext): Direct => {
       // so the release asks where the elements are by then.
       const held = context.hold(board.file, start);
 
-      const siblings = new Map(
-        layer.siblings.map((sibling) => [sibling.start, context.hold(board.file, sibling.start)]),
-      );
-
-      return dragElement(
+      dragging = dragElement(
         { box, event, show: show(id), surface, width: board.width },
-        start,
-        planFor(board, layer, box).catch(() => null),
+        () => planFor(board, held, element.copy),
         {
           offset: (left, top) => {
             if (stillSelected(held)) {
@@ -332,7 +343,7 @@ export const createDirect = (context: DirectContext): Direct => {
           },
           order: (target, place) => {
             const from = held();
-            const to = siblings.get(target)?.() ?? null;
+            const to = target.held();
 
             if (from !== null && to !== null) {
               context.commands().move(from, to, place);
@@ -340,6 +351,8 @@ export const createDirect = (context: DirectContext): Direct => {
           },
         },
       );
+
+      return dragging;
     },
     grabHandle: (id, edge, event, surface) => {
       const found = grabbed(id);
@@ -367,6 +380,10 @@ export const createDirect = (context: DirectContext): Direct => {
       );
     },
     hover,
+    landed: () => {
+      outline();
+      dragging?.replan();
+    },
     outline,
   };
 };

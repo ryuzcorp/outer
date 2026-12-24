@@ -171,6 +171,16 @@ test("a drag survives a paragraph the agent writes above it", async () => {
   await expect.poll(() => boardOf(onPage(pageA)).locator("[data-drop-line]").count()).toBe(1);
 
   await agentWritesAbove("Fjord news", "Agent note");
+  // Aim at the heading where it is now, and let go once the line is there.
+  const moved = await onCanvas(onPage(pageA), await labelled("Fjord news"));
+  await pageA.mouse.move(moved.x + 20, moved.y + 3);
+  await expect
+    .poll(async () => {
+      const line = await boardOf(onPage(pageA)).locator("[data-drop-line]").boundingBox();
+
+      return line ? Math.abs(line.y - moved.y) : Infinity;
+    })
+    .toBeLessThan(4);
   await shot(pageA, "live-drag");
   await pageA.mouse.up();
 
@@ -236,6 +246,87 @@ test("words typed into a field go to their element after a remote insert", async
   await expect.poll(() => words(pageB)).toContain("Third note | Harbour news");
   await expect.poll(() => words()).toContain("Third note | Harbour news");
   await shot(pageB, "live-two-tabs");
+}, 180_000);
+
+test("the canvas drop line follows when the agent writes during a drag", async () => {
+  const before = await children();
+  const [first] = before;
+  const last = before.at(-1);
+
+  if (!first || !last) {
+    throw new Error("the page is empty");
+  }
+
+  await click(onPage(pageA), first);
+  const from = await onCanvas(onPage(pageA), first);
+  const end = await onCanvas(onPage(pageA), last);
+  const line = boardOf(onPage(pageA)).locator("[data-drop-line]");
+
+  /** How far the line is below the bottom of the last element. */
+  const gap = async (): Promise<number> => {
+    const element = await onCanvas(onPage(pageA), await labelled(last.label));
+    const box = await line.boundingBox();
+
+    return box ? Math.abs(box.y - element.y - element.height) : Infinity;
+  };
+
+  await pageA.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await pageA.mouse.down();
+  // Far below everything: the drop is after the last element, wherever that is.
+  await pageA.mouse.move(end.x + 20, end.y + end.height + 150, { steps: 10 });
+  await expect.poll(gap).toBeLessThan(2);
+  const drawn = await line.boundingBox();
+
+  await agentWritesAbove(first.label, "Top note");
+  // The pointer has not moved since.
+  await expect.poll(gap, { timeout: 30_000 }).toBeLessThan(2);
+  const followed = await line.boundingBox();
+  expect(followed?.y).toBeGreaterThan((drawn?.y ?? 0) + 5);
+  await shot(pageA, "live-drag-follows");
+
+  const written = await source();
+  await pageA.keyboard.press("Escape");
+  await pageA.mouse.up();
+  expect(await source()).toBe(written);
+}, 180_000);
+
+test("the layers drop line follows when the agent writes during a drag", async () => {
+  const before = await children();
+  const [moving, below] = before.slice(-2);
+
+  if (!moving || !below) {
+    throw new Error("the page holds fewer than two elements");
+  }
+
+  await click(onPage(pageA), moving);
+  const layers = pageA.locator("[data-layers]");
+  const item = (label: string) => layers.getByRole("treeitem").filter({ hasText: label });
+  // The page is the last artboard: the end of the list holds its rows.
+  await layers.getByRole("tree").hover();
+  await pageA.mouse.wheel(0, 4000);
+  await expect
+    .poll(async () => {
+      const last = await item(below.label).boundingBox();
+
+      return last?.y ?? Infinity;
+    })
+    .toBeLessThan(900 - 27);
+  const from = await item(moving.label).boundingBox();
+  const to = await item(below.label).boundingBox();
+
+  await pageA.mouse.move((from?.x ?? 0) + 60, (from?.y ?? 0) + 14);
+  await pageA.mouse.down();
+  await pageA.mouse.move((to?.x ?? 0) + 60, (to?.y ?? 0) + (to?.height ?? 0) - 4, { steps: 8 });
+  await expect.poll(() => layers.locator("[data-drop-line]").count()).toBe(1);
+
+  // Everything steps down a row, so the dragged one now rests under the pointer.
+  await agentWritesAbove(moving.label, "Row note");
+  await expect.poll(() => layers.locator("[data-drop-line]").count()).toBe(0);
+  await shot(pageA, "live-layers-follows");
+
+  const written = await source();
+  await pageA.mouse.up();
+  expect(await source()).toBe(written);
 }, 180_000);
 
 test("neither tab threw", () => {

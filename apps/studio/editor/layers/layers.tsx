@@ -21,7 +21,7 @@ import { PanelLeftClose } from "lucide";
 
 import { Icon } from "../icon.tsx";
 import { startRowDrag } from "./drag.ts";
-import type { Drop } from "./drag.ts";
+import type { Drop, RowDragging } from "./drag.ts";
 import { treeKey } from "./keys.ts";
 import type { TreeKey } from "./keys.ts";
 import { INDENT, ROW_HEIGHT, RowView } from "./row-view.tsx";
@@ -97,6 +97,9 @@ interface Box {
   /** The last selection scrolled into view. */
   shown: string | null;
   props: LayersProps | null;
+  drag: RowDragging | null;
+  /** What the rows of the last render were built from. */
+  built: string;
 }
 
 const selectedRow = (rows: readonly Row[], props: LayersProps): string | null => {
@@ -117,6 +120,8 @@ export const Layers = (props: LayersProps) => {
 
   const box = atom.lazy<Box>(
     () => ({
+      built: "",
+      drag: null,
       focus: null,
       props: null,
       release: null,
@@ -131,6 +136,14 @@ export const Layers = (props: LayersProps) => {
   const rows = buildRows(props.artboards, props.selected, props.layers, closed());
   box().rows = rows;
   box().props = props;
+
+  // A drop line must follow the rows when someone else changes them.
+  const built = `${String(props.artboards.length)}\n${props.code}`;
+
+  if (box().built !== built) {
+    box().built = built;
+    queueMicrotask(() => box().drag?.refresh());
+  }
 
   /** Handlers outlive a render: they read the newest props. */
   const now = (): LayersProps => box().props ?? props;
@@ -318,7 +331,7 @@ export const Layers = (props: LayersProps) => {
       const { scroll } = box();
 
       if (scroll && row.kind === "layer") {
-        startRowDrag(event, row, {
+        box().drag = startRowDrag(event, row, {
           done: (from, to) => now().onMove(from, to.target, to.place),
           held: now().onHold(row.layer.start),
           over: (to) => drop.set(to),

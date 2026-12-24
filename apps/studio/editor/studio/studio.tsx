@@ -615,7 +615,7 @@ export const Studio = () => {
       return;
     }
 
-    direct().outline();
+    direct().landed();
 
     if (box().typing) {
       box().typing = false;
