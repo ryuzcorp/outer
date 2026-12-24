@@ -89,6 +89,24 @@ export const follow =
     }
   };
 
+/**
+ * A field someone else changed while the person was in it shows the document
+ * again once it is left, after any commit of its own has landed.
+ */
+export const resync = (event: FocusEvent): void => {
+  const element = event.currentTarget;
+
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    queueMicrotask(() => {
+      const latest = known.get(element);
+
+      if (latest !== undefined && element !== document.activeElement) {
+        element.value = latest;
+      }
+    });
+  }
+};
+
 export const valueOf = (event: Event): string =>
   event.currentTarget instanceof HTMLInputElement ||
   event.currentTarget instanceof HTMLSelectElement ||
@@ -136,21 +154,7 @@ export const Field = ({ label, value, locked, onChange, name, color, required }:
           {...stylex.attrs(styles.wide)}
           class={input({ size: "sm" })}
           name={name}
-          onblur={(event: FocusEvent) => {
-            const element = event.currentTarget;
-
-            if (element instanceof HTMLInputElement) {
-              // After any state update from onchange settles, restore the
-              // document value if the typed input was ignored or rounded.
-              queueMicrotask(() => {
-                const latest = known.get(element);
-
-                if (latest !== undefined && element !== document.activeElement) {
-                  element.value = latest;
-                }
-              });
-            }
-          }}
+          onblur={resync}
           onchange={(event: Event) => onChange(valueOf(event).trim())}
           onkeydown={revert(value)}
           ref={follow(value)}

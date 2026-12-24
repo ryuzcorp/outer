@@ -1,6 +1,6 @@
 /**
- * A quiet bar shown when an element is deleted remotely while the person is
- * typing into its canvas text editor, so their words can still be copied.
+ * A quiet bar for typed words that could not be saved, so they can still be
+ * copied.
  */
 
 import * as stylex from "@stylexjs/stylex";
@@ -73,8 +73,14 @@ const copyToClipboard = async (text: string): Promise<boolean> => {
   return ok;
 };
 
+export interface LostText {
+  /** Why they were not saved, in a sentence. */
+  readonly reason: string;
+  readonly text: string;
+}
+
 export interface LostTextNoticeProps {
-  readonly text: string | null;
+  readonly lost: LostText | null;
   readonly hidden: boolean;
   readonly onDismiss: () => void;
 }
@@ -82,16 +88,16 @@ export interface LostTextNoticeProps {
 export const LostTextNotice = (props: LostTextNoticeProps) => {
   const copied = atom<string | null>(null);
 
-  if (props.hidden || props.text === null) {
+  if (props.hidden || props.lost === null) {
     return null;
   }
 
-  const { text } = props;
+  const { reason, text } = props.lost;
   const done = copied() === text;
 
   return (
     <div {...stylex.attrs(styles.bar)} data-lost-text="" role="status">
-      <p {...stylex.attrs(styles.message)}>That element was deleted while you were typing.</p>
+      <p {...stylex.attrs(styles.message)}>{reason}</p>
       <span {...stylex.attrs(styles.text)} data-lost-text-value="" title={text}>
         {text}
       </span>

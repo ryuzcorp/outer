@@ -36,8 +36,8 @@ export interface CanvasShot {
 export interface TextDraft {
   readonly box: FrameBox;
   readonly value: string;
-  /** False until the person changes the text; an untouched draft writes nothing. */
-  readonly touched: boolean;
+  /** The text as the editor opened it: only what differs from it is written. */
+  readonly base: string;
   /** The element being typed into, followed through other people's edits. */
   readonly at: Anchor;
   /** The node the frame hides meanwhile, and which copy of it. */

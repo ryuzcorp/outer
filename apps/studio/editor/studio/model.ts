@@ -146,6 +146,57 @@ export const sizeStyles = (
   return { ...size, boxSizing: "border-box", ...Object.fromEntries(limits) };
 };
 
+/** The one span of `base` that reads differently in `next`. */
+const changedSpan = (base: string, next: string) => {
+  let start = 0;
+
+  while (start < base.length && start < next.length && base[start] === next[start]) {
+    start += 1;
+  }
+
+  let tail = 0;
+
+  while (
+    tail < base.length - start &&
+    tail < next.length - start &&
+    base[base.length - 1 - tail] === next[next.length - 1 - tail]
+  ) {
+    tail += 1;
+  }
+
+  return { end: base.length - tail, start, text: next.slice(start, next.length - tail) };
+};
+
+/**
+ * What typing `mine` over `base` leaves when the text reads `theirs` by now:
+ * both changes when they touch different places, else the person's words.
+ */
+export const mergeText = (base: string, mine: string, theirs: string): string => {
+  if (mine === base) {
+    return theirs;
+  }
+
+  if (theirs === base) {
+    return mine;
+  }
+
+  const [first, second] = [changedSpan(base, mine), changedSpan(base, theirs)].toSorted(
+    (a, b) => a.start - b.start,
+  );
+
+  if (!first || !second || first.end > second.start || first.start === second.start) {
+    return mine;
+  }
+
+  return (
+    base.slice(0, first.start) +
+    first.text +
+    base.slice(first.end, second.start) +
+    second.text +
+    base.slice(second.end)
+  );
+};
+
 export class SourceModel {
   private readonly layers = new Map<string, { source: string; layers: readonly Layer[] }>();
   private drawn: { files: ProjectFiles; entry: string; nodes: readonly Rendered[] } | null = null;

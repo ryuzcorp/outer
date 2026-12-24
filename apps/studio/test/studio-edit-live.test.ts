@@ -404,6 +404,37 @@ test("deleting an element while typing closes the overlay at once and offers the
   await expect.poll(() => notice.count()).toBe(0);
 }, 180_000);
 
+test("words added to a text keep what someone else changed elsewhere in it", async () => {
+  const box = await onCanvas(onPage(pageA), await labelled("Third note"));
+  await click(onPage(pageA), await labelled("Third note"));
+  await pageA.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+
+  const overlay = boardOf(onPage(pageA)).locator("[data-text-overlay]");
+  await expect.poll(() => overlay.count(), { timeout: 30_000 }).toBe(1);
+  await pageA.keyboard.press("End");
+  await pageA.keyboard.type(" today");
+  await agentCall(base, "edit", [project, FILE, ">Third note<", ">Fourth note<"]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain(">Fourth note<");
+  await pageA.keyboard.press("Enter");
+
+  await expect.poll(() => source(pageA)).toContain(">Fourth note today<");
+  await expect.poll(() => source(pageB)).toContain(">Fourth note today<");
+}, 180_000);
+
+test("words in the panel's Text field are offered to copy when their element is deleted", async () => {
+  await click(onPage(pageA), await labelled("Fourth note today"));
+  const field = pageA.locator('[data-panel] textarea[name="text"]');
+  await field.fill("Panel words");
+
+  const layer = await labelled("Fourth note today");
+  const text = await source();
+  await agentCall(base, "edit", [project, FILE, text.slice(layer.start, layer.end), ""]);
+
+  const notice = pageA.locator("[data-lost-text]");
+  await expect.poll(() => notice.textContent(), { timeout: 30_000 }).toContain("Panel words");
+  expect(await source()).not.toContain("Panel words");
+}, 180_000);
+
 test("neither tab threw", () => {
   expect(problems).toEqual([]);
 });

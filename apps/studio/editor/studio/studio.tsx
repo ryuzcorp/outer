@@ -55,7 +55,8 @@ import type { FrameHost } from "./frames.ts";
 import { swallowRejection } from "./frames.ts";
 import { CELL } from "./grid.ts";
 import { LostTextNotice } from "./lost-text.tsx";
-import { locateLayer, SourceModel } from "./model.ts";
+import type { LostText } from "./lost-text.tsx";
+import { locateLayer, mergeText, SourceModel } from "./model.ts";
 import { RightPanel } from "./panel.tsx";
 import { useScreen } from "./screen.ts";
 import { ShortcutHelp, onShortcut, releaseTimeline } from "./shortcuts.tsx";
@@ -400,6 +401,8 @@ interface StudioBox {
   pickTurn: number;
   /** Open the text editor on the selection once it is on screen. */
   typing: boolean;
+  /** Words in the panel's Text field that are not saved yet. */
+  field: { readonly at: Selection; readonly base: string; readonly value: string } | null;
   epoch: number;
   shotWorker: Worker | null;
   shotQueue: Promise<void>;
@@ -435,7 +438,7 @@ export const Studio = () => {
   const pan = atom({ x: 80, y: 60 });
   const recent = atom<readonly string[]>([]);
   const editing = atom<ReadonlySet<string>>(new Set());
-  const lostText = atom<string | null>(null);
+  const lostText = atom<LostText | null>(null);
 
   const screen = useScreen();
   const { viewOnly } = screen;
@@ -482,6 +485,7 @@ export const Studio = () => {
       loads: new Map<string, number>(),
       pickTurn: 0,
       typing: false,
+      field: null,
       epoch: 0,
       shotWorker: null,
       shotQueue: Promise.resolve(),
@@ -1264,7 +1268,7 @@ export const Studio = () => {
         copy: node.copy,
         shows: shownAt,
         style: measured.style,
-        touched: false,
+        base: text.value.replaceAll(/\r\n?/gu, "\n"),
         value: text.value,
       },
     });
@@ -1310,19 +1314,31 @@ export const Studio = () => {
       sendPresence(id);
     }
 
-    if (draft.touched && value !== "") {
-      lostText.set(value);
+    loseText(value, draft.base);
+  };
+
+  /** Say that the element being typed into is gone, and keep any new words. */
+  const loseText = (value: string, base: string): void => {
+    if (value !== "" && value !== base) {
+      lostText.set({ reason: "That element was deleted while you were typing.", text: value });
     } else {
       studio.note("That element was deleted.");
     }
   };
 
-  /** Close any open text overlay whose element disappeared in an outside edit. */
+  /** Close any open text editor whose element disappeared in an outside edit. */
   const checkDrafts = (): void => {
     for (const [id, value] of cards().values) {
       if (value.text && !draftAlive(id, value.text)) {
         dropLostDraft(id, value.text);
       }
+    }
+
+    const { field } = box();
+
+    if (field && resolve(field.at) === null) {
+      box().field = null;
+      loseText(field.value, field.base);
     }
   };
 
@@ -1342,8 +1358,8 @@ export const Studio = () => {
   const editDraft = (id: string, value: string): void => {
     const draft: TextDraft | null = cards().values.get(id)?.text ?? null;
 
-    if (draft && (draft.value !== value || !draft.touched)) {
-      writeCard(cards(), id, { text: { ...draft, touched: true, value } });
+    if (draft && draft.value !== value) {
+      writeCard(cards(), id, { text: { ...draft, value } });
     }
   };
 
@@ -1367,10 +1383,7 @@ export const Studio = () => {
     // carries no concealment, so the text shows again either way.
     box().hosts.get(id)?.reveal();
 
-    if (draft.touched) {
-      studio.beginDrag();
-      editText(value, { at: draft.at, copy: draft.copy });
-    }
+    editText(value, draft.base, { at: draft.at, copy: draft.copy });
   };
 
   const cancelText = (id: string): void => {
@@ -1379,14 +1392,16 @@ export const Studio = () => {
     box().hosts.get(id)?.reveal();
   };
 
-  /** One replacement of the element's current range: the person's typed
-   * text wins over whatever an agent wrote underneath, as a single edit
-   * one undo step reverses. */
-  const editText = (value: string, at: Selection | null): void => {
+  /**
+   * Save what the person typed over `base`, keeping what someone else changed
+   * elsewhere in the same text meanwhile, as one step to undo. Words that
+   * cannot be saved are offered to copy instead.
+   */
+  const editText = (value: string, base: string, at: Selection | null): void => {
     const state = studio.state();
     const element = resolve(at);
 
-    if (!element) {
+    if (value === base || !element) {
       return;
     }
 
@@ -1394,6 +1409,18 @@ export const Studio = () => {
       const text = findText(state.files, element.file, element.source.start);
 
       if (!text || text.locked !== undefined) {
+        lostText.set({
+          reason: "That element changed, so your text was not saved. Copy it to keep it.",
+          text: value,
+        });
+
+        return;
+      }
+
+      const current = text.value.replaceAll(/\r\n?/gu, "\n");
+      const next = mergeText(base, value, current);
+
+      if (next === current) {
         return;
       }
 
@@ -1402,14 +1429,17 @@ export const Studio = () => {
       const { file, source } = writeText(
         state.files,
         text,
-        value,
+        next,
         tag === undefined ? undefined : { tag },
       );
 
+      studio.beginDrag();
       applyText(diffToEdits(file, String(state.files.get(file)), source));
-    } catch {
-      // Unparseable sources cannot take an edit: the note already names
-      // the breakage, and undoing the agent restores the element.
+    } catch (error) {
+      lostText.set({
+        reason: error instanceof Error ? error.message : String(error),
+        text: value,
+      });
     }
   };
 
@@ -1778,7 +1808,7 @@ export const Studio = () => {
         const draft = cards().values.get(id)?.text ?? null;
 
         if (draft) {
-          dropLostDraft(id, draft);
+          commitText(id, draft.value);
         }
 
         cards().mounted.delete(id);
@@ -2258,7 +2288,7 @@ export const Studio = () => {
         </Tooltip>
       </header>
       {backed ? <p {...stylex.attrs(styles.notice)}>{noteText}</p> : null}
-      <LostTextNotice hidden={backed} onDismiss={() => lostText.set(null)} text={lost} />
+      <LostTextNotice hidden={backed} lost={lost} onDismiss={() => lostText.set(null)} />
       {/* Keys keep the canvas and its frames in place when a neighbor comes
           or goes: a node moved into a new parent reloads every frame in it. */}
       <div {...stylex.attrs(styles.main)} key="main">
@@ -2346,7 +2376,14 @@ export const Studio = () => {
               layout,
               onStyle: (id, property, value) => commands().style(id, property, value),
               onStyles: (change) => commands().styles(change),
-              onText: (value) => editText(value, selection()),
+              onText: (value, base) => {
+                box().field = null;
+                editText(value, base, selection());
+              },
+              onTyping: (draft) => {
+                const at = selection();
+                box().field = draft && at ? { ...draft, at } : null;
+              },
             }}
           />
         ) : null}
