@@ -8,11 +8,14 @@ import { styles } from "./styles.ts";
 
 export const JobFooter = ({
   action,
+  busy = "Drawing…",
   job,
   onCancel,
   onStart,
 }: {
   readonly action: string;
+  /** What is happening while there are no frames to count. */
+  readonly busy?: string;
   readonly job: JobState;
   readonly onCancel: () => void;
   readonly onStart: () => void;
@@ -20,9 +23,7 @@ export const JobFooter = ({
   const working = job.state === "working";
 
   const progress =
-    working && job.total !== null
-      ? `Frame ${String(job.done)} of ${String(job.total)}`
-      : "Drawing…";
+    working && job.total !== null ? `Frame ${String(job.done)} of ${String(job.total)}` : busy;
 
   return (
     <>

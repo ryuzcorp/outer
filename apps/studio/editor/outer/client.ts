@@ -1,6 +1,7 @@
 /** Outer from the browser, through this app's own `/outer` routes. */
 import type { ProjectFiles } from "areia/project";
 import { createWebsite } from "areia/website";
+import type { PageArtboard } from "areia/website";
 
 import { OUTER_CHANNEL } from "./channel.ts";
 
@@ -79,17 +80,19 @@ const toBase64 = (bytes: Uint8Array): string => {
 
 /** Publish the project's website and resolve with its address once live. */
 export const publish = async ({
+  artboards,
   files,
   isNew,
   onPhase,
   slug,
 }: {
+  readonly artboards: readonly PageArtboard[];
   readonly files: ProjectFiles;
   readonly isNew: boolean;
   readonly onPhase: (phase: "building" | "sending") => void;
   readonly slug: string;
 }): Promise<string> => {
-  const { deletes, writes } = createWebsite(files);
+  const { deletes, writes } = createWebsite(files, artboards);
   onPhase("sending");
 
   await request("publish", {

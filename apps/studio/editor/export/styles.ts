@@ -4,6 +4,7 @@ import { colors } from "coatx/tokens.stylex";
 /** The export dialog: dense and quiet, like the right panel. */
 export const styles = stylex.create({
   actions: { display: "flex", gap: 8, justifyContent: "flex-end" },
+  address: { fontFamily: "ui-monospace, monospace", fontSize: 12 },
   check: { alignItems: "center", cursor: "pointer", display: "flex", gap: 8, height: 24 },
   checkered: {
     backgroundColor: "#fff",
@@ -22,6 +23,28 @@ export const styles = stylex.create({
   field: { alignItems: "center", display: "flex", gap: 12, justifyContent: "space-between" },
   head: { alignItems: "center", display: "flex", justifyContent: "space-between" },
   note: { color: colors.mutedForeground, margin: 0 },
+  page: {
+    borderBottomColor: colors.border,
+    borderBottomStyle: "solid",
+    borderBottomWidth: 1,
+    display: "flex",
+    gap: 12,
+    justifyContent: "space-between",
+    paddingBlock: 6,
+  },
+  pageName: {
+    color: colors.mutedForeground,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  pages: {
+    listStyle: "none",
+    margin: 0,
+    maxHeight: 240,
+    overflowY: "auto",
+    padding: 0,
+  },
   panel: { display: "flex", flexDirection: "column", gap: 10 },
   progress: { accentColor: colors.primary, height: 6, width: "100%" },
   preview: {

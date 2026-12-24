@@ -1,6 +1,7 @@
 /**
  * Export: the header button and its dialog. Picture and video act on the
- * selected artboard, drawn in sandboxed frames of their own.
+ * selected artboard, drawn in sandboxed frames of their own; the website is
+ * made of every artboard that has an address.
  */
 
 import * as stylex from "@stylexjs/stylex";
@@ -19,6 +20,7 @@ import { Icon } from "../icon.tsx";
 import { PicturePanel } from "./picture-panel.tsx";
 import { styles } from "./styles.ts";
 import { VideoPanel } from "./video-panel.tsx";
+import { WebsitePanel } from "./website-panel.tsx";
 
 export interface ExportButtonProps {
   readonly artboards: readonly Artboard[];
@@ -36,11 +38,12 @@ export interface ExportButtonProps {
   readonly time: (id: string) => number;
 }
 
-type Tab = "picture" | "video";
+type Tab = "picture" | "video" | "website";
 
 const TABS: readonly { readonly value: Tab; readonly label: string }[] = [
   { label: "Picture", value: "picture" },
   { label: "Video", value: "video" },
+  { label: "Website", value: "website" },
 ];
 
 /** The dialog's body: what the project can become. */
@@ -50,13 +53,9 @@ const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonPro
   const busy = atom(false);
   const board = artboards.find((entry) => entry.id === selected) ?? null;
   const { assets, compiled } = build.current;
-
-  if (board === null || compiled === null) {
-    return <p {...stylex.attrs(styles.note)}>Select an artboard to export it.</p>;
-  }
-
-  const source = { artboard: board, assets, compiled };
+  const source = board === null || compiled === null ? null : { artboard: board, assets, compiled };
   const current = tab();
+  const onBusy = (value: boolean): void => busy.set(value);
 
   return (
     <Tabs
@@ -77,24 +76,32 @@ const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonPro
         ))}
       </TabsList>
       <TabsPanel value="picture">
-        {current === "picture" ? (
+        {current === "picture" && source !== null ? (
           <PicturePanel
-            key={`picture:${board.id}`}
-            onBusy={(value) => busy.set(value)}
+            key={`picture:${source.artboard.id}`}
+            onBusy={onBusy}
             source={source}
-            time={time(board.id)}
+            time={time(source.artboard.id)}
           />
         ) : null}
       </TabsPanel>
       <TabsPanel value="video">
-        {current === "video" ? (
+        {current === "video" && source !== null ? (
           <VideoPanel
-            key={`video:${board.id}`}
+            key={`video:${source.artboard.id}`}
             files={files}
-            onBusy={(value) => busy.set(value)}
+            onBusy={onBusy}
             source={source}
-            time={time(board.id)}
+            time={time(source.artboard.id)}
           />
+        ) : null}
+      </TabsPanel>
+      {current !== "website" && source === null ? (
+        <p {...stylex.attrs(styles.note)}>Select an artboard to export it.</p>
+      ) : null}
+      <TabsPanel value="website">
+        {current === "website" ? (
+          <WebsitePanel key="website" artboards={artboards} files={files} onBusy={onBusy} />
         ) : null}
       </TabsPanel>
     </Tabs>

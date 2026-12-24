@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { unzipSync } from "fflate";
 import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
@@ -20,7 +21,7 @@ import { buildAndServe } from "./serve.ts";
 import type { Served } from "./serve.ts";
 import "./studio-probe.ts";
 
-const PORT = 5258;
+const PORT = 5250;
 
 const run = promisify(execFile);
 
@@ -642,3 +643,49 @@ test("hiding the tab stops the video with the reason", async () => {
   expect(await failed.textContent()).toContain("this tab was hidden");
   await page.locator("[data-export-frame]").waitFor({ state: "detached" });
 }, 90_000);
+
+test("the website tab lists the pages and downloads them as a project", async () => {
+  await fresh();
+  await openDialog("landing");
+  await page.getByRole("tab", { name: "Website" }).click();
+  const pages = page.getByRole("list", { name: "Pages" });
+
+  await expect.poll(() => pages.getByRole("listitem").count()).toBeGreaterThan(5);
+  expect(await pages.textContent()).toContain("/blog/ferry");
+
+  const saved = await downloadBy("Download ZIP");
+  const names = Object.keys(unzipSync(new Uint8Array(await readFile(saved.file))));
+
+  expect(saved.name).toBe("Landing.zip");
+  expect(names).toContain("Landing/pages/blog/ferry/index.tsx");
+  // The posters have no address, so their files stay out.
+  expect(names.filter((name) => name.includes("posters/"))).toEqual([]);
+}, 90_000);
+
+test("two pages with one address are refused, naming both", async () => {
+  await fresh();
+  expect(
+    await page.evaluate(() =>
+      window.__studio.agentCanvas([
+        {
+          file: "pages/about.tsx",
+          height: 900,
+          id: "second-pricing",
+          name: "Plans",
+          op: "add",
+          path: "/pricing",
+          width: 1440,
+          x: 0,
+          y: 9000,
+        },
+      ]),
+    ),
+  ).toBeNull();
+  await openDialog("landing");
+  await page.getByRole("tab", { name: "Website" }).click();
+
+  await page
+    .getByText('"Pricing" and "Plans" both have the address /pricing', { exact: false })
+    .waitFor();
+  expect(await page.getByRole("button", { name: "Download ZIP" }).count()).toBe(0);
+}, 60_000);

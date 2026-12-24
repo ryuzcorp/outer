@@ -291,7 +291,9 @@ test.each<Record<string, string>>([
 });
 
 const publishLaunch = async (slug: string, isNew: boolean, cookie = signedIn()) => {
-  const { deletes, writes } = createWebsite(await readExample("launch"));
+  const { deletes, writes } = createWebsite(await readExample("launch"), [
+    { file: "launch.composition.tsx", name: "Launch", path: "/", x: 0, y: 0 },
+  ]);
 
   const files = [...writes].map(([path, content]) =>
     content instanceof Uint8Array
