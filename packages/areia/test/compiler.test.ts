@@ -1,7 +1,7 @@
 import { expect, test } from "vite-plus/test";
 
 import { compileProject } from "../src/compiler/index.ts";
-import { SOURCE_ATTRIBUTE } from "../src/project.ts";
+import { resolveImport, SOURCE_ATTRIBUTE } from "../src/project.ts";
 import type { FileContent } from "../src/project.ts";
 import { readExample } from "./example.ts";
 
@@ -48,6 +48,13 @@ test("imports resolve across folders, extensions, CSS and assets", () => {
   expect(assets).toEqual(["logo.png"]);
   expect(css).toContain("body { margin: 0 }");
   expect(modules.get("parts/box.tsx")).toContain('require("logo.png")');
+});
+
+test("a specifier that does not decode names no file", () => {
+  const files = new Map([["motion/a.tsx", ""]]);
+
+  expect(resolveImport(files, "motion/b.tsx", "./%")).toBeNull();
+  expect(resolveImport(files, "motion/b.tsx", "./%61")).toBe("motion/a.tsx");
 });
 
 test("failures name the file and the reason", () => {
