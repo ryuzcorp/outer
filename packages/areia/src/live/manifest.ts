@@ -318,6 +318,27 @@ export const parseManifest = (text: string): Manifest => {
   return { artboards, connections };
 };
 
+/**
+ * The order fields print in. An undone removal rebuilds its artboard with the
+ * keys in another order, and the file has to come out the same.
+ */
+const FIELDS = [
+  "artboards",
+  "connections",
+  "id",
+  "name",
+  "file",
+  "x",
+  "y",
+  "width",
+  "height",
+  "path",
+  "duration",
+  "from",
+  "to",
+  "transition",
+];
+
 /** Render a Manifest back to `studio.json` text. */
 export const printManifest = (manifest: Manifest): string =>
-  `${JSON.stringify(manifest, null, 2)}\n`;
+  `${JSON.stringify(manifest, FIELDS, 2)}\n`;

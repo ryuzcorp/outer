@@ -476,6 +476,18 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     return problem;
   };
 
+  /** Show what an undo or redo did, or why it left its step alone. */
+  const takenBack = (done: boolean): boolean => {
+    const note = current().undoNote;
+
+    if (done || note !== null) {
+      session.frameNote = note ?? "";
+      refresh();
+    }
+
+    return done;
+  };
+
   return {
     addArtboard: (artboard: Artboard, source: string): string | null =>
       settled(current().addArtboard({ artboard, source })),
@@ -518,20 +530,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     provideShots: (provide: (maxBytes: number) => Promise<Shot>) => {
       current().provideShots(provide);
     },
-    redo: (): boolean => {
-      const doc = current();
-      const ok = doc.redo();
-
-      if (doc.undoNote !== null) {
-        session.frameNote = doc.undoNote;
-        refresh();
-      } else if (ok) {
-        session.frameNote = "";
-        refresh();
-      }
-
-      return ok;
-    },
+    redo: (): boolean => takenBack(current().redo()),
     select: (selection: LiveSelection) => {
       current().setSelection(selection);
     },
@@ -543,28 +542,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       refresh();
     },
     touchedBy: (files: readonly string[]): string[] => artboardsForFiles(state().manifest, files),
-    undo: (): boolean => {
-      const doc = current();
-      const ok = doc.undo();
-
-      if (doc.undoNote !== null) {
-        session.frameNote = doc.undoNote;
-        refresh();
-      } else if (ok) {
-        session.frameNote = "";
-        refresh();
-      }
-
-      return ok;
-    },
-    undoAgent: (): boolean => {
-      const ok = current().undoAgent();
-
-      if (ok) {
-        refresh();
-      }
-
-      return ok;
-    },
+    undo: (): boolean => takenBack(current().undo()),
+    undoAgent: (): boolean => takenBack(current().undoAgent()),
   };
 };
