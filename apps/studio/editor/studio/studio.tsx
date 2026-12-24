@@ -924,7 +924,7 @@ export const Studio = () => {
 
         if (tried > 5) {
           box().blankAttempts.delete(board.id);
-          throw new ArtboardShotError(`shot for ${board.id} came out blank`);
+          throw new ArtboardShotError("This artboard came out blank. Reload it to try again.");
         }
 
         const gate = Promise.withResolvers<undefined>();
@@ -979,7 +979,9 @@ export const Studio = () => {
         error.message !== "superseded" &&
         !box().snapshots.closed
       ) {
-        writeCard(cards(), board.id, { dead: error.message });
+        writeCard(cards(), board.id, {
+          dead: "This artboard could not be pictured. Reload it to try again.",
+        });
       }
     } finally {
       box().snapping.delete(board.id);

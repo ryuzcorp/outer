@@ -151,7 +151,9 @@ export const Inspector = (props: InspectorProps) => {
             ref={follow(text.value)}
           />
           {text.locked === undefined ? null : (
-            <p {...stylex.attrs(styles.hint)}>Locked: this text {text.locked}.</p>
+            <p {...stylex.attrs(styles.hint)}>
+              Locked: this text {text.locked}. Change it in the code.
+            </p>
           )}
         </label>
       ) : null}

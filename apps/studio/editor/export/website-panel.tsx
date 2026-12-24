@@ -27,7 +27,9 @@ const planned = (artboards: readonly Artboard[]): Plan => {
   } catch (error) {
     return {
       problem:
-        error instanceof AreiaError ? error.message : "These artboards do not make a website.",
+        error instanceof AreiaError
+          ? error.message
+          : "These artboards do not make a website. Check their addresses and try again.",
     };
   }
 };
@@ -100,7 +102,9 @@ export const WebsitePanel = ({
   };
 
   /** Why publishing cannot work here, in Outer's words when it gave them. */
-  const unreachable = (why = "Outer is not reachable right now."): void => {
+  const unreachable = (
+    why = "Outer is not reachable right now. Download the ZIP, or try again later.",
+  ): void => {
     outer.set({ state: "unavailable", why });
   };
 

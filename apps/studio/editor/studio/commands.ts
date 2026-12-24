@@ -252,7 +252,7 @@ export const createCommands = (context: CommandContext): Commands => {
 
     if (chosen === null) {
       if (context.element() !== null) {
-        studio.note("This is part of a component, so it can't be deleted here.");
+        studio.note("This is part of a component. Select the whole component to delete it.");
       } else if (spared === board.id) {
         spared = null;
         studio.note("Press Delete again to delete the artboard.");

@@ -450,7 +450,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
           state.set({
             ...state(),
-            note: "The saved unsent changes did not apply. Your last confirmed version is shown.",
+            note: "Your unsent changes did not apply. Make them again on the version shown.",
           });
 
           return;

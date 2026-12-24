@@ -130,7 +130,7 @@ export interface FieldProps {
 }
 
 const Locked = ({ reason }: { readonly reason: string }) => (
-  <p {...stylex.attrs(styles.locked)}>Locked: this value {reason}.</p>
+  <p {...stylex.attrs(styles.locked)}>Locked: this value {reason}. Change it in the code.</p>
 );
 
 export const Field = ({ label, value, locked, onChange, name, color, required }: FieldProps) => (

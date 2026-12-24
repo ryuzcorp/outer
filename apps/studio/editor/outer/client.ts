@@ -37,7 +37,7 @@ const request = async <T>(route: string, init?: RequestInit): Promise<T> => {
 
   if (!response.ok) {
     throw new OuterRefusalError(
-      body.error ?? `Outer answered ${String(response.status)}.`,
+      body.error ?? "Outer could not do that. Try again.",
       body.code === "changed",
     );
   }
@@ -151,7 +151,11 @@ export const publish = async ({
     }
 
     if (status === "blocked" || status === "failed") {
-      throw new OuterRefusalError(user_message ?? error ?? "Outer could not build it.");
+      throw new OuterRefusalError(
+        user_message ??
+          error ??
+          "Outer could not build the website. Check your pages and try again.",
+      );
     }
   }
 };

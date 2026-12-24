@@ -810,10 +810,13 @@ export class FrameHost {
             continue;
           }
 
-          const message = error instanceof Error ? error.message : String(error);
-
           this.reboot();
-          this.onFailed(message);
+          // What the artboard's own code threw is worth reading; the rest is ours.
+          this.onFailed(
+            error instanceof ArtboardShotError
+              ? error.message
+              : "This artboard did not load. Reload it to try again.",
+          );
           this.settle(job, { error });
 
           if (this.wanted === job) {
