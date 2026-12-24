@@ -1,8 +1,7 @@
 use maud::{html, Markup};
 
 use super::cimd::ClientDoc;
-
-pub const CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'";
+use super::shell::{self, layout, Step};
 
 /// The consent page's CSP: `form-action` also admits the origin the Allow /
 /// Deny redirect goes to (`https://www.perplexity.ai`, `http://127.0.0.1:5555`)
@@ -20,31 +19,15 @@ pub fn consent_csp(redirect_uri: &str) -> String {
             scheme => Some(format!("{scheme}:")),
         });
     match target {
-        Some(target) => CSP.replace(
+        Some(target) => shell::CSP.replace(
             "form-action 'self'",
             &format!("form-action 'self' {target}"),
         ),
-        None => CSP.to_string(),
+        None => shell::CSP.clone(),
     }
 }
 
-fn layout(title: &str, body: Markup) -> Markup {
-    html! {
-        (maud::DOCTYPE)
-        html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                meta name="robots" content="noindex, nofollow";
-                title { (title) " · Outer" }
-            }
-            body style="font-family:system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem;line-height:1.5;" {
-                h1 style="font-size:1.25rem;" { "Outer" }
-                (body)
-            }
-        }
-    }
-}
+const ACTION: &str = "/oauth/authorize";
 
 fn hidden(request_id: &str, csrf: &str, step: &str) -> Markup {
     html! {
@@ -63,102 +46,44 @@ pub fn email_page(
     error: Option<&str>,
     password_error: Option<&str>,
 ) -> Markup {
+    let step = Step {
+        action: ACTION,
+        hidden: &|step| hidden(request_id, csrf, step),
+    };
     layout(
         "Sign in",
         html! {
-            p { "Sign in to connect " strong { (client.name) } " (" (client.host) ") to your Outer account." }
-            @if let Some(error) = error {
-                p role="alert" style="color:#a00;" { (error) }
-            }
-            form method="post" action="/oauth/authorize" {
-                (hidden(request_id, csrf, "email"))
-                label for="email" { "Email" }
-                br;
-                input type="email" name="email" id="email" required autocomplete="email"
-                    style="width:100%;font-size:1rem;padding:.5rem;" {}
-                br;
-                button type="submit" style="font-size:1rem;padding:.5rem 1rem;" { "Send code" }
-            }
-            hr style="margin:2rem 0 1.25rem;border:0;border-top:1px solid #ddd;";
-            h2 style="font-size:1.1rem;" { "Review account? Sign in with a password" }
-            @if let Some(error) = password_error {
-                p role="alert" style="color:#a00;" { (error) }
-            }
-            form method="post" action="/oauth/authorize" {
-                (hidden(request_id, csrf, "password"))
-                label for="password-email" { "Email" }
-                br;
-                input type="email" name="email" id="password-email" required autocomplete="username"
-                    style="width:100%;font-size:1rem;padding:.5rem;" {}
-                br;
-                label for="password" { "Password" }
-                br;
-                input type="password" name="password" id="password" required autocomplete="current-password"
-                    style="width:100%;font-size:1rem;padding:.5rem;" {}
-                br; br;
-                button type="submit" style="font-size:1rem;padding:.5rem 1rem;" { "Sign in" }
-            }
+            p.quiet { "To connect " strong { (client.name) } " (" (client.host) ") to your Outer account." }
+            (shell::email_step(&step, error, password_error))
         },
     )
 }
 
 pub fn code_page(email: &str, request_id: &str, csrf: &str, error: Option<&str>) -> Markup {
-    layout(
-        "Check your email",
-        html! {
-            p { "Outer sent a 6-digit code to " strong { (email) } ". It expires in 10 minutes." }
-            @if let Some(error) = error {
-                p role="alert" style="color:#a00;" { (error) }
-            }
-            form method="post" action="/oauth/authorize" {
-                (hidden(request_id, csrf, "code"))
-                input type="hidden" name="email" value=(email);
-                label for="code" { "Code" }
-                br;
-                input type="text" name="code" id="code" required inputmode="numeric"
-                    autocomplete="one-time-code" minlength="6" maxlength="6"
-                    style="width:100%;font-size:1.5rem;padding:.5rem;letter-spacing:.25rem;" {}
-                br; br;
-                button type="submit" style="font-size:1rem;padding:.5rem 1rem;" { "Continue" }
-            }
-        },
-    )
+    let step = Step {
+        action: ACTION,
+        hidden: &|step| hidden(request_id, csrf, step),
+    };
+    layout("Check your email", shell::code_step(&step, email, error))
 }
 
 pub fn terms_page(version: &str, request_id: &str, csrf: &str, error: Option<&str>) -> Markup {
-    layout(
-        "Terms",
-        html! {
-            p { "First sign-in: accept the Terms (" (version) ") and Privacy Policy to continue." }
-            p {
-                a href="/terms" { "Terms" } " · " a href="/privacy" { "Privacy Policy" }
-            }
-            @if let Some(error) = error {
-                p role="alert" style="color:#a00;" { (error) }
-            }
-            form method="post" action="/oauth/authorize" {
-                (hidden(request_id, csrf, "terms"))
-                label {
-                    input type="checkbox" name="accept" value="yes" required;
-                    " I accept the Terms and Privacy Policy"
-                }
-                br; br;
-                button type="submit" style="font-size:1rem;padding:.5rem 1rem;" { "Accept and continue" }
-            }
-        },
-    )
+    let step = Step {
+        action: ACTION,
+        hidden: &|step| hidden(request_id, csrf, step),
+    };
+    layout("Terms", shell::terms_step(&step, version, error))
 }
+
 /// What the consent page allows: acting as the user on Outer (Studio's
 /// first-party sign-in never shows this page; it goes straight to the
 /// callback with no consent step).
 pub fn consent_page(client: &ClientDoc, scope: &str, request_id: &str, csrf: &str) -> Markup {
     let offline = scope.split(' ').any(|part| part == "offline_access");
     layout(
-        "Allow access",
+        &format!("Allow {} to act as you?", client.name),
         html! {
-            p {
-                "Allow " strong { (client.name) } " (" (client.host) ") to act as you on Outer?"
-            }
+            p.quiet { strong { (client.name) } " (" (client.host) ") asks to use your Outer account. It could:" }
             ul {
                 li { "Read your apps' code, database rows, logs and live pages." }
                 li { "Create, change and deploy apps, and delete apps or your whole account." }
@@ -169,20 +94,19 @@ pub fn consent_page(client: &ClientDoc, scope: &str, request_id: &str, csrf: &st
                     li { "Stay signed in after this browser session." }
                 }
             }
-            p { "It cannot change your plan or pay for anything; billing stays in the console." }
+            p.quiet { "It cannot change your plan or pay for anything; billing stays in the console." }
             @if !client.verified {
-                p role="note" style="color:#555;" {
+                p.quiet role="note" {
                     "This app registered itself with Outer, so its name comes from the app. After you allow it, you return to " (client.host) "."
                 }
             }
             @if client.loopback_only {
-                p role="note" { "This app runs on your own computer (a local address)." }
+                p.quiet role="note" { "This app runs on your own computer (a local address)." }
             }
-            form method="post" action="/oauth/authorize" {
+            form.pair method="post" action=(ACTION) {
                 (hidden(request_id, csrf, "decision"))
-                button type="submit" name="allow" value="yes" style="font-size:1rem;padding:.5rem 1rem;" { "Allow" }
-                " "
-                button type="submit" name="allow" value="no" style="font-size:1rem;padding:.5rem 1rem;" { "Deny" }
+                button type="submit" name="allow" value="yes" { "Allow" }
+                button.plain type="submit" name="allow" value="no" { "Deny" }
             }
         },
     )
@@ -197,30 +121,22 @@ pub fn consent_page(client: &ClientDoc, scope: &str, request_id: &str, csrf: &st
 /// refresh is a fresh navigation that `form-action` doesn't govern. The link
 /// is the fallback when refresh is disabled.
 pub fn return_page(url: &str, host: &str) -> Markup {
-    html! {
-        (maud::DOCTYPE)
-        html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                meta name="robots" content="noindex, nofollow";
-                meta http-equiv="refresh" content=(format!("0;url={url}"));
-            }
-            body style="font-family:system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem;line-height:1.5;" {
-                h1 style="font-size:1.25rem;" { "Outer" }
-                p { "Returning to " strong { (host) } "…" }
-                p { a href=(url) { "Continue to " (host) } }
-            }
-        }
-    }
+    shell::leaving_layout(
+        "One moment",
+        url,
+        html! {
+            p.quiet { "Returning to " strong { (host) } "…" }
+            a.button.plain href=(url) { "Continue to " (host) }
+        },
+    )
 }
 
 pub fn error_page(title: &str, message: &str) -> Markup {
     layout(
         title,
         html! {
-            p role="alert" style="color:#a00;" { (message) }
-            p { a href="/" { "Back to Outer" } }
+            (shell::error("error", Some(message)))
+            a.button.plain href="/" { "Back to Outer" }
         },
     )
 }
@@ -232,9 +148,11 @@ pub fn studio_closed_page() -> Markup {
     layout(
         "Studio is not open yet",
         html! {
-            p role="alert" style="color:#a00;" { "Studio is not open for this account yet." }
-            p { a href="/console" { "Continue to the console" } }
-            p { a href="/" { "Back to Outer" } }
+            p.quiet role="alert" { "Studio is not open for this account yet." }
+            div.links {
+                a.button href="/console" { "Continue to the console" }
+                a.button.plain href="/" { "Back to Outer" }
+            }
         },
     )
 }

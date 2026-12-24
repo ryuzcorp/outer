@@ -13,6 +13,7 @@ pub mod email;
 pub mod limits;
 pub mod oauth;
 pub mod pages;
+pub mod shell;
 pub mod tokens;
 
 use std::sync::Arc;

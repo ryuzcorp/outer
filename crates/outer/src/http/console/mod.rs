@@ -77,6 +77,7 @@ use maud::{html, Markup};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::auth::shell::{self, layout, Step};
 use crate::auth::{AccountRow, AuthState};
 use crate::http::client_ip::client_ip;
 use crate::mcp::tools::plan_of;
@@ -1422,27 +1423,6 @@ async fn api_sign_out(State(state): State<super::AppState>, headers: HeaderMap) 
 
 // --- Sign-in pages ---------------------------------------------------------
 
-pub(crate) const SIGNIN_CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'self'; \
-    frame-ancestors 'none'; style-src 'unsafe-inline'";
-
-pub(crate) fn layout(title: &str, body: Markup) -> Markup {
-    html! {
-        (maud::DOCTYPE)
-        html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                meta name="robots" content="noindex, nofollow";
-                title { (title) " · Outer console" }
-            }
-            body style="font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#111" {
-                h1 style="font-size:1.25rem" { "Outer console" }
-                (body)
-            }
-        }
-    }
-}
-
 /// The post-sign-in destination a `next` form field names: only a local
 /// path (starts with a single `/`, no `//`, no `\`, no scheme, no control
 /// characters). Anything else falls back to `/console`, so an attacker
@@ -1474,6 +1454,21 @@ fn ref_input(ref_tag: Option<&str>) -> Markup {
     }
 }
 
+/// The hidden fields every step of this sign-in carries.
+fn step_inputs(
+    step: &str,
+    next: &str,
+    attr: &crate::auth::attribution::SignupAttribution,
+    ref_tag: Option<&str>,
+) -> Markup {
+    html! {
+        input type="hidden" name="step" value=(step);
+        input type="hidden" name="next" value=(next);
+        (attribution_inputs(attr))
+        (ref_input(ref_tag))
+    }
+}
+
 fn email_form(
     error: Option<&str>,
     password_error: Option<&str>,
@@ -1481,49 +1476,15 @@ fn email_form(
     attr: &crate::auth::attribution::SignupAttribution,
     ref_tag: Option<&str>,
 ) -> Markup {
+    let step = Step {
+        action: "/console/sign-in",
+        hidden: &|step| step_inputs(step, next, attr, ref_tag),
+    };
     layout(
         "Sign in",
         html! {
-            p { "Sign in with your email to see your apps." }
-            @if let Some(error) = error {
-                p style="color:#a00" { (error) }
-            }
-            form method="post" action="/console/sign-in" {
-                input type="hidden" name="step" value="email";
-                input type="hidden" name="next" value=(next);
-                (attribution_inputs(attr))
-                (ref_input(ref_tag))
-                label {
-                    "Email" br;
-                    input type="email" name="email" required autocomplete="email"
-                        style="width:100%;padding:.5rem;margin:.25rem 0";
-                }
-                br;
-                button type="submit" style="padding:.5rem 1rem" { "Send code" }
-            }
-            hr style="margin:2rem 0 1.25rem;border:0;border-top:1px solid #ddd";
-            h2 style="font-size:1.1rem" { "Review account? Sign in with a password" }
-            @if let Some(error) = password_error {
-                p style="color:#a00" { (error) }
-            }
-            form method="post" action="/console/sign-in" {
-                input type="hidden" name="step" value="password";
-                input type="hidden" name="next" value=(next);
-                (attribution_inputs(attr))
-                (ref_input(ref_tag))
-                label {
-                    "Email" br;
-                    input type="email" name="email" required autocomplete="username"
-                        style="width:100%;padding:.5rem;margin:.25rem 0";
-                }
-                label {
-                    "Password" br;
-                    input type="password" name="password" required autocomplete="current-password"
-                        style="width:100%;padding:.5rem;margin:.25rem 0";
-                }
-                br;
-                button type="submit" style="padding:.5rem 1rem" { "Sign in" }
-            }
+            p.quiet { "Enter your email to see your apps. New here? The same code creates your account." }
+            (shell::email_step(&step, error, password_error))
         },
     )
 }
@@ -1535,51 +1496,19 @@ fn code_form(
     attr: &crate::auth::attribution::SignupAttribution,
     ref_tag: Option<&str>,
 ) -> Markup {
-    layout(
-        "Enter code",
-        html! {
-            p { "We emailed a 6-digit code to " strong { (email) } "." }
-            @if let Some(error) = error {
-                p style="color:#a00" { (error) }
-            }
-            form method="post" action="/console/sign-in" {
-                input type="hidden" name="step" value="code";
-                input type="hidden" name="email" value=(email);
-                input type="hidden" name="next" value=(next);
-                (attribution_inputs(attr))
-                (ref_input(ref_tag))
-                label {
-                    "Code" br;
-                    input type="text" name="code" required inputmode="numeric"
-                        autocomplete="one-time-code" style="width:100%;padding:.5rem;margin:.25rem 0";
-                }
-                br;
-                button type="submit" style="padding:.5rem 1rem" { "Sign in" }
-            }
-        },
-    )
+    let step = Step {
+        action: "/console/sign-in",
+        hidden: &|step| step_inputs(step, next, attr, ref_tag),
+    };
+    layout("Check your email", shell::code_step(&step, email, error))
 }
 
 fn terms_form(version: &str, error: Option<&str>, next: &str) -> Markup {
-    layout(
-        "Terms",
-        html! {
-            p { "One more step: accept the Terms (version " (version) ") and Privacy Policy to continue." }
-            @if let Some(error) = error {
-                p style="color:#a00" { (error) }
-            }
-            form method="post" action="/console/sign-in" {
-                input type="hidden" name="step" value="terms";
-                input type="hidden" name="next" value=(next);
-                label {
-                    input type="checkbox" name="accept" value="yes" required;
-                    " I accept the Terms and Privacy Policy"
-                }
-                br; br;
-                button type="submit" style="padding:.5rem 1rem" { "Continue" }
-            }
-        },
-    )
+    let step = Step {
+        action: "/console/sign-in",
+        hidden: &|step| step_inputs(step, next, &Default::default(), None),
+    };
+    layout("Terms", shell::terms_step(&step, version, error))
 }
 
 fn page(status: StatusCode, page: Markup, cookie: Option<String>) -> Response {
@@ -1587,7 +1516,7 @@ fn page(status: StatusCode, page: Markup, cookie: Option<String>) -> Response {
         status,
         [
             ("content-type", "text/html; charset=utf-8"),
-            ("content-security-policy", SIGNIN_CSP),
+            ("content-security-policy", shell::CSP.as_str()),
             ("cache-control", "no-store"),
         ],
         crate::auth::pages::render(page),
@@ -2711,7 +2640,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains("Outer console"),
+            body.contains(r#"action="/console/sign-in""#),
             "Rust sign-in page wins, got: {body}"
         );
     }

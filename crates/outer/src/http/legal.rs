@@ -103,6 +103,10 @@ pub async fn serve_privacy_pl(State(state): State<super::AppState>) -> Response 
     respond(&state.legal, &PRIVACY_PL).await
 }
 
+/// The host's legal files bring their own inline styles, and nothing else.
+const CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'self'; \
+    frame-ancestors 'none'; style-src 'unsafe-inline'";
+
 async fn respond(legal: &LegalDir, page: &Page) -> Response {
     let Some(root) = legal.root.as_deref() else {
         return (
@@ -137,7 +141,7 @@ async fn respond(legal: &LegalDir, page: &Page) -> Response {
     );
     headers.insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        crate::auth::pages::CSP.parse().unwrap(),
+        CSP.parse().unwrap(),
     );
     headers.insert(
         "x-content-type-options",
