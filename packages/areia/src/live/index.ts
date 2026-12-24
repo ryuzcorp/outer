@@ -33,7 +33,7 @@ export {
   textOf,
 } from "./doc.ts";
 
-export { applyCanvasOps, artboardsForFiles } from "./doc.ts";
+export { applyCanvasOps, artboardsForFiles, checkSetOp, disconnect, setArtboard } from "./doc.ts";
 
 export type { CanvasOp, TransactionOrigin } from "./doc.ts";
 

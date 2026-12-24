@@ -538,26 +538,29 @@ const main = (): void => {
       }
 
       case "play": {
-        if (loaded && loaded.duration !== null) {
-          if (message.on) {
-            loaded.playing = true;
-            unpauseAll();
-            let last = performance.now();
+        if (loaded) {
+          stopPlay(loaded);
+          const current = loaded;
+          const { end, from, loop } = message;
+          const started = performance.now();
+          current.playing = true;
 
-            const tick = (now: number): void => {
-              if (!loaded || !loaded.playing) {
-                return;
-              }
+          const tick = (now: number): void => {
+            if (!current.playing) {
+              return;
+            }
 
-              seekTo(loaded, (loaded.time + now - last) % (loaded.duration ?? 1));
-              last = now;
-              loaded.playHandle = requestAnimationFrame(tick);
-            };
+            const at = from + Math.max(0, now - started);
+            seekTo(current, loop ? at % end : Math.min(at, end));
 
-            loaded.playHandle = requestAnimationFrame(tick);
-          } else {
-            seekTo(loaded, loaded.time);
-          }
+            if (loop || at < end) {
+              current.playHandle = requestAnimationFrame(tick);
+            } else {
+              current.playing = false;
+            }
+          };
+
+          current.playHandle = requestAnimationFrame(tick);
         }
 
         break;

@@ -4,7 +4,7 @@ Design with real components. One [Ilha](https://ilha.build) component, styled wi
 
 ## Layout
 
-- `editor/` — the browser editor (canvas, cards, frames, inspector, the `outer/` Outer-channel client). `editor/studio/` holds the artboard pool and live store.
+- `editor/` — the browser editor (canvas, cards, frames, inspector, `timeline/`, the `outer/` Outer-channel client). `editor/studio/` holds the artboard pool and live store.
 - `server/` — the worker: `auth.ts` (token cookie), `accounts.ts` (Outer token sign-in), `studio-token.ts` (token verification, shared by pages, sockets and agents), `db.ts` (D1 store), `projects.ts` (project CRUD), `room-auth.ts` (upgrade authorization), `oauth-client.ts`, `signin.ts`, `session.ts` (the cookie jar), `artboard.ts`, `oauth.ts` + `outer.ts` (the publish connection), and `server/live/` (one Y.Doc per project: `room.ts`, `room-actions.ts`, `pool.ts`, `durable.ts`, `memory-store.ts`, `agent.ts`, `budgets.ts`, `limits.ts`, plus `proof/`).
 - `routes/` — `auth/*` (Outer sign-in/sign-out, client document), `outer/*` (the publish connection), `studio/live/[project].ws.ts` (the live socket), `studio/projects.ts` + `studio/projects/[id].ts` (provisioning, rename, delete), `agent.ts` (the agent endpoint, called through Outer), `frame.html.ts` (the sandboxed frame page).
 - `pages/` — `/` (straight to sign-in, or the project list), `/p/[id]` (the editor), `/sample` (local-only canvas without an account).

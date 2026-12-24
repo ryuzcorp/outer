@@ -33,10 +33,12 @@ import type { AtomHandle } from "ilha";
 import { History, Moon, Redo2, Sun, Undo2 } from "lucide";
 
 import { Icon } from "../icon.tsx";
-import { stepFrame } from "../math.ts";
 import { resolveSelection } from "../selection.ts";
 import type { Selection } from "../selection.ts";
-import { Transport } from "../transport.tsx";
+import { usePlayback } from "../timeline/playback.ts";
+import { showPreview } from "../timeline/preview.ts";
+import { Timeline } from "../timeline/timeline.tsx";
+import type { SourceChange } from "../timeline/timeline.tsx";
 import { InfiniteCanvas } from "./canvas.tsx";
 import type { CanvasShot, CardStore, StudioActions, TextDraft } from "./cards.ts";
 import { createCardStore, dropCard, syncCard, writeCard } from "./cards.ts";
@@ -47,9 +49,6 @@ import { RightPanel } from "./panel.tsx";
 import { ArtboardShotError } from "./shot-error.ts";
 import { SnapshotQueue } from "./snapshot-queue.ts";
 import { useStudio } from "./store.ts";
-
-/** A component that renders nothing: Transport only reads the composition's size and timing. */
-const NullView = (): null => null;
 
 /** The document classes behind the dark theme. Referenced here so the
  * theme CSS ships with the editor bundle, whatever the shell bakes in. */
@@ -367,7 +366,6 @@ interface StudioBox {
   readonly stale: Set<string>;
   readonly hosts: Map<string, FrameHost>;
   hoverTimer: number;
-  playHandle: number;
   readonly snapshots: SnapshotQueue;
   readonly snapping: Set<string>;
   visibleIds: string[];
@@ -405,8 +403,6 @@ export const Studio = () => {
   const hoveredRaw = atom<string | null>(null);
   const dwell = atom<string | null>(null);
   const selection = atom<Selection | null>(null);
-  const playTime = atom(0);
-  const playing = atom(false);
   const zoom = atom(0.35);
   const pan = atom({ x: 80, y: 60 });
   const recent = atom<readonly string[]>([]);
@@ -443,7 +439,6 @@ export const Studio = () => {
       stale: new Set<string>(),
       hosts: new Map<string, FrameHost>(),
       hoverTimer: 0,
-      playHandle: 0,
       snapshots: new SnapshotQueue(),
       snapping: new Set<string>(),
       // SAFETY: the canvas starts with nothing visible; the empty array is exactly string[] by construction.
@@ -468,6 +463,12 @@ export const Studio = () => {
 
   const cards = (): CardStore => box().cards;
   const timeOf = (id: string): number => cards().values.get(id)?.time ?? 0;
+
+  const playback = usePlayback({
+    host: (id) => box().hosts.get(id),
+    setTime: (id, ms) => writeCard(cards(), id, { time: ms }),
+    timeOf,
+  });
 
   /** Ids whose card is live right now. */
   const liveSet = (): Set<string> => {
@@ -953,11 +954,6 @@ export const Studio = () => {
     });
   };
 
-  const stopPlay = (): void => {
-    playing.set(false);
-    cancelAnimationFrame(box().playHandle);
-  };
-
   const sendPresence = (id: string | null): void => {
     if (id === null) {
       studio.select(null);
@@ -997,13 +993,13 @@ export const Studio = () => {
       }
     }
 
-    stopPlay();
+    playback.pause();
     selectedId.set(id);
     selection.set(null);
 
     if (id) {
       recent.set([id, ...recent().filter((entry) => entry !== id)].slice(0, 10));
-      playTime.set(timeOf(id));
+      playback.time.set(timeOf(id));
     }
 
     sendPresence(id);
@@ -1077,7 +1073,7 @@ export const Studio = () => {
         return;
       }
 
-      stopPlay();
+      playback.pause();
 
       // The edit happens in editor DOM over the live frame: project code
       // never sees a keystroke. The frame's box positions the input; the
@@ -1204,6 +1200,68 @@ export const Studio = () => {
     }
   };
 
+  /** A timeline change to the current source, as an undo step of its own. */
+  const writeSource = ({ file, write }: SourceChange): string | null => {
+    const before = String(studio.state().files.get(file));
+
+    try {
+      const edit = diffEdit(file, before, write(before));
+
+      if (edit) {
+        studio.beginDrag();
+        applyText([edit]);
+        studio.beginDrag();
+      }
+
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
+
+  /** The selected board's frame with a change applied, or as the document has it. */
+  const previewSource = (change: SourceChange | null): void => {
+    const id = selectedId();
+    const state = studio.state();
+    const board = state.manifest.artboards.find((entry) => entry.id === id);
+    const host = board && box().hosts.get(board.id);
+
+    if (!board || !host) {
+      return;
+    }
+
+    if (!change) {
+      reloadHost(board.id);
+
+      return;
+    }
+
+    try {
+      const before = String(state.files.get(change.file));
+      const files = new Map(state.shown).set(change.file, change.write(before));
+
+      showPreview(host, {
+        artboard: board,
+        assets: studio.assets(files),
+        entries: state.manifest.artboards.map((entry) => entry.file),
+        files,
+        time: timeOf(board.id),
+      });
+    } catch {
+      // A change that does not build has no preview; the release says why.
+    }
+  };
+
+  const setDuration = (duration: number): void => {
+    const id = selectedId();
+
+    if (id) {
+      studio.beginDrag();
+      studio.canvas([{ duration, id, op: "set" }]);
+      studio.beginDrag();
+    }
+  };
+
   /** Send text edits through the document and reshoot what they touched. */
   const applyText = (edits: readonly TextEdit[]): void => {
     if (edits.length === 0) {
@@ -1311,68 +1369,6 @@ export const Studio = () => {
     studio.beginDrag();
   };
 
-  const seekSelected = (ms: number): void => {
-    const id = selectedId();
-
-    const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
-
-    if (!id || !board?.duration) {
-      return;
-    }
-
-    const clamped = Math.min(Math.max(ms, 0), board.duration);
-    playTime.set(clamped);
-    writeCard(cards(), id, { time: clamped });
-    box().hosts.get(id)?.seek(clamped);
-  };
-
-  const togglePlay = (): void => {
-    const id = selectedId();
-
-    const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
-
-    if (!id || !board?.duration) {
-      return;
-    }
-
-    if (playing()) {
-      stopPlay();
-      box().hosts.get(id)?.seek(playTime());
-
-      return;
-    }
-
-    playing.set(true);
-    let last = performance.now();
-
-    const tick = (now: number): void => {
-      if (!playing()) {
-        return;
-      }
-
-      const ms = (playTime() + now - last) % (board.duration ?? 1);
-      last = now;
-      playTime.set(ms);
-      box().hosts.get(id)?.seek(ms);
-      box().playHandle = requestAnimationFrame(tick);
-    };
-
-    box().playHandle = requestAnimationFrame(tick);
-  };
-
-  const step = (frames: number): void => {
-    const id = selectedId();
-
-    const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
-
-    if (!id || !board?.duration) {
-      return;
-    }
-
-    stopPlay();
-    seekSelected(stepFrame(playTime(), frames, { duration: board.duration, frameRate: 30 }));
-  };
-
   const onHover = (id: string | null): void => {
     const prev = hoveredRaw();
     hoveredRaw.set(id);
@@ -1452,6 +1448,12 @@ export const Studio = () => {
   const onHost = (id: string, host: FrameHost | null): void => {
     if (host) {
       box().hosts.set(id, host);
+      // A build that lands after a seek or Play missed it.
+      host.subscribe((message) => {
+        if (message.kind === "loaded") {
+          playback.loaded(id);
+        }
+      });
     } else {
       box().hosts.delete(id);
     }
@@ -1864,7 +1866,7 @@ export const Studio = () => {
     signal.addEventListener("abort", () => {
       media.removeEventListener("change", onMedia);
       dpr.removeEventListener("change", onDpr);
-      stopPlay();
+      playback.pause();
       box().shotWorker?.terminate();
       box().shotWorker = null;
       box().snapshots.dispose();
@@ -2026,22 +2028,16 @@ export const Studio = () => {
             viewOnly={viewOnly}
             zoom={zoom}
           />
-          {selected?.duration && !backed ? (
-            <Transport
-              key="transport"
-              composition={{
-                duration: selected.duration,
-                frameRate: 30,
-                height: selected.height,
-                name: selected.name,
-                view: NullView,
-                width: selected.width,
-              }}
-              onStep={step}
-              onToggle={togglePlay}
-              playing={playing()}
-              status=""
-              time={playTime}
+          {selected && !backed ? (
+            <Timeline
+              key={`timeline:${selected.id}`}
+              artboard={selected}
+              element={picked}
+              files={state.shown}
+              onDuration={setDuration}
+              onPreview={previewSource}
+              onWrite={writeSource}
+              playback={playback}
             />
           ) : null}
         </div>

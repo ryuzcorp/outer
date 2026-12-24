@@ -9,6 +9,7 @@ import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 
+import { hasGpu } from "./gpu.ts";
 import { buildAndServe } from "./serve.ts";
 import type { Served } from "./serve.ts";
 import "./studio-probe.ts";
@@ -41,20 +42,6 @@ const pictured = (): Promise<boolean> =>
       (el) => el.querySelector("canvas[data-picture], iframe[title]") !== null,
     ),
   );
-
-/** Whether the browser really draws on a GPU, whatever its flags say. */
-const hasGpu = (): Promise<boolean> =>
-  page.evaluate(() => {
-    const gl = document.createElement("canvas").getContext("webgl");
-    const info = gl?.getExtension("WEBGL_debug_renderer_info");
-
-    return (
-      gl !== null &&
-      info !== null &&
-      info !== undefined &&
-      !/swiftshader|llvmpipe|software/iu.test(String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)))
-    );
-  });
 
 test("a hundred artboards picture their visible set within six seconds, twenty loads in a row", async () => {
   const sizes = [
@@ -124,7 +111,7 @@ test("a hundred artboards picture their visible set within six seconds, twenty l
 
   // The limits are for a computer with a GPU. Without one (CI), a few slow
   // cores draw every frame, and the same work may take twice as long.
-  const slowdown = (await hasGpu()) ? 1 : 2;
+  const slowdown = (await hasGpu(page)) ? 1 : 2;
 
   expect(max).toBeLessThan(2500 * slowdown);
   expect(p95).toBeLessThan(1500 * slowdown);

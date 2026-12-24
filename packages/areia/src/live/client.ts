@@ -12,9 +12,12 @@ import {
   exportStudioJson,
   filesOf,
   readFiles,
+  readManifest,
+  textOf,
 } from "./doc.ts";
 import type { CanvasOp, TransactionOrigin } from "./doc.ts";
-import type { Selection, TextEdit } from "./types.ts";
+import { checkProjectPath } from "./paths.ts";
+import type { Artboard, Selection, TextEdit } from "./types.ts";
 /**
  * The browser side of a live project, with no framework: one `Y.Doc` per
  * project, standard Yjs sync (state vectors and updates) over the existing
@@ -40,6 +43,7 @@ import type { Selection, TextEdit } from "./types.ts";
  */
 import * as Y from "yjs";
 
+import { resolveImport } from "../project.ts";
 import { MAX_SHOT_CHARS, MAX_SHOT_MISSING, parseServer } from "./protocol.ts";
 import type { ClientMessage, PresenceSelection, ServerMessage } from "./protocol.ts";
 
@@ -122,6 +126,9 @@ const hashText = (text: string): number => {
 
   return ((hash % 4_294_967_296) + 4_294_967_296) % 4_294_967_296;
 };
+
+/** The relative modules a file imports or re-exports. */
+const RELATIVE_IMPORT = /\b(?:from|import)\s*\(?\s*["'](?<specifier>\.[^"']*)["']/gu;
 
 /** The coded form of an empty update: nothing to send. */
 const EMPTY_UPDATE = "AAA=";
@@ -488,6 +495,74 @@ export class StudioClient {
     return problem;
   }
 
+  /** A new file as the person's own change; answers why not, or null. */
+  createFile(file: string, text: string): string | null {
+    return this.step(() => this.insertFile(file, text));
+  }
+
+  /** Remove a file nothing uses any more; answers why not, or null. */
+  removeFile(file: string): string | null {
+    if (!filesOf(this.doc).has(file)) {
+      return `no file ${file} in the project`;
+    }
+
+    const user = this.userOf(file);
+
+    if (user !== null) {
+      return `${file} is still used by ${user}`;
+    }
+
+    return this.step(() => {
+      filesOf(this.doc).delete(file);
+
+      return null;
+    });
+  }
+
+  /** A new artboard with its new file, undone together in one step. */
+  addArtboard({
+    artboard,
+    source,
+  }: {
+    readonly artboard: Artboard;
+    readonly source: string;
+  }): string | null {
+    const problem = this.newFileProblem(artboard.file);
+
+    return (
+      problem ??
+      this.step(
+        () =>
+          applyCanvasOps(this.doc, [{ op: "add", ...artboard }], this.origin) ??
+          this.insertFile(artboard.file, source),
+      )
+    );
+  }
+
+  /**
+   * Remove an artboard, and its file when no other artboard or file uses
+   * it, in one undo step.
+   */
+  removeArtboard(id: string): string | null {
+    const board = readManifest(this.doc).artboards.find((entry) => entry.id === id);
+
+    if (board === undefined) {
+      return `no artboard ${id} on the canvas`;
+    }
+
+    const used = this.userOf(board.file, id) !== null;
+
+    return this.step(() => {
+      const problem = applyCanvasOps(this.doc, [{ id, op: "remove" }], this.origin);
+
+      if (problem === null && !used) {
+        filesOf(this.doc).delete(board.file);
+      }
+
+      return problem;
+    });
+  }
+
   /** Undo the person's last change; false when there is nothing to undo. */
   undo(): boolean {
     if (!this.localUndo.canUndo()) {
@@ -534,6 +609,70 @@ export class StudioClient {
     this.good.clear();
     this.bad.clear();
     this.refreshGuard();
+  }
+
+  /**
+   * One change of the person's own that undoes by itself, apart from the
+   * typing just before and after it.
+   */
+  private step(change: () => string | null): string | null {
+    let problem: string | null = null;
+    const before = Y.encodeStateVector(this.doc);
+    this.localUndo.stopCapturing();
+
+    this.doc.transact(() => {
+      problem = change();
+    }, this.origin);
+
+    if (problem === null) {
+      this.localUndo.stopCapturing();
+      this.flush();
+    } else if (!vectorsEqual(before, Y.encodeStateVector(this.doc))) {
+      this.localUndo.undo();
+    }
+
+    return problem;
+  }
+
+  private newFileProblem(file: string): string | null {
+    const files = filesOf(this.doc);
+
+    return files.has(file) ? `${file} already exists` : checkProjectPath(file, [...files.keys()]);
+  }
+
+  private insertFile(file: string, text: string): string | null {
+    const problem = this.newFileProblem(file);
+
+    if (problem === null) {
+      textOf(this.doc, file).insert(0, text);
+    }
+
+    return problem;
+  }
+
+  /** What still needs `file`: an artboard other than `except`, or a file. */
+  private userOf(file: string, except?: string): string | null {
+    const board = readManifest(this.doc).artboards.find(
+      (entry) => entry.file === file && entry.id !== except,
+    );
+
+    if (board !== undefined) {
+      return `the artboard ${board.name}`;
+    }
+
+    const files = this.view;
+
+    for (const [path, text] of files) {
+      for (const match of text.matchAll(RELATIVE_IMPORT)) {
+        const specifier = match.groups?.["specifier"] ?? "";
+
+        if (path !== file && resolveImport(files, path, specifier) === file) {
+          return path;
+        }
+      }
+    }
+
+    return null;
   }
 
   private open(): void {

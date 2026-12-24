@@ -1,4 +1,4 @@
-import type { JSXElement, Node } from "oxc-parser";
+import type { CallExpression, JSXElement, Node } from "oxc-parser";
 
 /**
  * The stage marks a DOM node per host element as `file:start`, so the editor
@@ -16,7 +16,7 @@ export interface SourceElement {
 }
 
 /** Bare `attrs`/`props` names imported from StyleX in this module. */
-const bareAttrs = (source: string, body: readonly Node[]): Set<string> => {
+export const bareAttrs = (source: string, body: readonly Node[]): Set<string> => {
   const { named } = importedNames(source, body, "@stylexjs/stylex");
   const bare = new Set<string>();
 
@@ -29,12 +29,15 @@ const bareAttrs = (source: string, body: readonly Node[]): Set<string> => {
   return bare;
 };
 
-const spreadStyles = (source: string, bare: ReadonlySet<string>, element: JSXElement): string[] => {
-  const styles: string[] = [];
-
-  for (const attribute of element.openingElement.attributes) {
+/** The `{...stylex.attrs(...)}` calls spread onto an element, in order. */
+export const styleCalls = (
+  source: string,
+  bare: ReadonlySet<string>,
+  element: JSXElement,
+): CallExpression[] =>
+  element.openingElement.attributes.flatMap((attribute) => {
     if (attribute.type !== "JSXSpreadAttribute" || attribute.argument.type !== "CallExpression") {
-      continue;
+      return [];
     }
 
     const { callee } = attribute.argument;
@@ -45,19 +48,19 @@ const spreadStyles = (source: string, bare: ReadonlySet<string>, element: JSXEle
       text.endsWith(".props") ||
       (callee.type === "Identifier" && bare.has(callee.name));
 
-    if (!styled) {
-      continue;
-    }
+    return styled ? [attribute.argument] : [];
+  });
 
-    for (const argument of attribute.argument.arguments) {
-      if (argument.type === "MemberExpression") {
-        styles.push(sliceOf(source, argument));
-      }
-    }
-  }
-
-  return styles;
-};
+export const spreadStyles = (
+  source: string,
+  bare: ReadonlySet<string>,
+  element: JSXElement,
+): string[] =>
+  styleCalls(source, bare, element).flatMap((call) =>
+    call.arguments
+      .filter((argument) => argument.type === "MemberExpression")
+      .map((argument) => sliceOf(source, argument)),
+  );
 
 export const readElements = (source: string): SourceElement[] => {
   const body = parseSource(source);

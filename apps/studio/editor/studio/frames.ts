@@ -868,8 +868,8 @@ export class FrameHost {
     this.send({ kind: "seek", ms, token: this.token });
   }
 
-  play(on: boolean): void {
-    this.send({ kind: "play", on, token: this.token });
+  play(from: number, end: number, loop: boolean): void {
+    this.send({ end, from, kind: "play", loop, token: this.token });
   }
 
   freeze(): void {

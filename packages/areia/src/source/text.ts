@@ -57,7 +57,7 @@ const ENTITIES = new Map([
 const ENTITY = /&(?:#(?<decimal>\d+)|#x(?<hex>[\da-f]+)|[a-z][\da-z]*);/giu;
 
 /** Decoded text, or null when it has an entity we could not write back. */
-const decode = (raw: string): string | null => {
+export const decode = (raw: string): string | null => {
   let isKnown = true;
 
   const text = raw.replaceAll(ENTITY, (entity, decimal, hex) => {
