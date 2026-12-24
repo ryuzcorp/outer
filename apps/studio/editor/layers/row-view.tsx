@@ -23,6 +23,7 @@ import {
 } from "lucide";
 import type { IconNode } from "lucide";
 
+import { ariaFlag } from "../aria.ts";
 import { Icon } from "../icon.tsx";
 import type { Row } from "./rows.ts";
 
@@ -183,10 +184,10 @@ export const RowView = (props: RowViewProps) => {
         selected ? styles.rowSelected : styles.rowHover,
         props.inside && styles.inside,
       )}
-      aria-expanded={row.expanded === null ? undefined : row.expanded}
+      aria-expanded={row.expanded === null ? undefined : ariaFlag(row.expanded)}
       aria-level={row.level}
       aria-posinset={row.position}
-      aria-selected={selected}
+      aria-selected={ariaFlag(selected)}
       aria-setsize={row.setSize}
       data-row={row.kind === "artboard" ? row.board.id : row.layer.tag}
       onclick={() => actions.choose(row)}

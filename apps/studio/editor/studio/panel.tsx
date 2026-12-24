@@ -8,6 +8,7 @@ import { tabsList, tabsTab } from "coatx/tabs";
 import { colors } from "coatx/tokens.stylex";
 import { atom } from "ilha";
 
+import { ariaFlag } from "../aria.ts";
 import { Inspector } from "../inspector.tsx";
 import type { InspectorProps } from "../inspector.tsx";
 
@@ -47,7 +48,7 @@ export const RightPanel = (props: PanelProps) => {
       <div {...stylex.attrs(styles.tabs)}>
         <div class={tabsList({ variant: "line" })} role="tablist">
           <button
-            aria-selected={current === "chat"}
+            aria-selected={ariaFlag(current === "chat")}
             class={tabsTab({ selected: current === "chat", variant: "line" })}
             onclick={() => tab.set("chat")}
             role="tab"
@@ -56,7 +57,7 @@ export const RightPanel = (props: PanelProps) => {
             Chat
           </button>
           <button
-            aria-selected={current === "properties"}
+            aria-selected={ariaFlag(current === "properties")}
             class={tabsTab({ selected: current === "properties", variant: "line" })}
             onclick={() => tab.set("properties")}
             role="tab"

@@ -99,6 +99,7 @@ const styles = stylex.create({
     flexShrink: 0,
     fontSize: 13,
     minWidth: 0,
+    outlineStyle: "none",
     position: "relative",
   },
   // The fields and the presets sit side by side while there is room.
@@ -203,8 +204,8 @@ const playKey = (
 };
 
 /**
- * Keys belong to the timeline, or to nobody in particular. Fields and other
- * buttons keep their own.
+ * The timeline takes keys while the focus is in it; elsewhere they are the
+ * canvas's. Fields and other buttons keep their own.
  */
 const takesKey = (event: KeyboardEvent): boolean => {
   const { target } = event;
@@ -220,7 +221,7 @@ const takesKey = (event: KeyboardEvent): boolean => {
   }
 
   return (
-    (target === document.body || target.closest("[data-timeline]") !== null) &&
+    target.closest("[data-timeline]") !== null &&
     target.closest("input, textarea, select, [contenteditable]") === null &&
     (event.code !== "Space" || target.closest("button:not([data-bar])") === null)
   );
@@ -747,6 +748,8 @@ export const Timeline = (props: TimelineProps) => {
       aria-label="Timeline"
       data-timeline=""
       style={open ? { height: `${String(Math.min(height, maxHeight()))}px` } : {}}
+      // A press anywhere in it gives it the keys.
+      tabindex="-1"
     >
       {open ? <HeightHandle height={height} onGrab={grow} onHeight={resizeTo} /> : null}
       <Toolbar

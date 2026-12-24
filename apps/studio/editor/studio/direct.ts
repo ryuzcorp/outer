@@ -124,6 +124,8 @@ export interface DirectContext {
   readonly board: () => Artboard | null;
   readonly element: () => SelectedElement | null;
   readonly commands: () => Commands;
+  /** Follow a place in a file through everyone's edits. */
+  readonly hold: (file: string, start: number) => () => number | null;
 }
 
 export interface Direct {
@@ -229,6 +231,13 @@ export const createDirect = (context: DirectContext): Direct => {
     writeCard(context.cards(), id, { marks });
   };
 
+  /** The grabbed element is still there and still the selected one. */
+  const stillSelected = (held: () => number | null): boolean => {
+    const at = held();
+
+    return at !== null && context.element()?.source.start === at;
+  };
+
   /** Where the drag can take the element: an offset, or a place in its parent. */
   const planFor = async (
     board: Artboard,
@@ -302,13 +311,32 @@ export const createDirect = (context: DirectContext): Direct => {
         return null;
       }
 
+      // The offsets of the press go stale when someone else edits above them,
+      // so the release asks where the elements are by then.
+      const held = context.hold(board.file, start);
+
+      const siblings = new Map(
+        layer.siblings.map((sibling) => [sibling.start, context.hold(board.file, sibling.start)]),
+      );
+
       return dragElement(
         { box, event, show: show(id), surface, width: board.width },
         start,
         planFor(board, layer, box).catch(() => null),
         {
-          offset: (left, top) => context.commands().styles({ left, top }),
-          order: (target, place) => context.commands().move(start, target, place),
+          offset: (left, top) => {
+            if (stillSelected(held)) {
+              context.commands().styles({ left, top });
+            }
+          },
+          order: (target, place) => {
+            const from = held();
+            const to = siblings.get(target)?.() ?? null;
+
+            if (from !== null && to !== null) {
+              context.commands().move(from, to, place);
+            }
+          },
         },
       );
     },
@@ -319,6 +347,8 @@ export const createDirect = (context: DirectContext): Direct => {
         return null;
       }
 
+      const held = context.hold(found.element.file, found.element.source.start);
+
       return resizeElement(
         {
           box: found.box,
@@ -328,7 +358,11 @@ export const createDirect = (context: DirectContext): Direct => {
           width: found.board.width,
         },
         edge,
-        (size) => context.commands().styles(size),
+        (size) => {
+          if (stillSelected(held)) {
+            context.commands().styles(size);
+          }
+        },
       );
     },
     hover,

@@ -204,13 +204,33 @@ const plainKey = (event: KeyboardEvent, actions: ShortcutActions): boolean => {
   }
 };
 
+/** A press outside the timeline takes the keys back from it. */
+export const releaseTimeline = (event: PointerEvent): void => {
+  const held = document.activeElement;
+
+  if (
+    held instanceof HTMLElement &&
+    inside(held, "[data-timeline]") &&
+    !inside(event.target, "[data-timeline]")
+  ) {
+    held.blur();
+  }
+};
+
 /** Run the shortcut a keydown asks for, unless the person is typing. */
 export const onShortcut = (event: KeyboardEvent, actions: ShortcutActions): void => {
   if (event.defaultPrevented || event.altKey || typing(event.target)) {
     return;
   }
 
-  const run = event.ctrlKey || event.metaKey ? commandKey : plainKey;
+  const commanded = event.ctrlKey || event.metaKey;
+
+  // Plain keys belong to the timeline while the focus is in it.
+  if (!commanded && inside(event.target, "[data-timeline]")) {
+    return;
+  }
+
+  const run = commanded ? commandKey : plainKey;
 
   if (run(event, actions)) {
     event.preventDefault();

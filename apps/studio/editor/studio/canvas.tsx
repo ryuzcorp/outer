@@ -615,7 +615,11 @@ export const InfiniteCanvas = (props: CanvasProps) => {
     window.addEventListener(
       "keydown",
       (event: KeyboardEvent) => {
-        if (event.key === " ") {
+        // In the timeline, Space plays.
+        const played =
+          event.target instanceof Element && event.target.closest("[data-timeline]") !== null;
+
+        if (event.key === " " && !played) {
           space.set(true);
         }
       },

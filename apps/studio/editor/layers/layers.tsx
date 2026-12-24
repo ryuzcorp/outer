@@ -79,6 +79,8 @@ export interface LayersProps {
   readonly onRemoveArtboard: (id: string) => void;
   readonly onRemove: (start: number) => void;
   readonly onMove: (start: number, target: number, place: Place) => void;
+  /** Follow the element at `start` through everyone's edits. */
+  readonly onHold: (start: number) => () => number | null;
   readonly onClose: () => void;
 }
 
@@ -313,13 +315,10 @@ export const Layers = (props: LayersProps) => {
     press: (event, row) => {
       const { scroll } = box();
 
-      if (scroll) {
+      if (scroll && row.kind === "layer") {
         startRowDrag(event, row, {
-          done: (to) => {
-            if (row.kind === "layer") {
-              now().onMove(row.layer.start, to.target, to.place);
-            }
-          },
+          done: (from, to) => now().onMove(from, to.target, to.place),
+          held: now().onHold(row.layer.start),
           over: (to) => drop.set(to),
           rows: () => box().rows,
           scroll,

@@ -56,7 +56,7 @@ import { swallowRejection } from "./frames.ts";
 import { CELL } from "./grid.ts";
 import { locateLayer, SourceModel } from "./model.ts";
 import { RightPanel } from "./panel.tsx";
-import { ShortcutHelp, onShortcut } from "./shortcuts.tsx";
+import { ShortcutHelp, onShortcut, releaseTimeline } from "./shortcuts.tsx";
 import { ArtboardShotError } from "./shot-error.ts";
 import { StageChrome } from "./stage-chrome.tsx";
 import { SnapshotQueue } from "./snapshot-queue.ts";
@@ -1618,6 +1618,7 @@ export const Studio = () => {
     const state = box();
     state.direct ??= createDirect({
       board: boardNow,
+      hold,
       busy: (id) => box().loads.has(id),
       cards,
       commands,
@@ -1939,6 +1940,8 @@ export const Studio = () => {
       { signal },
     );
 
+    window.addEventListener("pointerdown", releaseTimeline, { capture: true, signal });
+
     const media = window.matchMedia(
       "(max-width: 700px), (pointer: coarse) and (max-width: 1100px)",
     );
@@ -2190,6 +2193,7 @@ export const Studio = () => {
             element={own}
             layers={tree}
             onClose={() => toggleLayers(false)}
+            onHold={(start) => hold(selected?.file ?? "", start)}
             onHover={(start) => direct().hover(start)}
             onMove={(start, to, place) => commands().move(start, to, place)}
             onPick={(start) => {

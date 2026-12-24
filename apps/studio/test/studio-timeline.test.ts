@@ -215,6 +215,8 @@ const frameTimes = (target: Frame | Page): Promise<number> =>
 test("a sequence plays in the frame, smoothly, and the keys drive the playhead", async () => {
   await open("seq-hero");
   const still = await picture("seq-hero");
+  // The keys are the timeline's while the focus is in it.
+  await timeline().focus();
 
   await page.keyboard.press("Space");
   await changes("seq-hero", still);

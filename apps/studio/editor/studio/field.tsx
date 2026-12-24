@@ -11,6 +11,7 @@ import { nativeSelect } from "coatx/native-select";
 import { colors } from "coatx/tokens.stylex";
 import { X } from "lucide";
 
+import { ariaFlag } from "../aria.ts";
 import { Icon } from "../icon.tsx";
 
 const HEX = /^#[\da-f]{6}$/iu;
@@ -196,7 +197,7 @@ export const Segments = ({ label, value, locked, options, onChange }: SegmentsPr
 
           return (
             <button
-              aria-pressed={on}
+              aria-pressed={ariaFlag(on)}
               class={on ? segmentOn : segment}
               data-value={option}
               key={option}

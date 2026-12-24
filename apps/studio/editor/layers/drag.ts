@@ -16,13 +16,18 @@ export interface Drop {
 export interface RowDrag {
   readonly scroll: HTMLElement;
   readonly rows: () => readonly Row[];
+  /** Where the dragged element starts now; null once it is gone. */
+  readonly held: () => number | null;
   readonly over: (drop: Drop | null) => void;
-  readonly done: (drop: Drop) => void;
+  readonly done: (from: number, drop: Drop) => void;
 }
 
-const dropAt = (drag: RowDrag, dragged: Row & { kind: "layer" }, y: number): Drop | null => {
+const dropAt = (drag: RowDrag, y: number): Drop | null => {
   const { scroll } = drag;
   const rect = scroll.getBoundingClientRect();
+  const held = drag.held();
+  // Found again each time: others may have edited the file meanwhile.
+  const dragged = drag.rows().find((row) => row.kind === "layer" && row.layer.start === held);
 
   // The list scrolls while the pointer rests at either edge.
   if (y < rect.top + ROW_HEIGHT / 2) {
@@ -36,7 +41,7 @@ const dropAt = (drag: RowDrag, dragged: Row & { kind: "layer" }, y: number): Dro
   const row = drag.rows()[index];
 
   // An element never moves into itself.
-  if (row?.kind !== "layer" || holds(dragged.layer, row.layer.start)) {
+  if (row?.kind !== "layer" || dragged?.kind !== "layer" || holds(dragged.layer, row.layer.start)) {
     return null;
   }
 
@@ -55,7 +60,6 @@ export const startRowDrag = (event: PointerEvent, row: Row, drag: RowDrag): void
 
   const abort = new AbortController();
   const { signal } = abort;
-  let drop: Drop | null = null;
   let moved = false;
 
   const end = (): void => {
@@ -69,19 +73,20 @@ export const startRowDrag = (event: PointerEvent, row: Row, drag: RowDrag): void
       moved ||= Math.abs(move.clientX - event.clientX) + Math.abs(move.clientY - event.clientY) > 4;
 
       if (moved) {
-        drop = dropAt(drag, row, move.clientY);
-        drag.over(drop);
+        drag.over(dropAt(drag, move.clientY));
       }
     },
     { signal },
   );
   window.addEventListener(
     "pointerup",
-    () => {
+    (up: PointerEvent) => {
+      const drop = moved ? dropAt(drag, up.clientY) : null;
+      const from = drag.held();
       end();
 
-      if (drop) {
-        drag.done(drop);
+      if (drop && from !== null) {
+        drag.done(from, drop);
       }
     },
     { signal },
