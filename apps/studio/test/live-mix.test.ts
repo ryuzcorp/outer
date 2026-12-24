@@ -21,10 +21,11 @@ import type { RoomSender } from "../server/live/room.ts";
  * Two or three tabs and an agent edit one page at once: the same style values,
  * the same texts, new elements, removals, undo and redo. Messages travel in
  * order, as on a socket, with random delays. Whatever the room holds must
- * parse, compile, repeat no key and hold no value that mixes two writes, and
- * every tab must end with the room's copy. The room may leave out a change it
- * cannot put together with another, but only now and then. A failure names its
- * seed, and the same seed replays it.
+ * parse, compile and repeat no key. Every number, color, style value and
+ * attribute must be exactly one written value; an element's words may hold two
+ * authors' words side by side, but only whole ones. Every tab must end with the
+ * room's copy. The room may leave out a change it cannot put together with
+ * another. A failure names its seed, and the same seed replays it.
  */
 
 const FILE = "pages/a.tsx";
@@ -155,19 +156,24 @@ const readObject = (source: string, node: Code, parent: Code | null, found: Foun
   }
 };
 
-/** An element's words, except the paragraph tabs type into letter by letter. */
+/** An element's attributes and words, except the paragraph tabs type into letter by letter. */
 const readElement = (source: string, node: Code, found: Found): void => {
   if (node.type !== "JSXElement") {
     return;
   }
 
   const opening = sliceOf(source, node.openingElement);
+  let spreads = 0;
 
-  const spreads = node.openingElement.attributes.filter(
-    ({ type }) => type === "JSXSpreadAttribute",
-  );
+  for (const attribute of node.openingElement.attributes) {
+    if (attribute.type === "JSXSpreadAttribute") {
+      spreads += 1;
+    } else if (attribute.value) {
+      found.values.push(sliceOf(source, attribute.value));
+    }
+  }
 
-  if (spreads.length > 1) {
+  if (spreads > 1) {
     found.problems.push(`two spreads: ${opening}`);
   }
 
@@ -186,7 +192,22 @@ const readElement = (source: string, node: Code, found: Found): void => {
   }
 };
 
-/** Every style value and element text, and what is wrong with the file's shape. */
+/** Whether `text` is written texts, each whole, one after another. */
+const madeOf = (text: string, written: ReadonlySet<string>): boolean => {
+  const reached = new Set([0]);
+
+  for (const at of reached) {
+    for (const part of written) {
+      if (text.startsWith(part, at)) {
+        reached.add(at + part.length);
+      }
+    }
+  }
+
+  return reached.has(text.length);
+};
+
+/** Every value and element text, and what is wrong with the file's shape. */
 const contentsOf = (source: string): Contents => {
   const program = parseCode(source);
 
@@ -310,7 +331,7 @@ const openRoom = async (seed: number, tabs: number) => {
       ? [
           ...found.problems,
           ...found.values.filter((value) => !values.has(value)).map((value) => `value ${value}`),
-          ...found.texts.filter((text) => !texts.has(text)).map((text) => `text ${text}`),
+          ...found.texts.filter((text) => !madeOf(text, texts)).map((text) => `text ${text}`),
         ]
       : ["the file does not parse"];
 
