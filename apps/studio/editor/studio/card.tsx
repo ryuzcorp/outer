@@ -17,6 +17,7 @@ import { atom, watch } from "ilha";
 import type { AtomHandle } from "ilha";
 
 import { FRAME_CSP, acquireFrameId, frameUrl, releaseFrameId } from "./artboard.ts";
+import type { Edge, Gesture, Marks } from "./arrange.ts";
 import type { CanvasShot, CardAtoms, ProjectRef, StudioActions, TextDraft } from "./cards.ts";
 import { FrameHost, swallowRejection } from "./frames.ts";
 
@@ -99,6 +100,8 @@ const styles = stylex.create({
     left: 0,
     position: "absolute",
     top: 0,
+    touchAction: "none",
+    userSelect: "none",
     width: "100%",
   },
   presence: {
@@ -131,6 +134,18 @@ const styles = stylex.create({
     whiteSpace: "nowrap",
   },
   shot: { display: "block", height: "100%", width: "100%" },
+  sizeLabel: {
+    backgroundColor: "#6366f1",
+    borderRadius: 4,
+    color: "#ffffff",
+    fontSize: 11,
+    left: 0,
+    padding: "1px 6px",
+    position: "absolute",
+    top: "100%",
+    transformOrigin: "top left",
+    whiteSpace: "nowrap",
+  },
   /** The idle bitmap kept underneath a mounting live frame: the unpainted
    * iframe is transparent, so the picture shows until the frame paints. */
   under: {
@@ -346,6 +361,22 @@ const Live = (props: LiveProps) => {
 
 const corners = ["nw", "ne", "sw", "se"] as const;
 
+/** Element handles: the edge, where on the box it sits, and its cursor. */
+const edges = [
+  ["e", 1, 0.5, "ew-resize"],
+  ["s", 0.5, 1, "ns-resize"],
+  ["se", 1, 1, "nwse-resize"],
+] as const;
+
+/** The artboard's on-screen rectangle, under whatever was pressed. */
+const surfaceOf = (event: Event): DOMRect | null =>
+  event.target instanceof HTMLElement
+    ? (event.target
+        .closest("[data-artboard]")
+        ?.querySelector("[data-overlay]")
+        ?.getBoundingClientRect() ?? null)
+    : null;
+
 interface BodyProps extends LiveProps {
   readonly live: boolean;
   readonly retired: boolean;
@@ -551,6 +582,115 @@ const Picture = (props: { picture: CanvasShot; under?: boolean }) => (
   />
 );
 
+interface ElementMarksProps {
+  /** The selected element's box, in artboard pixels. */
+  readonly box: FrameBox | null;
+  readonly hover: FrameBox | null;
+  readonly marks: Marks | null;
+  /** Offer resize handles on the selection. */
+  readonly handles: boolean;
+  /** One screen pixel in world units. */
+  readonly counter: number;
+  readonly labelWorld: number;
+  readonly onGrab: (edge: Edge, event: PointerEvent) => void;
+}
+
+/** What the canvas draws over an artboard's elements. */
+const ElementMarks = (props: ElementMarksProps) => {
+  const { box, hover, marks, counter, labelWorld } = props;
+
+  const at = (area: FrameBox, grow: number) => ({
+    height: `${String(area.height + grow * 2)}px`,
+    left: `${String(area.x - grow)}px`,
+    top: `${String(labelWorld + area.y - grow)}px`,
+    width: `${String(area.width + grow * 2)}px`,
+  });
+
+  return (
+    <>
+      {box ? (
+        <div
+          {...stylex.attrs(styles.outline)}
+          data-selection=""
+          style={{ borderWidth: `${String(2 * counter)}px`, ...at(box, 3 * counter) }}
+        />
+      ) : null}
+      {box && props.handles
+        ? edges.map(([edge, fx, fy, cursor]) => (
+            <div
+              data-handle-edge={edge}
+              key={edge}
+              onpointerdown={(event: PointerEvent) => {
+                event.stopPropagation();
+                props.onGrab(edge, event);
+              }}
+              style={{
+                backgroundColor: "#ffffff",
+                borderColor: SELECTION,
+                borderStyle: "solid",
+                borderWidth: `${String(1.5 * counter)}px`,
+                boxSizing: "border-box",
+                cursor,
+                height: `${String(9 * counter)}px`,
+                left: `${String(box.x + box.width * fx - 4.5 * counter)}px`,
+                position: "absolute",
+                top: `${String(labelWorld + box.y + box.height * fy - 4.5 * counter)}px`,
+                width: `${String(9 * counter)}px`,
+                zIndex: "5",
+              }}
+            />
+          ))
+        : null}
+      {hover && !marks ? (
+        <div
+          {...stylex.attrs(styles.outline)}
+          data-hover=""
+          style={{
+            borderStyle: "dashed",
+            borderWidth: `${String(1.5 * counter)}px`,
+            ...at(hover, 0),
+          }}
+        />
+      ) : null}
+      {marks?.ghost ? (
+        <div
+          {...stylex.attrs(styles.outline)}
+          data-ghost=""
+          style={{
+            borderStyle: "dashed",
+            borderWidth: `${String(1.5 * counter)}px`,
+            ...at(marks.ghost, 0),
+          }}
+        >
+          {marks.label === undefined ? null : (
+            <span
+              {...stylex.attrs(styles.sizeLabel)}
+              style={{ transform: `scale(${String(counter)})` }}
+            >
+              {marks.label}
+            </span>
+          )}
+        </div>
+      ) : null}
+      {marks?.drop ? (
+        <div
+          data-drop-line=""
+          style={{
+            backgroundColor: SELECTION,
+            height: `${String(Math.max(marks.drop.height, 3 * counter))}px`,
+            left: `${String(marks.drop.x)}px`,
+            pointerEvents: "none",
+            position: "absolute",
+            top: `${String(labelWorld + marks.drop.y)}px`,
+            width: `${String(Math.max(marks.drop.width, 3 * counter))}px`,
+            zIndex: "4",
+          }}
+        />
+      ) : null}
+    </>
+  );
+};
+
 export const ArtboardCard = (props: CardProps) => {
   const { actions, id } = props;
 
@@ -561,6 +701,15 @@ export const ArtboardCard = (props: CardProps) => {
   const artboardA = atom(seed.artboard, { snapshot: false });
   const shotA = atom<CanvasShot | null>(seed.shot, { snapshot: false });
   const boxA = atom<FrameBox | null>(seed.box, { snapshot: false });
+  const hoverA = atom<FrameBox | null>(seed.hover, { snapshot: false });
+  const marksA = atom<Marks | null>(seed.marks, { snapshot: false });
+  const resizableA = atom(seed.resizable, { snapshot: false });
+
+  // The drag in progress, so its release is not read as a click.
+  const gesture = atom.lazy<{ current: Gesture | null }>(() => ({ current: null }), {
+    snapshot: false,
+  });
+
   const deadA = atom<string | null>(seed.dead, { snapshot: false });
   const retiredA = atom(seed.retired, { snapshot: false });
   const liveA = atom(seed.live, { snapshot: false });
@@ -574,6 +723,9 @@ export const ArtboardCard = (props: CardProps) => {
     artboard: artboardA,
     box: boxA,
     dead: deadA,
+    hover: hoverA,
+    marks: marksA,
+    resizable: resizableA,
     hovered: hoveredA,
     live: liveA,
     presence: presenceA,
@@ -596,6 +748,9 @@ export const ArtboardCard = (props: CardProps) => {
   const artboard = artboardA();
   const shot = shotA();
   const box = boxA();
+  const hover = hoverA();
+  const marks = marksA();
+  const resizable = resizableA();
   const dead = deadA();
   const retired = retiredA();
   const live = liveA();
@@ -690,16 +845,37 @@ export const ArtboardCard = (props: CardProps) => {
               }
             }}
             onpointerdown={(event: PointerEvent) => {
-              if (viewOnly) {
+              gesture().current = null;
+
+              if (viewOnly || event.button !== 0) {
                 return;
               }
 
               if (!selected) {
                 props.canvasActions.dragStart(artboard.id, event);
+
+                return;
+              }
+
+              const point = pointOf(artboard, event);
+
+              const inside =
+                live &&
+                box !== null &&
+                point !== null &&
+                point.x >= box.x &&
+                point.x <= box.x + box.width &&
+                point.y >= box.y &&
+                point.y <= box.y + box.height;
+
+              const surface = surfaceOf(event);
+
+              if (inside && surface) {
+                gesture().current = actions.grabElement(artboard.id, event, surface);
               }
             }}
             onpointerup={(event: MouseEvent) => {
-              if (viewOnly || !live) {
+              if (viewOnly || !live || gesture().current?.moved() === true) {
                 return;
               }
 
@@ -764,18 +940,21 @@ export const ArtboardCard = (props: CardProps) => {
             ))
           : null}
       </div>
-      {box && selected ? (
-        <div
-          {...stylex.attrs(styles.outline)}
-          style={{
-            borderWidth: `${String(2 * counter)}px`,
-            height: `${String(box.height + 6 * counter)}px`,
-            left: `${String(box.x - 3 * counter)}px`,
-            top: `${String(labelWorld + box.y - 3 * counter)}px`,
-            width: `${String(box.width + 6 * counter)}px`,
-          }}
-        />
-      ) : null}
+      <ElementMarks
+        box={selected ? box : null}
+        counter={counter}
+        handles={live && resizable && !viewOnly && !draft}
+        hover={hover}
+        labelWorld={labelWorld}
+        marks={marks}
+        onGrab={(edge, event) => {
+          const surface = surfaceOf(event);
+
+          if (surface) {
+            gesture().current = actions.grabHandle(artboard.id, edge, event, surface);
+          }
+        }}
+      />
       {guest ? (
         <div
           {...stylex.attrs(styles.presence)}

@@ -30,6 +30,8 @@ export type { AnimationPreset } from "./styling.ts";
 
 export { newArtboardSource } from "./artboard.ts";
 
+export type { ArtboardKind } from "./artboard.ts";
+
 export { copyElement, pasteElement } from "./clipboard.ts";
 
 export type { Clipping } from "./clipboard.ts";

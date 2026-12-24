@@ -21,7 +21,8 @@ import type {
 } from "areia/live";
 import { diffToEdits } from "areia/live";
 import type { ProjectFiles } from "areia/project";
-import { findText, writeStyle, writeText } from "areia/source";
+import { findText, writeText } from "areia/source";
+import type { SourceElement } from "areia/source";
 import { liveIds } from "areia/stage";
 import type { Artboard } from "areia/stage";
 import { button } from "coatx/button";
@@ -34,18 +35,27 @@ import type { AtomHandle } from "ilha";
 import { History, Moon, Redo2, Sun, Undo2 } from "lucide";
 
 import { Icon } from "../icon.tsx";
+import { Layers } from "../layers/layers.tsx";
+import { isContainer } from "../layers/rows.ts";
 import { stepFrame } from "../math.ts";
 import { elementAt } from "../selection.ts";
 import type { Anchor, SelectedElement, Selection } from "../selection.ts";
 import { Transport } from "../transport.tsx";
 import { InfiniteCanvas } from "./canvas.tsx";
 import type { CanvasShot, CardStore, StudioActions, TextDraft } from "./cards.ts";
-import { createCardStore, dropCard, syncCard, writeCard } from "./cards.ts";
+import { createCardStore, syncCards, writeCard } from "./cards.ts";
+import { createCommands } from "./commands.ts";
+import type { Commands } from "./commands.ts";
+import { createDirect, nodesOf, pickOf } from "./direct.ts";
+import type { Direct, Pick } from "./direct.ts";
 import type { FrameHost } from "./frames.ts";
 import { swallowRejection } from "./frames.ts";
 import { CELL } from "./grid.ts";
+import { locateLayer, SourceModel } from "./model.ts";
 import { RightPanel } from "./panel.tsx";
+import { ShortcutHelp, onShortcut } from "./shortcuts.tsx";
 import { ArtboardShotError } from "./shot-error.ts";
+import { StageChrome } from "./stage-chrome.tsx";
 import { SnapshotQueue } from "./snapshot-queue.ts";
 import { useStudio } from "./store.ts";
 
@@ -153,6 +163,39 @@ const syncGuests = (presence: readonly PresenceView[], cards: CardStore): void =
   }
 };
 
+/** The layers list stays closed once someone closed it. */
+const LAYERS_KEY = "studio.layers";
+
+const initialLayers = (): boolean => {
+  try {
+    return window.localStorage.getItem(LAYERS_KEY) !== "closed";
+  } catch {
+    return true;
+  }
+};
+
+const storeLayers = (open: boolean): void => {
+  try {
+    window.localStorage.setItem(LAYERS_KEY, open ? "open" : "closed");
+  } catch {
+    // A private window forgets the choice; the atom still holds it.
+  }
+};
+
+/** The selected artboard's tree, and whether the selection holds others. */
+const layerView = (
+  model: SourceModel,
+  files: ProjectFiles,
+  board: Artboard | null,
+  commands: () => Commands,
+) => {
+  const tree = board ? model.layersOf(files, board.file) : [];
+  const own = board ? commands().ownElement() : null;
+  const layer = own === null ? null : (locateLayer(tree, own)?.layer ?? null);
+
+  return { layout: layer !== null && isContainer(layer), own, tree };
+};
+
 /** Static header button classes: one string each, shared by every render. */
 const headerIconButton = button({ size: "iconSm", variant: "outline" });
 const headerIconButtonDisabled = button({ disabled: true, size: "iconSm", variant: "outline" });
@@ -174,6 +217,7 @@ const styles = stylex.create({
     paddingRight: 12,
   },
   main: { display: "flex", flexGrow: 1, minHeight: 0 },
+  stage: { flexGrow: 1, minHeight: 0, position: "relative" },
   name: {
     color: colors.foreground,
     flexShrink: 0,
@@ -344,6 +388,15 @@ interface StudioBox {
   zoomTimer: number;
   readonly cards: CardStore;
   actions: StudioActions | null;
+  readonly model: SourceModel;
+  commands: Commands | null;
+  direct: Direct | null;
+  /** Reloads still on their way, by artboard: the newest one's number. */
+  readonly loads: Map<string, number>;
+  /** Later clicks outrank the answers to earlier ones. */
+  pickTurn: number;
+  /** Open the text editor on the selection once it is on screen. */
+  typing: boolean;
   epoch: number;
   shotWorker: Worker | null;
   shotQueue: Promise<void>;
@@ -386,6 +439,7 @@ export const Studio = () => {
   );
 
   const dark = atom(initialDark());
+  const layersOpen = atom(initialLayers());
 
   followTheme(dark);
 
@@ -422,6 +476,12 @@ export const Studio = () => {
       /** One record of atoms per artboard: the cards' own state. */
       cards: createCardStore(),
       actions: null,
+      model: new SourceModel(),
+      commands: null,
+      direct: null,
+      loads: new Map<string, number>(),
+      pickTurn: 0,
+      typing: false,
       epoch: 0,
       shotWorker: null,
       shotQueue: Promise.resolve(),
@@ -505,6 +565,20 @@ export const Studio = () => {
     syncLive();
   };
 
+  /** The element at `start`: a tag, or a component in an artboard's tree. */
+  const sourceAt = (file: string, start: number): SourceElement | null => {
+    const state = studio.state();
+    const element = elementAt(state, file, start);
+
+    if (element !== null || state.files.get(file) !== state.shown.get(file)) {
+      return element;
+    }
+
+    const found = locateLayer(box().model.layersOf(state.files, file), start)?.layer;
+
+    return found ? { start, styles: [...found.styles], tag: found.tag } : null;
+  };
+
   /** The selection as the sources have it now; null once its element is gone. */
   const resolve = (at: Selection | null): SelectedElement | null => {
     if (at === null) {
@@ -512,23 +586,13 @@ export const Studio = () => {
     }
 
     const start = studio.locate(at.at);
-    const source = start === null ? null : elementAt(studio.state(), at.at.file, start);
+    const source = start === null ? null : sourceAt(at.at.file, start);
 
     return source === null ? null : { copy: at.copy, file: at.at.file, source };
   };
 
-  /** A selection of the element a frame named, when the sources have it. */
-  const selectionOf = (mark: string, copy: number): Selection | null => {
-    const { file, start } = splitMark(mark);
-
-    if (elementAt(studio.state(), file, start) === null) {
-      return null;
-    }
-
-    const at = studio.anchor(file, start);
-
-    return at === null ? null : { at, copy };
-  };
+  const boardNow = (): Artboard | null =>
+    studio.state().manifest.artboards.find((entry) => entry.id === selectedId()) ?? null;
 
   /**
    * The frame's mark for an open draft, wherever its element has moved. Null
@@ -538,6 +602,20 @@ export const Studio = () => {
     const start = studio.locate(at);
 
     return start === null ? null : `${at.file}:${String(start)}`;
+  };
+
+  /** A build reached the artboard's frame: draw and edit what it shows. */
+  const landed = (id: string): void => {
+    if (id !== selectedId()) {
+      return;
+    }
+
+    direct().outline();
+
+    if (box().typing) {
+      box().typing = false;
+      editSelected();
+    }
   };
 
   /**
@@ -557,7 +635,20 @@ export const Studio = () => {
     // An open editor stays open across the reload: the new build hides
     // the same element again, so the typed text never doubles.
     const draft = cards().values.get(id)?.text ?? null;
-    const mark = draft ? markOfDraft(draft.at) : null;
+    const mark = draft ? markOfDraft(draft.shows) : null;
+    const turn = (box().loads.get(id) ?? 0) + 1;
+    box().loads.set(id, turn);
+
+    // A newer load settles this one early, so only the newest one counts.
+    const settle = (): boolean => {
+      const last = box().loads.get(id) === turn;
+
+      if (last) {
+        box().loads.delete(id);
+      }
+
+      return last;
+    };
 
     // Live cards hear failures through onFailed; the promise only lands here.
     host
@@ -568,7 +659,16 @@ export const Studio = () => {
         conceal: draft && mark !== null ? { copy: draft.copy, mark } : null,
         time: timeOf(id),
       })
-      .catch(swallowRejection);
+      .then(
+        () => {
+          if (settle()) {
+            landed(id);
+          }
+        },
+        () => {
+          settle();
+        },
+      );
   };
 
   /**
@@ -988,8 +1088,10 @@ export const Studio = () => {
     }
 
     stopPlay();
+    box().direct?.hover(null);
+    setSelection(null);
     selectedId.set(id);
-    selection.set(null);
+    box().pickTurn += 1;
 
     if (id) {
       recent.set([id, ...recent().filter((entry) => entry !== id)].slice(0, 10));
@@ -1000,6 +1102,31 @@ export const Studio = () => {
     syncLive();
   };
 
+  /** Change the element selection of the selected artboard. */
+  const setSelection = (next: Selection | null): void => {
+    selection.set(next);
+    box().typing = false;
+    const id = selectedId();
+
+    if (next === null && id !== null) {
+      writeCard(cards(), id, { box: null });
+    }
+  };
+
+  /** Select the element now at `start` in `file`, or nothing. */
+  const selectElement = (file: string, start: number | null, copy = 0): void => {
+    const id = selectedId();
+
+    if (id === null) {
+      return;
+    }
+
+    const at = start === null ? null : studio.anchor(file, start);
+    setSelection(at === null ? null : { at, copy });
+    sendPresence(id);
+    direct().outline();
+  };
+
   const pick = async (id: string, x: number, y: number): Promise<void> => {
     const host = box().hosts.get(id);
 
@@ -1007,26 +1134,32 @@ export const Studio = () => {
       return;
     }
 
+    box().pickTurn += 1;
+    const turn = box().pickTurn;
+
     try {
       const hit = await host.hitTest(x, y);
+      const board = boardNow();
 
-      const found = hit.mark ? selectionOf(hit.mark, hit.copy) : null;
+      if (turn !== box().pickTurn || !board) {
+        return;
+      }
 
-      if (!found || !hit.mark) {
-        selection.set(null);
+      const target = hit.mark
+        ? pickOf(box().model.drawnBy(studio.state().shown, board.file), board.file, {
+            ...splitMark(hit.mark),
+            copy: hit.copy,
+          })
+        : null;
+
+      if (!target || sourceAt(target.file, target.start) === null) {
+        setSelection(null);
         sendPresence(id);
 
         return;
       }
 
-      selection.set(found);
-      sendPresence(id);
-
-      const measured = await host.measure(hit.mark, hit.copy);
-
-      if (measured.box) {
-        writeCard(cards(), id, { box: measured.box });
-      }
+      selectElement(target.file, target.start, target.copy);
     } catch {
       // A failed pick leaves the selection alone: the frame will answer
       // the next one, and nothing about a missed click reaches the header.
@@ -1040,58 +1173,104 @@ export const Studio = () => {
       return;
     }
 
+    box().pickTurn += 1;
+
     try {
       const hit = await host.hitTest(x, y);
+      const board = boardNow();
 
-      if (!hit.mark) {
+      if (!hit.mark || !board) {
         return;
       }
 
-      const found = selectionOf(hit.mark, hit.copy);
-      const element = resolve(found);
-      const { files } = studio.state();
-      const text = element && findText(files, element.file, element.source.start);
+      // Double-click goes inside a component; text it takes from a prop is
+      // edited on the instance instead.
+      const deep = { ...splitMark(hit.mark), copy: hit.copy };
+      const drawn = box().model.drawnBy(studio.state().shown, board.file);
 
-      if (!found || !text || text.locked !== undefined) {
-        return;
+      if (!(await openDraft(id, deep))) {
+        await openDraft(id, pickOf(drawn, board.file, deep));
       }
-
-      stopPlay();
-
-      // The edit happens in editor DOM over the live frame: project code
-      // never sees a keystroke. The frame's box positions the input; the
-      // committed string lands as a normal edit and reloads the frame. The
-      // draft carries its own locator, so the commit never depends on the
-      // panel selection surviving the typing.
-      const measured = await host.measure(hit.mark, hit.copy);
-
-      if (!measured.box) {
-        return;
-      }
-
-      // The frame hides its own copy first: the overlay paints the only
-      // visible text from here on, at exactly the measured place. A frame
-      // that never answers leaves no draft and no hiding behind.
-      await host.conceal(hit.mark, hit.copy);
-
-      selection.set(found);
-      sendPresence(id);
-      studio.note("");
-      editing.set(new Set([...editing(), id]));
-      writeCard(cards(), id, {
-        box: measured.box,
-        text: {
-          at: found.at,
-          box: measured.box,
-          copy: hit.copy,
-          style: measured.style,
-          value: text.value,
-        },
-      });
-      syncLive();
     } catch {
       // A failed open leaves no draft: the next double-click retries, and
       // nothing about it reaches the header.
+    }
+  };
+
+  /**
+   * Edit an element's text in editor DOM over the live frame: project code
+   * never sees a keystroke. The frame's box positions the input; the
+   * committed string lands as a normal edit and reloads the frame. False
+   * when the element has no text that can be edited here.
+   */
+  const openDraft = async (id: string, at: Pick): Promise<boolean> => {
+    const host = box().hosts.get(id);
+    const board = boardNow();
+
+    if (!host || board?.id !== id || sourceAt(at.file, at.start) === null) {
+      return false;
+    }
+
+    const { files, shown } = studio.state();
+    const text = findText(files, at.file, at.start);
+
+    const [node] = nodesOf(box().model.drawnBy(shown, board.file), board.file, at);
+
+    if (!text || text.locked !== undefined || !node) {
+      return false;
+    }
+
+    const measured = await host.measure(node.mark, node.copy);
+
+    if (!measured.box) {
+      return false;
+    }
+
+    // The frame hides its own copy first: the overlay paints the only
+    // visible text from here on, at exactly the measured place. A frame
+    // that never answers leaves no draft and no hiding behind.
+    await host.conceal(node.mark, node.copy);
+
+    const element = studio.anchor(at.file, at.start);
+    const shows = splitMark(node.mark);
+    const shownAt = studio.anchor(shows.file, shows.start);
+
+    if (!element || !shownAt) {
+      host.reveal();
+
+      return false;
+    }
+
+    stopPlay();
+    setSelection({ at: element, copy: at.copy });
+    sendPresence(id);
+    studio.note("");
+    editing.set(new Set([...editing(), id]));
+    writeCard(cards(), id, {
+      box: measured.box,
+      text: {
+        at: element,
+        box: measured.box,
+        copy: node.copy,
+        shows: shownAt,
+        style: measured.style,
+        value: text.value,
+      },
+    });
+    syncLive();
+
+    return true;
+  };
+
+  /** Open the text editor on the selection, when it has text of its own. */
+  const editSelected = (): void => {
+    const id = selectedId();
+    const element = resolve(selection());
+
+    if (id !== null && element) {
+      openDraft(id, { copy: element.copy, file: element.file, start: element.source.start }).catch(
+        swallowRejection,
+      );
     }
   };
 
@@ -1144,25 +1323,6 @@ export const Studio = () => {
 
       const { file, source } = writeText(state.files, text, value);
       applyText(diffToEdits(file, String(state.files.get(file)), source));
-    } catch {
-      // Unparseable sources cannot take an edit: the note already names
-      // the breakage, and undoing the agent restores the element.
-    }
-  };
-
-  const editStyle = (styleId: string, property: string, value: string): void => {
-    const picked = resolve(selection());
-    const state = studio.state();
-
-    if (!picked) {
-      return;
-    }
-
-    try {
-      const { file } = picked;
-
-      const after = writeStyle(String(state.files.get(file)), styleId, property, value);
-      applyText(diffToEdits(file, String(state.files.get(file)), after));
     } catch {
       // Unparseable sources cannot take an edit: the note already names
       // the breakage, and undoing the agent restores the element.
@@ -1417,9 +1577,51 @@ export const Studio = () => {
   const onHost = (id: string, host: FrameHost | null): void => {
     if (host) {
       box().hosts.set(id, host);
+      // A frame's first build comes from its own card.
+      host.subscribe((message) => {
+        if (message.kind === "painted" && !box().loads.has(id)) {
+          landed(id);
+        }
+      });
     } else {
       box().hosts.delete(id);
+      box().loads.delete(id);
     }
+  };
+
+  const commands = (): Commands => {
+    const state = box();
+    state.commands ??= createCommands({
+      apply: applyText,
+      board: boardNow,
+      element: () => resolve(selection()),
+      model: state.model,
+      reveal: panTo,
+      select: (file, start) => selectElement(file, start),
+      selectBoard: select,
+      studio,
+      typeInto: () => {
+        box().typing = true;
+      },
+    });
+
+    return state.commands;
+  };
+
+  const direct = (): Direct => {
+    const state = box();
+    state.direct ??= createDirect({
+      board: boardNow,
+      busy: (id) => box().loads.has(id),
+      cards,
+      commands,
+      element: () => resolve(selection()),
+      host: (id) => box().hosts.get(id),
+      model: state.model,
+      studio,
+    });
+
+    return state.direct;
   };
 
   const onRetired = (id: string): void => {
@@ -1451,6 +1653,8 @@ export const Studio = () => {
         writeCard(cards(), id, { dead: message });
         studio.note(message);
       },
+      grabElement: (id, event, surface) => direct().grabElement(id, event, surface),
+      grabHandle: (id, edge, event, surface) => direct().grabHandle(id, edge, event, surface),
       mount: (id, handles) => {
         cards().mounted.set(id, handles);
       },
@@ -1710,34 +1914,20 @@ export const Studio = () => {
     window.addEventListener(
       "keydown",
       (event: KeyboardEvent) => {
-        // SAFETY: keydown targets are DOM nodes; a non-element target has no
-        // tag name, fails the field checks below, and is ignored.
-        const target = event.target as HTMLElement | null;
-
-        if (
-          target &&
-          (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
-        ) {
-          return;
-        }
-
-        if ((!event.ctrlKey && !event.metaKey) || event.altKey) {
-          return;
-        }
-
-        const key = event.key.toLowerCase();
-
-        if (key === "z") {
-          event.preventDefault();
-
-          if (event.shiftKey) {
-            redo();
-          } else {
-            undo();
-          }
-        } else if (key === "y") {
-          event.preventDefault();
-          redo();
+        // A phone only pans, zooms and plays.
+        if (!viewOnly()) {
+          onShortcut(event, {
+            copy: () => commands().copy(),
+            cut: () => commands().cut(),
+            duplicate: () => commands().duplicate(),
+            edit: editSelected,
+            nudge: (dx, dy) => commands().nudge(dx, dy),
+            paste: () => commands().paste(),
+            redo,
+            remove: () => commands().remove(),
+            undo,
+            up: () => commands().up(),
+          });
         }
       },
       { signal },
@@ -1842,24 +2032,11 @@ export const Studio = () => {
   const state = studio.state();
 
   untrack(() => {
-    let created = false;
+    const { created, lost } = syncCards(cards(), state.manifest.artboards, selectedId());
 
-    for (const board of state.manifest.artboards) {
-      if (!cards().values.has(board.id)) {
-        created = true;
-      }
-
-      syncCard(cards(), board);
-    }
-
-    if (cards().values.size !== state.manifest.artboards.length) {
-      const ids = new Set(state.manifest.artboards.map((board) => board.id));
-
-      for (const id of cards().values.keys()) {
-        if (!ids.has(id)) {
-          dropCard(cards(), id);
-        }
-      }
+    // Someone removed the selected artboard, or an undo took it back.
+    if (lost) {
+      queueMicrotask(() => select(null));
     }
 
     if (created) {
@@ -1893,6 +2070,18 @@ export const Studio = () => {
   const { undoable } = state;
   const { redoable } = state;
   const isDark = dark();
+
+  const { layout, own, tree } = layerView(
+    box().model,
+    state.files,
+    backed ? null : selected,
+    commands,
+  );
+
+  const toggleLayers = (open: boolean): void => {
+    layersOpen.set(open);
+    storeLayers(open);
+  };
 
   return (
     <main {...stylex.attrs(styles.root)} data-studio="">
@@ -1951,6 +2140,7 @@ export const Studio = () => {
         ) : (
           <span {...stylex.attrs(styles.status)} role="status" />
         )}
+        {backed ? null : <ShortcutHelp />}
         <Tooltip>
           <TooltipTrigger
             aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
@@ -1977,20 +2167,60 @@ export const Studio = () => {
         </p>
       ) : null}
       <div {...stylex.attrs(styles.main)}>
-        <div {...stylex.attrs(styles.column)} style={{ flexGrow: 1 }}>
-          <InfiniteCanvas
-            key="canvas"
-            actions={actions}
+        {!backed && layersOpen() ? (
+          <Layers
+            key="layers"
             artboards={state.manifest.artboards}
-            cards={cards()}
-            flat={flat}
-            pan={pan}
-            pinned={editing()}
-            project={box().project}
+            element={own}
+            layers={tree}
+            onClose={() => toggleLayers(false)}
+            onHover={(start) => direct().hover(start)}
+            onMove={(start, to, place) => commands().move(start, to, place)}
+            onPick={(start) => {
+              const board = boardNow();
+
+              if (board) {
+                selectElement(board.file, start);
+              }
+            }}
+            onRemove={(start) => commands().remove(start)}
+            onRemoveArtboard={(id) => commands().artboard.remove(id)}
+            onRename={(id, name) => commands().artboard.rename(id, name)}
+            onSelect={(id) => {
+              if (!box().visibleIds.includes(id)) {
+                panTo(id);
+              }
+
+              select(id);
+            }}
             selected={selectedId()}
-            viewOnly={viewOnly}
-            zoom={zoom}
           />
+        ) : null}
+        <div {...stylex.attrs(styles.column)} style={{ flexGrow: 1 }}>
+          <div {...stylex.attrs(styles.stage)} key="stage">
+            <InfiniteCanvas
+              key="canvas"
+              actions={actions}
+              artboards={state.manifest.artboards}
+              cards={cards()}
+              flat={flat}
+              pan={pan}
+              pinned={editing()}
+              project={box().project}
+              selected={selectedId()}
+              viewOnly={viewOnly}
+              zoom={zoom}
+            />
+            {backed ? null : (
+              <StageChrome
+                disabled={selected === null}
+                layersOpen={layersOpen()}
+                onArtboard={(kind) => commands().artboard.add(kind)}
+                onInsert={(kind) => commands().insert(kind)}
+                onShowLayers={() => toggleLayers(true)}
+              />
+            )}
+          </div>
           {selected?.duration && !backed ? (
             <Transport
               key="transport"
@@ -2013,10 +2243,16 @@ export const Studio = () => {
         {backed ? null : (
           <RightPanel
             key="panel"
-            element={picked}
-            files={state.shown}
-            onStyle={editStyle}
-            onText={(value) => editText(value, selection())}
+            inspector={{
+              artboard: commands().artboard,
+              board: selected,
+              element: picked,
+              files: state.shown,
+              layout,
+              onStyle: (id, property, value) => commands().style(id, property, value),
+              onStyles: (change) => commands().styles(change),
+              onText: (value) => editText(value, selection()),
+            }}
           />
         )}
       </div>

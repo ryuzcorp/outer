@@ -19,6 +19,7 @@ import type { Artboard, FrameBox, FrameStyle } from "areia/stage";
 import type { AtomHandle } from "ilha";
 
 import type { Anchor } from "../selection.ts";
+import type { Edge, Gesture, Marks } from "./arrange.ts";
 import type { FrameHost } from "./frames.ts";
 
 /** One idle picture: a finished canvas, and the scale it was taken at. */
@@ -37,6 +38,8 @@ export interface TextDraft {
   readonly value: string;
   /** The element being typed into, followed through other people's edits. */
   readonly at: Anchor;
+  /** The node the frame hides meanwhile, and which copy of it. */
+  readonly shows: Anchor;
   readonly copy: number;
   /** The element's computed style, for the overlay to wear. */
   readonly style: FrameStyle | null;
@@ -47,6 +50,12 @@ export interface CardValue {
   artboard: Artboard;
   shot: CanvasShot | null;
   box: FrameBox | null;
+  /** The element the layers list points at. */
+  hover: FrameBox | null;
+  /** What an arrange gesture draws. */
+  marks: Marks | null;
+  /** The selection is a tag, so it has a size to drag. */
+  resizable: boolean;
   dead: string | null;
   retired: boolean;
   live: boolean;
@@ -63,6 +72,9 @@ export interface CardAtoms {
   readonly artboard: AtomHandle<Artboard>;
   readonly shot: AtomHandle<CanvasShot | null>;
   readonly box: AtomHandle<FrameBox | null>;
+  readonly hover: AtomHandle<FrameBox | null>;
+  readonly marks: AtomHandle<Marks | null>;
+  readonly resizable: AtomHandle<boolean>;
   readonly dead: AtomHandle<string | null>;
   readonly retired: AtomHandle<boolean>;
   readonly live: AtomHandle<boolean>;
@@ -93,6 +105,15 @@ export interface StudioActions {
   readonly select: (id: string | null) => void;
   readonly pick: (id: string, x: number, y: number) => void;
   readonly openText: (id: string, x: number, y: number) => void;
+  /** Start dragging the selected element; null when it cannot move. */
+  readonly grabElement: (id: string, event: PointerEvent, surface: DOMRect) => Gesture | null;
+  /** Start resizing the selected element from one of its handles. */
+  readonly grabHandle: (
+    id: string,
+    edge: Edge,
+    event: PointerEvent,
+    surface: DOMRect,
+  ) => Gesture | null;
   readonly commitText: (id: string, value: string) => void;
   readonly cancelText: (id: string) => void;
   /** The draft's current text, synced on every keystroke: a deselect that
@@ -137,9 +158,12 @@ const emptyValue = (artboard: Artboard): CardValue => ({
   artboard,
   box: null,
   dead: null,
+  hover: null,
   hovered: false,
   live: false,
+  marks: null,
   presence: null,
+  resizable: false,
   retired: false,
   selected: false,
   shot: null,
@@ -159,7 +183,7 @@ const sameBoard = (a: Artboard, b: Artboard): boolean =>
   a.duration === b.duration;
 
 /** Create the record for a new board, or refresh a moved one's geometry. */
-export const syncCard = (store: CardStore, board: Artboard): void => {
+const syncCard = (store: CardStore, board: Artboard): void => {
   const value = store.values.get(board.id);
 
   if (!value) {
@@ -174,9 +198,42 @@ export const syncCard = (store: CardStore, board: Artboard): void => {
   }
 };
 
-/** Drop the record of a removed board; its card unmounts on its own. */
-export const dropCard = (store: CardStore, id: string): void => {
-  store.values.delete(id);
+export interface Synced {
+  readonly created: boolean;
+  /** The selected board is gone. */
+  readonly lost: boolean;
+}
+
+/** Bring the records in line with the canvas: new boards get one, removed ones lose theirs. */
+export const syncCards = (
+  store: CardStore,
+  artboards: readonly Artboard[],
+  selected: string | null,
+): Synced => {
+  let created = false;
+  let lost = false;
+
+  for (const board of artboards) {
+    if (!store.values.has(board.id)) {
+      created = true;
+    }
+
+    syncCard(store, board);
+  }
+
+  if (store.values.size !== artboards.length) {
+    const ids = new Set(artboards.map((board) => board.id));
+
+    for (const id of store.values.keys()) {
+      if (!ids.has(id)) {
+        // Its card unmounts on its own.
+        store.values.delete(id);
+        lost ||= id === selected;
+      }
+    }
+  }
+
+  return { created, lost } satisfies Synced;
 };
 
 /** Write plain values and mirror them into the mounted card's atoms. */

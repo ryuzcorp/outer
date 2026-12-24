@@ -29,6 +29,7 @@ import { anchorAt, offsetOf } from "../selection.ts";
 import type { Anchor } from "../selection.ts";
 import { artboardsForFiles, readManifest } from "areia/live";
 import type { FileContent, ProjectFiles } from "areia/project";
+import type { Artboard } from "areia/stage";
 import { readElements, readTracks } from "areia/source";
 import type { SourceElement, Track } from "areia/source";
 import { atom } from "ilha";
@@ -100,6 +101,10 @@ export interface Studio {
   readonly text: (edits: readonly TextEdit[]) => void;
   /** Send canvas ops through the document. A refusal names why. */
   readonly canvas: (ops: readonly CanvasOp[]) => string | null;
+  /** A new artboard and its file, in one undo step. */
+  readonly addArtboard: (artboard: Artboard, source: string) => string | null;
+  /** Remove an artboard, and its file when nothing else uses it. */
+  readonly removeArtboard: (id: string) => string | null;
   /**
    * Apply an outside (agent) text edit: one agent-origin transaction, as a
    * received room update arrives. Remote listeners hear it, so the canvas
@@ -455,7 +460,20 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     live.connect();
   };
 
+  const settled = (problem: string | null): string | null => {
+    if (problem === null) {
+      refresh();
+    } else {
+      state.set({ ...state(), note: problem });
+    }
+
+    return problem;
+  };
+
   return {
+    addArtboard: (artboard: Artboard, source: string): string | null =>
+      settled(current().addArtboard({ artboard, source })),
+    removeArtboard: (id: string): string | null => settled(current().removeArtboard(id)),
     anchor: (file: string, offset: number): Anchor | null => anchorAt(current().doc, file, offset),
     locate: (anchor: Anchor): number | null => offsetOf(current().doc, anchor),
     assets: (files: ProjectFiles): ReadonlyMap<string, string> => {
@@ -472,17 +490,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     beginDrag: () => {
       current().beginDrag();
     },
-    canvas: (ops: readonly CanvasOp[]): string | null => {
-      const problem = current().submitCanvasOps(ops);
-
-      if (problem === null) {
-        refresh();
-      } else {
-        state.set({ ...state(), note: problem });
-      }
-
-      return problem;
-    },
+    canvas: (ops: readonly CanvasOp[]): string | null => settled(current().submitCanvasOps(ops)),
     agentText: (edits: readonly TextEdit[]): boolean => {
       const ok = current().submitAgentEdits(edits);
 
@@ -492,17 +500,8 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
       return ok;
     },
-    agentCanvas: (ops: readonly CanvasOp[]): string | null => {
-      const problem = current().submitAgentCanvasOps(ops);
-
-      if (problem === null) {
-        refresh();
-      } else {
-        state.set({ ...state(), note: problem });
-      }
-
-      return problem;
-    },
+    agentCanvas: (ops: readonly CanvasOp[]): string | null =>
+      settled(current().submitAgentCanvasOps(ops)),
     note: (message: string): void => {
       session.frameNote = message;
       refresh();
