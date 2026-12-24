@@ -73,12 +73,19 @@ const revert = (value: string) => (event: KeyboardEvent) => {
   }
 };
 
+/** The latest document value each mounted control represents. */
+const known = new WeakMap<Element, string>();
+
 /** Show `value` unless the person is typing in this field right now. */
 export const follow =
   (value: string) =>
   (element: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null): void => {
-    if (element !== null && element !== document.activeElement && element.value !== value) {
-      element.value = value;
+    if (element !== null) {
+      known.set(element, value);
+
+      if (element !== document.activeElement && element.value !== value) {
+        element.value = value;
+      }
     }
   };
 
@@ -129,6 +136,21 @@ export const Field = ({ label, value, locked, onChange, name, color, required }:
           {...stylex.attrs(styles.wide)}
           class={input({ size: "sm" })}
           name={name}
+          onblur={(event: FocusEvent) => {
+            const element = event.currentTarget;
+
+            if (element instanceof HTMLInputElement) {
+              // After any state update from onchange settles, restore the
+              // document value if the typed input was ignored or rounded.
+              queueMicrotask(() => {
+                const latest = known.get(element);
+
+                if (latest !== undefined && element !== document.activeElement) {
+                  element.value = latest;
+                }
+              });
+            }
+          }}
           onchange={(event: Event) => onChange(valueOf(event).trim())}
           onkeydown={revert(value)}
           ref={follow(value)}

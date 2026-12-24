@@ -302,6 +302,118 @@ test("undo returns the project to the bytes it started from", async () => {
   await expect.poll(project).toBe(start);
 }, 180_000);
 
+test("resizing a padded bordered box matches the ghost at every zoom and agrees with the panel", async () => {
+  await page.getByRole("button", { name: "Artboard" }).click();
+  await page.getByRole("menuitem", { name: /^Image/u }).click();
+  await expect.poll(() => page.evaluate(() => window.__studio.selected().id)).toBe("image");
+  const imgTarget: Target = { artboard: "image", file: "images/image.tsx", page };
+  await expect.poll(() => boardOf(imgTarget).locator("iframe[title]").count()).toBe(1);
+
+  const imgSource = (): Promise<string> =>
+    page.evaluate(() => String(window.__studio.state().files.get("images/image.tsx") ?? ""));
+
+  const measureSelected = async (): Promise<{ width: number; height: number }> => {
+    const startAt = await page.evaluate(() => window.__studio.selected().element?.source.start);
+
+    const node = page
+      .frameLocator('[data-artboard="image"] iframe[title]')
+      .locator(`[data-areia-source="images/image.tsx:${String(startAt)}"]`);
+
+    await expect.poll(() => node.count(), { timeout: 30_000 }).toBe(1);
+
+    return node.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+
+      return { height: Math.round(rect.height), width: Math.round(rect.width) };
+    });
+  };
+
+  await insert("box");
+  await outlined(imgTarget);
+
+  // First test panel size typing on a freshly inserted box (padding 24, border 1, no boxSizing yet).
+  const sizeRegion = page.getByRole("region", { name: "Size" });
+  const widthInput = sizeRegion.locator('input[name="width"]');
+  const heightInput = sizeRegion.locator('input[name="height"]');
+  await widthInput.fill("320");
+  await widthInput.press("Tab");
+  await heightInput.fill("220");
+  await heightInput.press("Tab");
+  await expect.poll(imgSource).toContain("width: 320");
+  await expect.poll(imgSource).toContain("height: 220");
+  await outlined(imgTarget);
+  await expect.poll(measureSelected).toEqual({ height: 220, width: 320 });
+  expect(await widthInput.inputValue()).toBe("320");
+  expect(await heightInput.inputValue()).toBe("220");
+
+  // Delete the first box and insert a fresh one centered in the Image artboard
+  // to test handle drags at 100%, 10% and 400% zoom.
+  await page.locator("h1").first().click();
+  await page.keyboard.press("Delete");
+  await insert("box");
+  await outlined(imgTarget);
+  await page.evaluate(() => {
+    window.__studio.setZoom(1);
+    window.__studio.panTo("image");
+  });
+  await outlined(imgTarget);
+  // Pan the handle into the open middle of the stage, away from the insert bar.
+  await page.mouse.move(700, 400);
+  await page.mouse.wheel(0, 420);
+
+  const zoomAtHandle = async (targetZoom: number): Promise<void> => {
+    const card = boardOf(imgTarget);
+    const handle = await card.locator('[data-handle-edge="se"]').boundingBox();
+
+    const current = await card.evaluate(
+      (el) => el.getBoundingClientRect().width / Number(el.style.width.replace("px", "")),
+    );
+
+    await page.mouse.move((handle?.x ?? 0) + 4, (handle?.y ?? 0) + 4);
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -200 * Math.log(targetZoom / current));
+    await page.keyboard.up("Control");
+  };
+
+  for (const [zoom, dx, dy] of [
+    [1, 40, 30],
+    [0.1, 6, 5],
+    [4, 80, 60],
+  ] as const) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- sequential zoom levels on one box.
+    await zoomAtHandle(zoom);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- wait for outline at new zoom.
+    await outlined(imgTarget);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- measure handle box.
+    const handle = await boardOf(imgTarget).locator('[data-handle-edge="se"]').boundingBox();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- drag gesture.
+    await page.mouse.move((handle?.x ?? 0) + 4, (handle?.y ?? 0) + 4);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- drag gesture.
+    await page.mouse.down();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- drag gesture.
+    await page.mouse.move((handle?.x ?? 0) + 4 + dx, (handle?.y ?? 0) + 4 + dy, { steps: 6 });
+    const ghost = boardOf(imgTarget).locator("[data-ghost]");
+    // oxlint-disable-next-line eslint/no-await-in-loop -- wait for ghost.
+    await expect.poll(() => ghost.count()).toBe(1);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- read ghost size label.
+    const label = (await ghost.textContent()) ?? "";
+    const match = /(?<w>\d+)\s*×\s*(?<h>\d+)/u.exec(label);
+    const expected = { height: Number(match?.groups?.["h"]), width: Number(match?.groups?.["w"]) };
+    // oxlint-disable-next-line eslint/no-await-in-loop -- finish drag.
+    await page.mouse.up();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- wait for commit.
+    await expect.poll(imgSource).toContain(`width: ${String(expected.width)}`);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- wait for outline after reload.
+    await outlined(imgTarget);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- measured size must equal ghost size.
+    await expect.poll(measureSelected).toEqual(expected);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- panel values must agree.
+    expect(await widthInput.inputValue()).toBe(String(expected.width));
+    // oxlint-disable-next-line eslint/no-await-in-loop -- panel values must agree.
+    expect(await heightInput.inputValue()).toBe(String(expected.height));
+  }
+}, 180_000);
+
 test("the page never threw", () => {
   expect(problems).toEqual([]);
 });

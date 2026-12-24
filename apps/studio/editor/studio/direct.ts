@@ -373,9 +373,36 @@ export const createDirect = (context: DirectContext): Direct => {
         },
         edge,
         (size) => {
-          if (stillSelected(held)) {
-            context.commands().styles(size);
+          if (!stillSelected(held)) {
+            return;
           }
+
+          const element = context.element();
+
+          const values = element
+            ? styleValues(
+                String(studio.state().files.get(element.file) ?? ""),
+                element.source.styles,
+              )
+            : null;
+
+          const minWidth = values ? pixels(values.get("minWidth")) : null;
+          const minHeight = values ? pixels(values.get("minHeight")) : null;
+
+          context.commands().styles({
+            ...size,
+            // Measured boxes are border-boxes; without this, padding and border
+            // grow the element on every resize.
+            ...(values?.get("boxSizing")?.locked === undefined
+              ? { boxSizing: "border-box" }
+              : null),
+            ...(size.width !== undefined && minWidth !== null && size.width < minWidth
+              ? { minWidth: null }
+              : null),
+            ...(size.height !== undefined && minHeight !== null && size.height < minHeight
+              ? { minHeight: null }
+              : null),
+          });
         },
       );
     },

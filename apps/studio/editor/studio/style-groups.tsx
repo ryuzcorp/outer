@@ -5,6 +5,7 @@ import type { StyleValue } from "areia/source";
 import { colors } from "coatx/tokens.stylex";
 
 import { Field, Segments, Select } from "./field.tsx";
+import { pixels } from "./model.ts";
 
 const styles = stylex.create({
   group: {
@@ -89,6 +90,41 @@ export const StyleGroups = ({ values, layout, onChange }: StyleGroupsProps) => {
     />
   );
 
+  const sizeChange = (property: "height" | "width", value: string) => {
+    const change = styleChange(property, value);
+
+    if (value !== "") {
+      const px = NUMBER.test(value) ? Number(value) : null;
+      const minProp = property === "width" ? "minWidth" : "minHeight";
+      const min = pixels(values.get(minProp));
+
+      return {
+        ...change,
+        // Match the canvas box model so typed sizes agree with rendered pixels.
+        ...(read("boxSizing").locked === undefined ? { boxSizing: "border-box" } : null),
+        ...(px !== null && min !== null && px < min ? { [minProp]: null } : null),
+      } satisfies StyleChange;
+    }
+
+    const other = property === "width" ? "height" : "width";
+
+    return (
+      read(other).value === "" && read("boxSizing").value === "border-box"
+        ? { ...change, boxSizing: null }
+        : change
+    ) satisfies StyleChange;
+  };
+
+  const sizeField = (property: "height" | "width", label: string) => (
+    <Field
+      key={property}
+      {...read(property)}
+      label={label}
+      name={property}
+      onChange={(value) => onChange(sizeChange(property, value))}
+    />
+  );
+
   const direction = read("flexDirection");
 
   return (
@@ -132,8 +168,8 @@ export const StyleGroups = ({ values, layout, onChange }: StyleGroupsProps) => {
       ) : null}
       <section {...stylex.attrs(styles.group)} aria-label="Size">
         <h3 {...stylex.attrs(styles.heading)}>Size</h3>
-        {field("width", "Width")}
-        {field("height", "Height")}
+        {sizeField("width", "Width")}
+        {sizeField("height", "Height")}
         {layout ? null : field("padding", "Padding")}
       </section>
       <section {...stylex.attrs(styles.group)} aria-label="Text style">
