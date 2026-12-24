@@ -16,7 +16,7 @@ use sqlx::SqlitePool;
 use url::Url;
 
 use super::cimd;
-use super::{limits, pages, tokens};
+use super::{limits, pages, shell, tokens};
 use super::{now_ms, AuthConfig, AuthState};
 use crate::http::client_ip::client_ip;
 
@@ -178,7 +178,7 @@ fn oauth_error(status: StatusCode, code: &str, description: &str) -> Response {
 }
 
 fn html(status: StatusCode, page: maud::Markup, cookie: Option<String>) -> Response {
-    html_with_csp(status, page, cookie, pages::CSP)
+    html_with_csp(status, page, cookie, &shell::CSP)
 }
 
 /// A form POST that hands the browser back to the client: its Allow/Deny
@@ -1381,9 +1381,7 @@ async fn register(
     let name = body
         .get("client_name")
         .and_then(|name| name.as_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| name.chars().take(200).collect::<String>());
+        .and_then(cimd::display_name);
     let host = redirect_uris
         .first()
         .and_then(|uri| Url::parse(uri).ok())
