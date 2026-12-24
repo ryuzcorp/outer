@@ -78,7 +78,14 @@ export type EditorMessage =
       readonly time: number;
     }
   | { readonly kind: "seek"; readonly token: string; readonly ms: number }
-  | { readonly kind: "play"; readonly token: string; readonly on: boolean }
+  | {
+      /** Animate from `from` to `end` on the frame's own clock; `seek` stops. */
+      readonly kind: "play";
+      readonly token: string;
+      readonly from: number;
+      readonly end: number;
+      readonly loop: boolean;
+    }
   | { readonly kind: "freeze"; readonly token: string }
   | { readonly kind: "thaw"; readonly token: string }
   | {
@@ -597,7 +604,15 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
       }
 
       case "play": {
-        return typeof data.on === "boolean" ? { kind: "play", on: data.on, token } : null;
+        return typeof data.from === "number" &&
+          Number.isFinite(data.from) &&
+          data.from >= 0 &&
+          typeof data.end === "number" &&
+          Number.isFinite(data.end) &&
+          data.end > 0 &&
+          typeof data.loop === "boolean"
+          ? { end: data.end, from: data.from, kind: "play", loop: data.loop, token }
+          : null;
       }
 
       case "freeze": {

@@ -104,7 +104,15 @@ test("the frame ignores editor messages with bad shapes or sizes", () => {
   expect(parseEditorMessage({ ...editorLoad, width: 0 })).toBeNull();
   expect(parseEditorMessage({ ...editorLoad, scale: undefined, kind: "snapshot" })).toBeNull();
   expect(parseEditorMessage({ kind: "seek", ms: -5, token: "secret" })).toBeNull();
-  expect(parseEditorMessage({ kind: "play", on: "yes", token: "secret" })).toBeNull();
+  expect(
+    parseEditorMessage({ end: 0, from: 0, kind: "play", loop: true, token: "secret" }),
+  ).toBeNull();
+  expect(
+    parseEditorMessage({ end: 1000, from: -1, kind: "play", loop: true, token: "secret" }),
+  ).toBeNull();
+  expect(
+    parseEditorMessage({ end: 1000, from: 0, kind: "play", loop: "yes", token: "secret" }),
+  ).toBeNull();
 
   // A module over the per-file cap is refused.
   expect(
