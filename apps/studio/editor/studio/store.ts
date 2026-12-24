@@ -519,9 +519,14 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       current().provideShots(provide);
     },
     redo: (): boolean => {
-      const ok = current().redo();
+      const doc = current();
+      const ok = doc.redo();
 
-      if (ok) {
+      if (doc.undoNote !== null) {
+        session.frameNote = doc.undoNote;
+        refresh();
+      } else if (ok) {
+        session.frameNote = "";
         refresh();
       }
 
@@ -539,9 +544,14 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     },
     touchedBy: (files: readonly string[]): string[] => artboardsForFiles(state().manifest, files),
     undo: (): boolean => {
-      const ok = current().undo();
+      const doc = current();
+      const ok = doc.undo();
 
-      if (ok) {
+      if (doc.undoNote !== null) {
+        session.frameNote = doc.undoNote;
+        refresh();
+      } else if (ok) {
+        session.frameNote = "";
         refresh();
       }
 

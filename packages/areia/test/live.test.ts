@@ -1,6 +1,11 @@
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
+import { compileEntries } from "../src/compiler/index.ts";
+import { parseSource } from "../src/source/parse.ts";
+import { setStyles } from "../src/source/styling.ts";
+import { findText, writeText } from "../src/source/text.ts";
+
 import {
   MAX_ARTBOARDS,
   StudioClient,
@@ -661,4 +666,289 @@ test("two people adding artboards at once both keep theirs", () => {
   first.undo();
   expect(artboardOf(first, "one")).toBeUndefined();
   expect(artboardOf(first, "two")).toBeDefined();
+});
+
+const syncPair = (a: StudioClient, b: StudioClient): void => {
+  const upA = Y.encodeStateAsUpdate(a.doc);
+  const upB = Y.encodeStateAsUpdate(b.doc);
+  Y.applyUpdate(a.doc, upB);
+  Y.applyUpdate(b.doc, upA);
+};
+
+test("undo after someone else changed the same text or style value leaves theirs intact", () => {
+  const initial = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  title: {
+    backgroundColor: "#ffffff",
+    opacity: 1,
+    width: 300,
+  },
+});
+
+export default () => <h2 {...stylex.attrs(styles.title)}>Person version</h2>;
+`;
+
+  const tabA = new StudioClient("", "u1");
+  tabA.seed((doc) => {
+    textOf(doc, "a.tsx").insert(0, initial);
+  });
+
+  const tabB = new StudioClient("", "u2");
+  Y.applyUpdate(tabB.doc, Y.encodeStateAsUpdate(tabA.doc));
+
+  const editA = (next: string): void => {
+    const before = tabA.view.get("a.tsx") ?? "";
+    tabA.beginDrag();
+    void tabA.submitEdits(diffToEdits("a.tsx", before, next));
+    tabA.beginDrag();
+  };
+
+  const editB = (next: string): void => {
+    const before = tabB.view.get("a.tsx") ?? "";
+    tabB.beginDrag();
+    void tabB.submitEdits(diffToEdits("a.tsx", before, next));
+    tabB.beginDrag();
+  };
+
+  // Text conflict: A writes "Spring sale starts Monday", B writes "Winter sale ends Friday".
+  const textA = findText(tabA.view, "a.tsx", initial.indexOf("<h2"));
+
+  if (!textA) {
+    throw new Error("missing text");
+  }
+
+  editA(writeText(tabA.view, textA, "Spring sale starts Monday").source);
+  syncPair(tabA, tabB);
+
+  const textB = findText(tabB.view, "a.tsx", (tabB.view.get("a.tsx") ?? "").indexOf("<h2"));
+
+  if (!textB) {
+    throw new Error("missing text");
+  }
+
+  editB(writeText(tabB.view, textB, "Winter sale ends Friday").source);
+  syncPair(tabA, tabB);
+
+  tabA.undo();
+  expect(tabA.view.get("a.tsx")).toContain(">Winter sale ends Friday<");
+  expect(tabA.undoNote).toBe("Someone changed this since, so undo left it.");
+  expect(() => parseSource(tabA.view.get("a.tsx") ?? "")).not.toThrow();
+
+  // Opacity conflict: A sets 0.5, agent sets 0.8, A undoes.
+  const src1 = tabA.view.get("a.tsx") ?? "";
+  editA(setStyles(src1, src1.indexOf("<h2"), { opacity: 0.5 }).source);
+  syncPair(tabA, tabB);
+
+  const src2 = tabA.view.get("a.tsx") ?? "";
+  tabA.submitAgentEdits(
+    diffToEdits("a.tsx", src2, setStyles(src2, src2.indexOf("<h2"), { opacity: 0.8 }).source),
+  );
+  syncPair(tabA, tabB);
+
+  tabA.undo();
+  expect(tabA.view.get("a.tsx")).toContain("opacity: 0.8");
+  expect(tabA.undoNote).toBe("Someone changed this since, so undo left it.");
+  expect(() => parseSource(tabA.view.get("a.tsx") ?? "")).not.toThrow();
+
+  // Width & background conflicts: 500 -> "100%" and "#00ff00" -> "rebeccapurple".
+  const src3 = tabA.view.get("a.tsx") ?? "";
+  editA(setStyles(src3, src3.indexOf("<h2"), { backgroundColor: "#00ff00", width: 500 }).source);
+  syncPair(tabA, tabB);
+
+  const src4 = tabB.view.get("a.tsx") ?? "";
+  editB(
+    setStyles(src4, src4.indexOf("<h2"), { backgroundColor: "rebeccapurple", width: "100%" })
+      .source,
+  );
+  syncPair(tabA, tabB);
+
+  tabA.undo();
+  expect(tabA.view.get("a.tsx")).toContain('width: "100%"');
+  expect(tabA.view.get("a.tsx")).toContain('backgroundColor: "rebeccapurple"');
+  expect(tabA.undoNote).toBe("Someone changed this since, so undo left it.");
+  expect(() => parseSource(tabA.view.get("a.tsx") ?? "")).not.toThrow();
+});
+
+test("undo skips conflicted files while undoing untouched files, and redo skips conflicted spots", () => {
+  const tabA = new StudioClient("", "p1");
+  tabA.seed((doc) => {
+    textOf(doc, "a.tsx").insert(0, "export default () => <h1>One</h1>;\n");
+    textOf(doc, "b.tsx").insert(0, "export default () => <p>Alpha</p>;\n");
+  });
+
+  const tabB = new StudioClient("", "p2");
+  Y.applyUpdate(tabB.doc, Y.encodeStateAsUpdate(tabA.doc));
+
+  // One step touches both a.tsx and b.tsx.
+  tabA.beginDrag();
+  void tabA.submitEdits([
+    ...diffToEdits("a.tsx", tabA.view.get("a.tsx") ?? "", "export default () => <h1>Two</h1>;\n"),
+    ...diffToEdits("b.tsx", tabA.view.get("b.tsx") ?? "", "export default () => <p>Beta</p>;\n"),
+  ]);
+  tabA.beginDrag();
+  syncPair(tabA, tabB);
+
+  // Tab B changes a.tsx only.
+  void tabB.submitEdits(
+    diffToEdits("a.tsx", tabB.view.get("a.tsx") ?? "", "export default () => <h1>Three</h1>;\n"),
+  );
+  syncPair(tabA, tabB);
+
+  // Undo leaves a.tsx at "Three", undoes b.tsx back to "Alpha".
+  expect(tabA.undo()).toBe(true);
+  expect(tabA.view.get("a.tsx")).toBe("export default () => <h1>Three</h1>;\n");
+  expect(tabA.view.get("b.tsx")).toBe("export default () => <p>Alpha</p>;\n");
+  expect(tabA.undoNote).toBe("Someone changed this since, so undo left it.");
+
+  // Now Tab B changes b.tsx to "Gamma"; Tab A's redo leaves "Gamma" alone.
+  syncPair(tabA, tabB);
+  void tabB.submitEdits(
+    diffToEdits("b.tsx", tabB.view.get("b.tsx") ?? "", "export default () => <p>Gamma</p>;\n"),
+  );
+  syncPair(tabA, tabB);
+
+  tabA.redo();
+  expect(tabA.view.get("b.tsx")).toBe("export default () => <p>Gamma</p>;\n");
+  expect(tabA.undoNote).toBe("Someone changed this since, so redo left it.");
+});
+
+test("multi-hunk style edit undoes cleanly beside another tab's edit, or skips atomically on conflict", () => {
+  const base = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  base: { margin: 0 },
+});
+
+export default () => <h1 {...stylex.attrs(styles.base)}>Hello</h1>;
+`;
+
+  // Case 1: B adds its own tagged style beside A's; A undoes only its own.
+  const tabA = new StudioClient("", "m1");
+  tabA.seed((doc) => {
+    textOf(doc, "a.tsx").insert(0, base);
+  });
+  const tabB = new StudioClient("", "m2");
+  Y.applyUpdate(tabB.doc, Y.encodeStateAsUpdate(tabA.doc));
+
+  const nextA = setStyles(base, base.indexOf("<h1"), { opacity: 0.5 }, { tag: "tab1" }).source;
+  const nextB = setStyles(base, base.indexOf("<h1"), { color: "#ff0000" }, { tag: "tab2" }).source;
+
+  tabA.beginDrag();
+  void tabA.submitEdits(diffToEdits("a.tsx", base, nextA));
+  tabA.beginDrag();
+  tabB.beginDrag();
+  void tabB.submitEdits(diffToEdits("a.tsx", base, nextB));
+  tabB.beginDrag();
+  syncPair(tabA, tabB);
+
+  // When both forked the same shared style `styles.base`, A's undo must never break syntax.
+  tabA.undo();
+  expect(() => parseSource(tabA.view.get("a.tsx") ?? "")).not.toThrow();
+
+  // Case 2: A creates a new style, B edits inside it -> A's undo skips atomically (no dangling ref).
+  const base2 = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  other: { margin: 0 },
+});
+
+export default () => <h1>Hello</h1>;
+`;
+
+  const cA = new StudioClient("", "m3");
+  cA.seed((doc) => {
+    textOf(doc, "a.tsx").insert(0, base2);
+  });
+  const cB = new StudioClient("", "m4");
+  Y.applyUpdate(cB.doc, Y.encodeStateAsUpdate(cA.doc));
+
+  const styledA = setStyles(base2, base2.indexOf("<h1"), { opacity: 0.5 }, { tag: "tab1" }).source;
+  cA.beginDrag();
+  void cA.submitEdits(diffToEdits("a.tsx", base2, styledA));
+  cA.beginDrag();
+  syncPair(cA, cB);
+
+  const curB = cB.view.get("a.tsx") ?? "";
+  const styledB = setStyles(curB, curB.indexOf("<h1"), { opacity: 0.8 }, { tag: "tab2" }).source;
+  cB.beginDrag();
+  void cB.submitEdits(diffToEdits("a.tsx", curB, styledB));
+  cB.beginDrag();
+  syncPair(cA, cB);
+
+  cA.undo();
+  const afterConflict = cA.view.get("a.tsx") ?? "";
+  expect(afterConflict).toContain("opacity: 0.8");
+  expect(() => compileEntries(new Map([["a.tsx", afterConflict]]), ["a.tsx"])).not.toThrow();
+});
+
+test("a long single-person undo and redo chain stays byte-exact", () => {
+  const client = studioClient();
+  const snapshots: string[] = [docFingerprint(client.doc)];
+
+  const record = (run: () => void): void => {
+    run();
+    snapshots.push(docFingerprint(client.doc));
+  };
+
+  record(() => {
+    expect(client.addArtboard(board("p1", "pages/p1.tsx"))).toBeNull();
+  });
+  record(() => {
+    client.beginDrag();
+    expect(client.submitCanvasOps([{ id: "p1", name: "Landing", op: "rename" }])).toBeNull();
+  });
+  record(() => {
+    client.beginDrag();
+    expect(
+      client.submitCanvasOps([{ height: 900, id: "p1", op: "resize", width: 1200 }]),
+    ).toBeNull();
+  });
+  record(() => {
+    client.beginDrag();
+    // Several move ops in one drag coalesce into one undo step.
+    expect(client.submitCanvasOps([{ id: "p1", op: "move", x: 100, y: 20 }])).toBeNull();
+    expect(client.submitCanvasOps([{ id: "p1", op: "move", x: 250, y: 80 }])).toBeNull();
+  });
+  record(() => {
+    client.beginDrag();
+    expect(client.submitCanvasOps([{ id: "p1", op: "set", path: "/landing" }])).toBeNull();
+  });
+  record(() => {
+    const before = client.view.get("pages/p1.tsx") ?? "";
+    client.beginDrag();
+    void client.submitEdits(
+      diffToEdits("pages/p1.tsx", before, before.replace("null", "<h1>Hello world</h1>")),
+    );
+    client.beginDrag();
+  });
+  record(() => {
+    const before = client.view.get("pages/p1.tsx") ?? "";
+    client.beginDrag();
+    void client.submitEdits(
+      diffToEdits("pages/p1.tsx", before, before.replace("Hello world", "Final text")),
+    );
+    client.beginDrag();
+  });
+  record(() => {
+    expect(client.removeArtboard("p1")).toBeNull();
+  });
+
+  // Undo every step back to snapshot 0.
+  for (let i = snapshots.length - 2; i >= 0; i -= 1) {
+    expect(client.undo()).toBe(true);
+    expect(client.undoNote).toBeNull();
+    expect(docFingerprint(client.doc), `undo to ${i}`).toBe(snapshots[i]);
+  }
+
+  expect(client.canUndo()).toBe(false);
+
+  // Redo every step forward to the final snapshot.
+  for (let i = 1; i < snapshots.length; i += 1) {
+    expect(client.redo()).toBe(true);
+    expect(client.undoNote).toBeNull();
+    expect(docFingerprint(client.doc), `redo to ${i}`).toBe(snapshots[i]);
+  }
+
+  expect(client.canRedo()).toBe(false);
 });
