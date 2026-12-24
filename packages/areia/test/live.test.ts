@@ -770,7 +770,7 @@ export default () => <h2 {...stylex.attrs(styles.title)}>Person version</h2>;
   expect(() => parseSource(tabA.view.get("a.tsx") ?? "")).not.toThrow();
 });
 
-test("undo skips conflicted files while undoing untouched files, and redo skips conflicted spots", () => {
+test("a step over two files is left whole when someone else changed one of them", () => {
   const tabA = new StudioClient("", "p1");
   tabA.seed((doc) => {
     textOf(doc, "a.tsx").insert(0, "export default () => <h1>One</h1>;\n");
@@ -795,20 +795,34 @@ test("undo skips conflicted files while undoing untouched files, and redo skips 
   );
   syncPair(tabA, tabB);
 
-  // Undo leaves a.tsx at "Three", undoes b.tsx back to "Alpha".
-  expect(tabA.undo()).toBe(true);
+  expect(tabA.undo()).toBe(false);
   expect(tabA.view.get("a.tsx")).toBe("export default () => <h1>Three</h1>;\n");
-  expect(tabA.view.get("b.tsx")).toBe("export default () => <p>Alpha</p>;\n");
+  expect(tabA.view.get("b.tsx")).toBe("export default () => <p>Beta</p>;\n");
   expect(tabA.undoNote).toBe("Someone changed this since, so undo left it.");
+});
 
-  // Now Tab B changes b.tsx to "Gamma"; Tab A's redo leaves "Gamma" alone.
+test("redo leaves the step alone once someone else wrote where it wrote", () => {
+  const tabA = new StudioClient("", "q1");
+  tabA.seed((doc) => {
+    textOf(doc, "b.tsx").insert(0, "export default () => <p>Alpha</p>;\n");
+  });
+
+  const tabB = new StudioClient("", "q2");
+  Y.applyUpdate(tabB.doc, Y.encodeStateAsUpdate(tabA.doc));
+
+  tabA.beginDrag();
+  void tabA.submitEdits(
+    diffToEdits("b.tsx", tabA.view.get("b.tsx") ?? "", "export default () => <p>Beta</p>;\n"),
+  );
+  expect(tabA.undo()).toBe(true);
   syncPair(tabA, tabB);
+
   void tabB.submitEdits(
     diffToEdits("b.tsx", tabB.view.get("b.tsx") ?? "", "export default () => <p>Gamma</p>;\n"),
   );
   syncPair(tabA, tabB);
 
-  tabA.redo();
+  expect(tabA.redo()).toBe(false);
   expect(tabA.view.get("b.tsx")).toBe("export default () => <p>Gamma</p>;\n");
   expect(tabA.undoNote).toBe("Someone changed this since, so redo left it.");
 });
@@ -951,4 +965,92 @@ test("a long single-person undo and redo chain stays byte-exact", () => {
   }
 
   expect(client.canRedo()).toBe(false);
+});
+
+/** Make each edit its own step, then walk all of them back and forth again. */
+const expectExactUndo = (
+  initial: string,
+  edits: readonly (readonly [number, number, string])[],
+) => {
+  const client = new StudioClient("", "solo");
+
+  expect(client.createFile("a.ts", initial)).toBeNull();
+
+  const states = [initial];
+
+  for (const [start, end, insert] of edits) {
+    client.beginDrag();
+    void client.submitEdits([{ end, file: "a.ts", insert, start }]);
+    states.push(client.view.get("a.ts") ?? "");
+  }
+
+  for (const [from, to] of [
+    [states.length - 2, -1],
+    [1, states.length],
+  ] as const) {
+    const step = from < to ? 1 : -1;
+
+    for (let at = from; at !== to; at += step) {
+      expect(step === 1 ? client.redo() : client.undo()).toBe(true);
+      expect(client.undoNote).toBeNull();
+      expect(client.view.get("a.ts")).toBe(states[at]);
+    }
+  }
+};
+
+test("one person's adjacent edits undo and redo byte for byte", () => {
+  expectExactUndo("a: 600,\n", [
+    [5, 6, "1"],
+    [4, 5, "1"],
+  ]);
+  expectExactUndo("a: 400,\n", [
+    [3, 5, "39"],
+    [4, 5, "0"],
+    [3, 5, "40"],
+  ]);
+});
+
+test("any run of edits, undos and redos by one person stays exact", () => {
+  for (let seed = 1; seed <= 300; seed += 1) {
+    let state = seed;
+
+    const below = (bound: number): number => {
+      state = (state * 48_271) % 2_147_483_647;
+
+      return state % bound;
+    };
+
+    const client = new StudioClient("", "solo");
+    expect(client.createFile("a.ts", "a: 600,\nb: 400,\n")).toBeNull();
+    const done: string[] = [];
+    const undone: string[] = [];
+
+    for (let round = 0; round < 30; round += 1) {
+      const text = client.view.get("a.ts") ?? "";
+      const roll = below(10);
+
+      if (roll < 6) {
+        const start = below(text.length + 1);
+        const end = start + below(Math.min(4, text.length - start) + 1);
+        const insert = "0123456789,\n".slice(below(12), 12).slice(0, below(3));
+
+        if (insert !== text.slice(start, end)) {
+          client.beginDrag();
+          void client.submitEdits([{ end, file: "a.ts", insert, start }]);
+          done.push(text);
+          undone.length = 0;
+        }
+      } else if (roll < 8 && done.length > 0) {
+        expect(client.undo(), `seed ${seed} round ${round}`).toBe(true);
+        undone.push(text);
+        expect(client.view.get("a.ts"), `seed ${seed} round ${round}`).toBe(done.pop());
+      } else if (roll >= 8 && undone.length > 0) {
+        expect(client.redo(), `seed ${seed} round ${round}`).toBe(true);
+        done.push(text);
+        expect(client.view.get("a.ts"), `seed ${seed} round ${round}`).toBe(undone.pop());
+      }
+
+      expect(client.undoNote, `seed ${seed} round ${round}`).toBeNull();
+    }
+  }
 });

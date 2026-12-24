@@ -16,10 +16,10 @@ import {
   textOf,
 } from "./doc.ts";
 import type { CanvasOp, TransactionOrigin } from "./doc.ts";
-import { ClientHistory, applyRecordedTextEdits, snapshotBoard, snapshotFields } from "./history.ts";
-import type { HistoryItem } from "./history.ts";
 import { checkProjectPath } from "./paths.ts";
 import type { Artboard, Selection, TextEdit } from "./types.ts";
+import { takeBack } from "./undo-guard.ts";
+import { undoManager } from "./undo-manager.ts";
 /**
  * The browser side of a live project, with no framework: one `Y.Doc` per
  * project, standard Yjs sync (state vectors and updates) over the existing
@@ -77,8 +77,6 @@ export interface ClientEvents {
    * without ever disconnecting us.
    */
   readonly onError?: (reason: string) => void;
-  /** Informational notice from undo/redo when someone else changed a range since. */
-  readonly onNote?: (message: string) => void;
   /** The socket moved: the editor shows a line only while it is down. */
   readonly onStatus?: (status: ClientStatus) => void;
   /**
@@ -152,7 +150,7 @@ export class StudioClient {
   private wanted = false;
   /** This client's own origin: undo tracks only these transactions. */
   private readonly origin = `${LOCAL_ORIGIN}:${crypto.randomUUID()}`;
-  private readonly history: ClientHistory;
+  private readonly localUndo: Y.UndoManager;
   private readonly agentUndo: Y.UndoManager;
   private lastUndoNote: string | null = null;
   /** The vector the server has acknowledged, as far as we know. */
@@ -208,10 +206,8 @@ export class StudioClient {
     this.retryDelay = options.retryDelay ?? backoff;
     this.heartbeatMs = options.heartbeatMs ?? 15_000;
     this.createSocket = options.createWebSocket ?? ((socketUrl) => new WebSocket(socketUrl));
-    this.history = new ClientHistory(this.doc, this.origin);
-    this.agentUndo = new Y.UndoManager(this.doc, {
-      trackedOrigins: new Set([AGENT_ORIGIN]),
-    });
+    this.localUndo = undoManager(this.doc, new Set([this.origin]));
+    this.agentUndo = undoManager(this.doc, new Set([AGENT_ORIGIN]));
     this.doc.on("update", (update: Uint8Array, origin) => {
       this.afterUpdate(update, origin);
     });
@@ -259,7 +255,7 @@ export class StudioClient {
     return exportStudioJson(this.doc);
   }
 
-  /** Why the last undo or redo skipped part of a step, or null when nothing was skipped. */
+  /** Why the last undo or redo left its step alone, or null when it did not. */
   get undoNote(): string | null {
     return this.lastUndoNote;
   }
@@ -383,9 +379,9 @@ export class StudioClient {
    */
   submitEdits(edits: readonly TextEdit[]): Promise<{ version: number }> {
     if (edits.length > 0) {
-      const recorded = applyRecordedTextEdits(this.doc, edits, this.origin);
-      this.history.record(recorded);
-      this.lastUndoNote = null;
+      this.doc.transact(() => {
+        applyTextEdits(this.doc, edits, this.origin);
+      }, this.origin);
       this.flush();
     }
 
@@ -403,9 +399,8 @@ export class StudioClient {
     this.doc.transact(() => {
       fill(this.doc);
     }, this.origin);
-    this.history.clear();
+    this.localUndo.clear();
     this.agentUndo.clear();
-    this.lastUndoNote = null;
     this.flush();
   }
 
@@ -457,11 +452,11 @@ export class StudioClient {
 
   /** Whether the person has anything to undo or redo right now. */
   canUndo(): boolean {
-    return this.history.canUndo();
+    return this.localUndo.canUndo();
   }
 
   canRedo(): boolean {
-    return this.history.canRedo();
+    return this.localUndo.canRedo();
   }
 
   /** Whether the agent has done anything undoable since this tab opened. */
@@ -474,7 +469,7 @@ export class StudioClient {
    * whatever the person typed just before grabbing the artboard.
    */
   beginDrag(): void {
-    this.history.stopCapturing();
+    this.localUndo.stopCapturing();
   }
 
   /**
@@ -488,19 +483,20 @@ export class StudioClient {
       return null;
     }
 
-    const beforeOps = this.snapshotCanvasOps(ops);
     let problem: string | null = null;
+    const before = Y.encodeStateVector(this.doc);
 
     this.doc.transact(() => {
       problem = applyCanvasOps(this.doc, ops, this.origin);
     }, this.origin);
 
     if (problem === null) {
-      const items = this.finishCanvasOps(ops, beforeOps);
-      const coalesce = ops.length === 1 && (ops[0]?.op === "move" || ops[0]?.op === "resize");
-      this.history.record(items, coalesce);
-      this.lastUndoNote = null;
       this.flush();
+    } else if (!vectorsEqual(before, Y.encodeStateVector(this.doc))) {
+      // Backstop: validation runs before anything is applied, so a
+      // refusal that still mutated the document is a validation bug.
+      // Roll that step back instead of leaving a broken doc behind.
+      this.localUndo.undo();
     }
 
     return problem;
@@ -508,17 +504,12 @@ export class StudioClient {
 
   /** A new file as the person's own change; answers why not, or null. */
   createFile(file: string, text: string): string | null {
-    return this.step(
-      () => this.insertFile(file, text),
-      () => [{ content: text, file, kind: "createFile" }],
-    );
+    return this.step(() => this.insertFile(file, text));
   }
 
   /** Remove a file nothing uses any more; answers why not, or null. */
   removeFile(file: string): string | null {
-    const existing = filesOf(this.doc).get(file);
-
-    if (existing === undefined) {
+    if (!filesOf(this.doc).has(file)) {
       return `no file ${file} in the project`;
     }
 
@@ -528,18 +519,11 @@ export class StudioClient {
       return `${file} is still used by ${user}`;
     }
 
-    const content = existing.toString();
-    let detached: ReturnType<ClientHistory["detachFile"]> = [];
+    return this.step(() => {
+      filesOf(this.doc).delete(file);
 
-    return this.step(
-      () => {
-        detached = this.history.detachFile(file);
-        filesOf(this.doc).delete(file);
-
-        return null;
-      },
-      () => [{ content, detached, file, kind: "deleteFile" }],
-    );
+      return null;
+    });
   }
 
   /** A new artboard with its new file, undone together in one step. */
@@ -558,13 +542,6 @@ export class StudioClient {
         () =>
           applyCanvasOps(this.doc, [{ op: "add", ...artboard }], this.origin) ??
           this.insertFile(artboard.file, source),
-        () => [
-          {
-            artboard,
-            file: { content: source, path: artboard.file },
-            kind: "addBoard",
-          },
-        ],
       )
     );
   }
@@ -574,100 +551,47 @@ export class StudioClient {
    * it, in one undo step.
    */
   removeArtboard(id: string): string | null {
-    const snap = snapshotBoard(this.doc, id);
+    const board = readManifest(this.doc).artboards.find((entry) => entry.id === id);
 
-    if (snap === null) {
+    if (board === undefined) {
       return `no artboard ${id} on the canvas`;
     }
 
-    const used = this.userOf(snap.artboard.file, id) !== null;
+    const used = this.userOf(board.file, id) !== null;
 
-    const removedContent = used
-      ? null
-      : (filesOf(this.doc).get(snap.artboard.file)?.toString() ?? null);
+    return this.step(() => {
+      const problem = applyCanvasOps(this.doc, [{ id, op: "remove" }], this.origin);
 
-    let detached: ReturnType<ClientHistory["detachFile"]> = [];
+      if (problem === null && !used) {
+        filesOf(this.doc).delete(board.file);
+      }
 
-    return this.step(
-      () => {
-        const problem = applyCanvasOps(this.doc, [{ id, op: "remove" }], this.origin);
-
-        if (problem === null && !used) {
-          detached = this.history.detachFile(snap.artboard.file);
-          filesOf(this.doc).delete(snap.artboard.file);
-        }
-
-        return problem;
-      },
-      () => [
-        removedContent === null
-          ? {
-              artboard: snap.artboard,
-              connections: snap.connections,
-              index: snap.index,
-              kind: "removeBoard",
-            }
-          : {
-              artboard: snap.artboard,
-              connections: snap.connections,
-              file: { content: removedContent, detached, path: snap.artboard.file },
-              index: snap.index,
-              kind: "removeBoard",
-            },
-      ],
-    );
+      return problem;
+    });
   }
 
   /** Undo the person's last change; false when nothing in the document changed. */
   undo(): boolean {
-    if (!this.history.canUndo()) {
-      return false;
-    }
-
-    const { changed, skipped } = this.history.undo(this.checker);
-    this.lastUndoNote = skipped ? "Someone changed this since, so undo left it." : null;
-
-    if (skipped) {
-      this.notifyNote(this.lastUndoNote ?? "");
-    }
-
-    if (changed) {
-      this.flush();
-    }
-
-    return changed;
+    return this.revert(this.localUndo, "undo", this.doc.clientID);
   }
 
   /** Redo an undone person change; false when nothing in the document changed. */
   redo(): boolean {
-    if (!this.history.canRedo()) {
-      return false;
-    }
-
-    const { changed, skipped } = this.history.redo(this.checker);
-    this.lastUndoNote = skipped ? "Someone changed this since, so redo left it." : null;
-
-    if (skipped) {
-      this.notifyNote(this.lastUndoNote ?? "");
-    }
-
-    if (changed) {
-      this.flush();
-    }
-
-    return changed;
+    return this.revert(this.localUndo, "redo", this.doc.clientID);
   }
 
-  /** Undo the agent's last change; false when there is nothing to undo. */
+  /** Undo the agent's last change; false when nothing in the document changed. */
   undoAgent(): boolean {
-    if (!this.agentUndo.canUndo()) {
-      return false;
-    }
+    return this.revert(this.agentUndo, "undo", null);
+  }
 
-    this.agentUndo.undo();
+  private revert(manager: Y.UndoManager, direction: "redo" | "undo", own: number | null): boolean {
+    const result = takeBack(manager, direction, own);
+    this.lastUndoNote =
+      result === "left" ? `Someone changed this since, so ${direction} left it.` : null;
     this.flush();
 
-    return true;
+    return result === "done";
   }
 
   /**
@@ -682,136 +606,24 @@ export class StudioClient {
     this.refreshGuard();
   }
 
-  private notifyNote(message: string): void {
-    try {
-      this.events.onNote?.(message);
-    } catch (error) {
-      reportLiveError(error instanceof Error ? error : new Error(String(error)));
-    }
-  }
-
-  private snapshotCanvasOps(ops: readonly CanvasOp[]): (HistoryItem | null)[] {
-    return ops.map((op): HistoryItem | null => {
-      switch (op.op) {
-        case "move": {
-          const before = snapshotFields(this.doc, op.id, ["x", "y"]);
-
-          return before === null
-            ? null
-            : { after: { x: op.x, y: op.y }, before, id: op.id, keys: ["x", "y"], kind: "fields" };
-        }
-
-        case "resize": {
-          const before = snapshotFields(this.doc, op.id, ["width", "height"]);
-
-          return before === null
-            ? null
-            : {
-                after: { height: op.height, width: op.width },
-                before,
-                id: op.id,
-                keys: ["width", "height"],
-                kind: "fields",
-              };
-        }
-
-        case "rename": {
-          const before = snapshotFields(this.doc, op.id, ["name"]);
-
-          return before === null
-            ? null
-            : { after: { name: op.name }, before, id: op.id, keys: ["name"], kind: "fields" };
-        }
-
-        case "set": {
-          const before = snapshotFields(this.doc, op.id, ["path", "duration"]);
-
-          return before === null
-            ? null
-            : { after: before, before, id: op.id, keys: ["path", "duration"], kind: "fields" };
-        }
-
-        case "add": {
-          const artboard: Artboard = {
-            file: op.file,
-            height: op.height,
-            id: op.id,
-            name: op.name ?? op.id,
-            width: op.width,
-            x: op.x ?? 0,
-            y: op.y ?? 0,
-            ...(op.path === undefined ? null : { path: op.path }),
-            ...(op.duration === undefined ? null : { duration: op.duration }),
-          };
-
-          return { artboard, kind: "addBoard" };
-        }
-
-        case "remove": {
-          const snap = snapshotBoard(this.doc, op.id);
-
-          return snap === null
-            ? null
-            : {
-                artboard: snap.artboard,
-                connections: snap.connections,
-                index: snap.index,
-                kind: "removeBoard",
-              };
-        }
-
-        default: {
-          const exhaustive: never = op;
-          throw new Error(`unknown canvas op: ${JSON.stringify(exhaustive)}`);
-        }
-      }
-    });
-  }
-
-  private finishCanvasOps(
-    ops: readonly CanvasOp[],
-    snapshots: readonly (HistoryItem | null)[],
-  ): HistoryItem[] {
-    const items: HistoryItem[] = [];
-
-    for (const [index, op] of ops.entries()) {
-      const snap = snapshots[index];
-
-      if (snap === null || snap === undefined) {
-        continue;
-      }
-
-      if (op.op === "set" && snap.kind === "fields") {
-        const after = snapshotFields(this.doc, op.id, ["path", "duration"]);
-
-        if (after !== null) {
-          items.push({ ...snap, after });
-        }
-      } else {
-        items.push(snap);
-      }
-    }
-
-    return items;
-  }
-
   /**
    * One change of the person's own that undoes by itself, apart from the
    * typing just before and after it.
    */
-  private step(change: () => string | null, record: () => readonly HistoryItem[]): string | null {
+  private step(change: () => string | null): string | null {
     let problem: string | null = null;
-    this.history.stopCapturing();
+    const before = Y.encodeStateVector(this.doc);
+    this.localUndo.stopCapturing();
 
     this.doc.transact(() => {
       problem = change();
     }, this.origin);
 
     if (problem === null) {
-      this.history.record(record());
-      this.history.stopCapturing();
-      this.lastUndoNote = null;
+      this.localUndo.stopCapturing();
       this.flush();
+    } else if (!vectorsEqual(before, Y.encodeStateVector(this.doc))) {
+      this.localUndo.undo();
     }
 
     return problem;
@@ -1083,7 +895,11 @@ export class StudioClient {
 
     // Our own keystrokes, our own undos and the echo of our own sends are
     // not remote; everything else (agent edits, other people) is.
-    const local = this.echoing || origin === this.origin || origin === this.agentUndo;
+    const local =
+      this.echoing ||
+      origin === this.origin ||
+      origin === this.localUndo ||
+      origin === this.agentUndo;
 
     // Without a changed file it is the canvas: an artboard added, moved or
     // resized by someone else.
