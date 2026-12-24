@@ -4,6 +4,7 @@ import path from "node:path";
 import { expect, test } from "vite-plus/test";
 
 import { AreiaError } from "../src/runtime/error.ts";
+import { readTimed } from "../src/source/timed.ts";
 import { readTracks, writeTiming } from "../src/source/tracks.ts";
 
 const fixture = `import * as stylex from "@stylexjs/stylex";
@@ -648,4 +649,21 @@ test("a syntax error throws COMPILE_FAILED as line:col without a frame", () => {
     expect(error.message).toMatch(/^\d+:\d+ /u);
     expect(error.message).not.toContain("\n");
   }
+});
+
+test("readTimed decodes JSX entities and string expressions in own text", () => {
+  const source = `export default () => (
+  <div>
+    <h1>&#60;b&#62; &amp; &#123;x&#125;</h1>
+    <p>{"one\\ntwo"}</p>
+  </div>
+);
+`;
+
+  const timed = readTimed(source);
+  const heading = timed.elements.find((element) => element.tag === "h1");
+  const paragraph = timed.elements.find((element) => element.tag === "p");
+
+  expect(heading?.text).toBe("<b> & {x}");
+  expect(paragraph?.text).toBe("one two");
 });
