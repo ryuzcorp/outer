@@ -18,6 +18,7 @@ import type { CompiledProject } from "areia/compiler";
 import type { Artboard, FrameBox, FrameStyle } from "areia/stage";
 import type { AtomHandle } from "ilha";
 
+import type { Anchor } from "../selection.ts";
 import type { FrameHost } from "./frames.ts";
 
 /** One idle picture: a finished canvas, and the scale it was taken at. */
@@ -34,8 +35,8 @@ export interface CanvasShot {
 export interface TextDraft {
   readonly box: FrameBox;
   readonly value: string;
-  readonly file: string;
-  readonly index: number;
+  /** The element being typed into, followed through other people's edits. */
+  readonly at: Anchor;
   readonly copy: number;
   /** The element's computed style, for the overlay to wear. */
   readonly style: FrameStyle | null;

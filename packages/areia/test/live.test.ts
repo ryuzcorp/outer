@@ -11,6 +11,7 @@ import {
   decodeUpdate,
   decodeVector,
   diffToEdit,
+  diffToEdits,
   docFingerprint,
   encodeCaret,
   encodeDiff,
@@ -69,6 +70,50 @@ test("diffToEdit is the smallest change between two texts", () => {
     insert: "YY",
     start: 2,
   });
+});
+
+/** The `<` of the element reading `text`, followed through an edit. */
+const follow = (before: string, after: string, text: string): string | null => {
+  const doc = new Y.Doc();
+  textOf(doc, "a.tsx").insert(0, before);
+  const start = before.lastIndexOf("<", before.indexOf(`>${text}<`));
+
+  const head = Y.createRelativePositionFromTypeIndex(textOf(doc, "a.tsx"), start, 0);
+  const tail = Y.createRelativePositionFromTypeIndex(textOf(doc, "a.tsx"), start + 1, -1);
+
+  applyTextEdits(doc, diffToEdits("a.tsx", before, after));
+  expect(readText(doc, "a.tsx")).toBe(after);
+
+  const from = Y.createAbsolutePositionFromRelativePosition(head, doc);
+  const to = Y.createAbsolutePositionFromRelativePosition(tail, doc);
+
+  return from && to && to.index === from.index + 1
+    ? after.slice(from.index, after.indexOf("</", from.index))
+    : null;
+};
+
+const page = (...rows: readonly string[]): string =>
+  `const a = () => (\n  <div>\n${rows.map((row) => `    ${row}\n`).join("")}  </div>\n);\n`;
+
+test("diffToEdits keeps an element's own characters through edits around it", () => {
+  const two = page("<p>one</p>", "<p>two</p>");
+
+  // A sibling arrives above, far from a change at the bottom of the file.
+  expect(
+    follow(
+      `${two}const s = {};\n`,
+      `${page("<p>one</p>", "<p>new</p>", "<p>two</p>")}const s = { x: 1 };\n`,
+      "two",
+    ),
+  ).toBe("<p>two");
+
+  // An attribute and a style appear; the element is still itself.
+  expect(follow(two, two.replace("<p>two", "<p {...a(s.t)}>two"), "one")).toBe("<p>one");
+
+  // The first of two look-alikes goes; the second must not take its place.
+  expect(follow(two, page("<p>two</p>"), "one")).toBe(null);
+  expect(follow(two, page("<p>two</p>"), "two")).toBe("<p>two");
+  expect(follow(two, page("<p>one</p>"), "two")).toBe(null);
 });
 
 test("applyTextEdits lands exact offsets in one transaction", () => {

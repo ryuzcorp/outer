@@ -19,6 +19,7 @@ export {
   decodeUpdate,
   decodeVector,
   diffToEdit,
+  diffToEdits,
   docFingerprint,
   encodeCaret,
   encodeDiff,

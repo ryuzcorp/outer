@@ -298,6 +298,270 @@ export const diffToEdit = (file: string, before: string, after: string): TextEdi
   };
 };
 
+/** Tag openers and closers apart, so a diff can keep an element's `<`. */
+const TOKEN = /<\/|<|>|\n|[^\S\n]+|[^<>\s]+/gu;
+
+/** A token this common anchors nothing: matching on it only guesses. */
+const MAX_REPEATS = 64;
+
+interface Run {
+  readonly a: number;
+  readonly b: number;
+  readonly length: number;
+}
+
+/**
+ * The longest run shared by both ranges around one of the rarest tokens they
+ * share (the histogram diff), so a unique word holds the tags around it.
+ */
+const anchorRun = (
+  a: readonly string[],
+  b: readonly string[],
+  [a0, a1, b0, b1]: readonly [number, number, number, number],
+): Run | null => {
+  const seen = new Map<string, number[]>();
+
+  for (let i = a0; i < a1; i += 1) {
+    const token = a[i] ?? "";
+    const at = seen.get(token);
+
+    if (at === undefined) {
+      seen.set(token, [i]);
+    } else {
+      at.push(i);
+    }
+  }
+
+  let best: Run | null = null;
+  let rarest = MAX_REPEATS + 1;
+
+  for (let j = b0; j < b1; j += 1) {
+    const at = seen.get(b[j] ?? "");
+
+    if (at === undefined || at.length > rarest) {
+      continue;
+    }
+
+    let next = j + 1;
+
+    for (const i of at) {
+      let before = 0;
+
+      while (i - before > a0 && j - before > b0 && a[i - before - 1] === b[j - before - 1]) {
+        before += 1;
+      }
+
+      let after = 1;
+
+      while (i + after < a1 && j + after < b1 && a[i + after] === b[j + after]) {
+        after += 1;
+      }
+
+      const length = before + after;
+
+      if (at.length < rarest || length > (best?.length ?? 0)) {
+        best = { a: i - before, b: j - before, length };
+        rarest = at.length;
+        next = j + after;
+      }
+    }
+
+    j = next - 1;
+  }
+
+  return best;
+};
+
+/** The runs two token lists share, in order. */
+const sharedRuns = (a: readonly string[], b: readonly string[]): Run[] => {
+  const runs: Run[] = [];
+  const todo: [number, number, number, number][] = [[0, a.length, 0, b.length]];
+
+  for (let range = todo.pop(); range !== undefined; range = todo.pop()) {
+    let [a0, a1, b0, b1] = range;
+    let head = 0;
+
+    while (a0 + head < a1 && b0 + head < b1 && a[a0 + head] === b[b0 + head]) {
+      head += 1;
+    }
+
+    if (head > 0) {
+      runs.push({ a: a0, b: b0, length: head });
+      a0 += head;
+      b0 += head;
+    }
+
+    let tail = 0;
+
+    while (a1 - tail > a0 && b1 - tail > b0 && a[a1 - tail - 1] === b[b1 - tail - 1]) {
+      tail += 1;
+    }
+
+    if (tail > 0) {
+      a1 -= tail;
+      b1 -= tail;
+      runs.push({ a: a1, b: b1, length: tail });
+    }
+
+    const run = a0 < a1 && b0 < b1 ? anchorRun(a, b, [a0, a1, b0, b1]) : null;
+
+    if (run) {
+      runs.push(run);
+      todo.push([a0, run.a, b0, run.b], [run.a + run.length, a1, run.b + run.length, b1]);
+    }
+  }
+
+  return runs.toSorted((x, y) => x.a - y.a || x.b - y.b);
+};
+
+/** How much `tokens[from, to)` reads as whole elements: 2 best, 0 not at all. */
+const wholeness = (tokens: readonly string[], from: number, to: number): number => {
+  if (tokens[from] !== "<") {
+    return 0;
+  }
+
+  let depth = 0;
+
+  for (let i = from; i < to; i += 1) {
+    if (tokens[i] === "<") {
+      depth += 1;
+    } else if (tokens[i] === "</") {
+      depth -= 1;
+    } else if (tokens[i] === ">" && (tokens[i - 1] ?? "").endsWith("/")) {
+      depth -= 1;
+    }
+
+    if (depth < 0) {
+      return 1;
+    }
+  }
+
+  return depth === 0 ? 2 : 1;
+};
+
+/**
+ * A pure insertion or deletion can often sit at several places with the same
+ * result. Take the one that is a whole element, so the element next to it
+ * keeps its own characters. `low` and `high` bound the slide.
+ */
+const slide = (
+  tokens: readonly string[],
+  from: number,
+  to: number,
+  [low, high]: readonly [number, number],
+): number => {
+  let first = 0;
+
+  while (from + first - 1 >= low && tokens[from + first - 1] === tokens[to + first - 1]) {
+    first -= 1;
+  }
+
+  let best = 0;
+  let score = wholeness(tokens, from, to);
+
+  for (let shift = first; to + shift <= high; shift += 1) {
+    const at = wholeness(tokens, from + shift, to + shift);
+
+    if (at > score) {
+      best = shift;
+      score = at;
+    }
+
+    if (tokens[from + shift] !== tokens[to + shift]) {
+      break;
+    }
+  }
+
+  return best;
+};
+
+/** One side of a diff: its tokens and where each starts in the text. */
+interface Tokens {
+  readonly text: string;
+  readonly list: readonly string[];
+  readonly at: readonly number[];
+}
+
+const tokensOf = (text: string): Tokens => {
+  const list = text.match(TOKEN) ?? [];
+  const at = [0];
+
+  for (const token of list) {
+    at.push((at.at(-1) ?? 0) + token.length);
+  }
+
+  return { at, list, text };
+};
+
+/**
+ * The edit for one gap between shared runs. A pure insertion or deletion
+ * stays on the slid token boundaries; a replacement is trimmed further.
+ */
+const gapEdit = (
+  file: string,
+  [a, b]: readonly [Tokens, Tokens],
+  [fromA, toA, fromB, toB]: readonly [number, number, number, number],
+): TextEdit | null => {
+  const insert = b.text.slice(b.at[fromB] ?? 0, b.at[toB] ?? 0);
+  const start = a.at[fromA] ?? 0;
+  const end = a.at[toA] ?? 0;
+
+  if (fromA === toA || fromB === toB) {
+    return { end, file, insert, start };
+  }
+
+  const edit = diffToEdit(file, a.text.slice(start, end), insert);
+
+  return edit && { ...edit, end: start + edit.end, start: start + edit.start };
+};
+
+/**
+ * The changes turning `before` into `after`, each as small as it can be.
+ * Whatever a change does not touch keeps its identity in the document, so
+ * another person's selection and caret stay on their element even when the
+ * edit is far apart in the file, like an attribute and the style it names.
+ */
+export const diffToEdits = (file: string, before: string, after: string): TextEdit[] => {
+  const a = tokensOf(before);
+  const b = tokensOf(after);
+
+  const runs = [...sharedRuns(a.list, b.list), { a: a.list.length, b: b.list.length, length: 0 }];
+
+  const edits: TextEdit[] = [];
+  let doneA = 0;
+  let doneB = 0;
+  let shared = 0;
+
+  for (const run of runs) {
+    if (run.a > doneA || run.b > doneB) {
+      let shift = 0;
+
+      // The slide may run through the shared tokens on either side.
+      if (run.a === doneA) {
+        shift = slide(b.list, doneB, run.b, [doneB - shared, run.b + run.length]);
+      } else if (run.b === doneB) {
+        shift = slide(a.list, doneA, run.a, [doneA - shared, run.a + run.length]);
+      }
+
+      const edit = gapEdit(
+        file,
+        [a, b],
+        [doneA + shift, run.a + shift, doneB + shift, run.b + shift],
+      );
+
+      if (edit) {
+        edits.push(edit);
+      }
+    }
+
+    doneA = Math.max(doneA, run.a + run.length);
+    doneB = Math.max(doneB, run.b + run.length);
+    shared = run.length;
+  }
+
+  return edits;
+};
+
 // btoa and atob are globals on every runtime this module ships to: Node,
 // Bun, browsers and workers alike. No Buffer fallback, no feature check.
 const bytesToBase64 = (bytes: Uint8Array): string => {
