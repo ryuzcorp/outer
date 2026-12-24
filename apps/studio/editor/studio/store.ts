@@ -130,6 +130,15 @@ export interface Studio {
   readonly version: () => number;
 }
 
+interface Session {
+  client: StudioClient | null;
+  starting: boolean;
+  /** The initial fill has landed: later arrivals are edits, the first is loading. */
+  filled: boolean;
+  /** A frame failure the document cannot see: survives refresh until cleared. */
+  frameNote: string;
+}
+
 /**
  * The studio document. `project` names a live project (`/p/<name>`), or
  * null for the sample in a local document that never connects, so tests,
@@ -156,19 +165,19 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
   const present = atom.lazy<readonly PresenceView[]>(() => [], { snapshot: false });
   const opened = atom.lazy(() => false, { snapshot: false });
 
-  let client: StudioClient | null = null;
-  let starting = false;
-  /** The initial fill has landed: later arrivals are edits, the first is loading. */
-  let filled = false;
-  /** A frame failure the document cannot see: survives refresh until cleared. */
-  let frameNote = "";
+  // Every render builds a new Studio over this one connection: a plain
+  // local would leave later renders' handlers without a document.
+  const session = atom.lazy(
+    (): Session => ({ client: null, filled: false, frameNote: "", starting: false }),
+    { snapshot: false },
+  )();
 
   const current = (): StudioClient => {
-    if (client === null) {
+    if (session.client === null) {
       throw new Error("the studio started before its document existed");
     }
 
-    return client;
+    return session.client;
   };
 
   const refresh = (): void => {
@@ -199,7 +208,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     }
 
     if (note === "") {
-      note = doc.compileNote ?? frameNote;
+      note = doc.compileNote ?? session.frameNote;
     }
 
     state.set({
@@ -242,8 +251,8 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
   const hear = (files: readonly string[]): void => {
     refresh();
 
-    if (!filled) {
-      filled = true;
+    if (!session.filled) {
+      session.filled = true;
 
       return;
     }
@@ -252,7 +261,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
   };
 
   const start = (project: string | null): void => {
-    if (client !== null || starting) {
+    if (session.client !== null || session.starting) {
       return;
     }
 
@@ -263,19 +272,19 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
         },
       });
 
-      client = local;
+      session.client = local;
       local.setChecker(checkFile);
       local.seed((doc) => {
         fillSampleDoc(doc, Number(new URLSearchParams(window.location.search).get("copies") ?? 0));
       });
-      filled = true;
+      session.filled = true;
       refresh();
 
       return;
     }
 
     const name = project;
-    starting = true;
+    session.starting = true;
 
     // The session cookie rides along on its own; the upgrade either proves
     // it or refuses it, so there is nothing to mint, store or fragment.
@@ -353,7 +362,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       },
     );
 
-    client = live;
+    session.client = live;
     live.setChecker(checkFile);
 
     // A 4001 under a working connection stashes the unconfirmed update;
@@ -487,10 +496,10 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       return problem;
     },
     note: (message: string): void => {
-      frameNote = message;
+      session.frameNote = message;
       refresh();
     },
-    connectionId: () => client?.connectionId ?? null,
+    connectionId: () => session.client?.connectionId ?? null,
     presence: () => present(),
     provideShots: (provide: (maxBytes: number) => Promise<Shot>) => {
       current().provideShots(provide);
