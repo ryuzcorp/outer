@@ -689,3 +689,98 @@ test("two pages with one address are refused, naming both", async () => {
     .waitFor();
   expect(await page.getByRole("button", { name: "Download ZIP" }).count()).toBe(0);
 }, 60_000);
+
+interface Publish {
+  readonly slug: string;
+  readonly isNew: boolean;
+  readonly files: readonly { readonly path: string }[];
+}
+
+/** This app's `/outer` routes as a connected Outer would answer them. */
+const fakeOuterRoutes = async (published: Publish[]): Promise<void> => {
+  let connected = false;
+
+  await page.context().route(`${app.url}/outer/**`, async (route) => {
+    const url = new URL(route.request().url());
+
+    switch (url.pathname) {
+      case "/outer/session": {
+        await route.fulfill({ status: connected ? 204 : 205 });
+
+        break;
+      }
+
+      case "/outer/connect": {
+        connected = true;
+        await route.fulfill({
+          body: '<script>new BroadcastChannel("areia-outer").postMessage("");close()</script>',
+          contentType: "text/html",
+        });
+
+        break;
+      }
+
+      case "/outer/apps": {
+        const slugs = ["mine", ...published.map(({ slug }) => slug)];
+        await route.fulfill({
+          json: {
+            apps: slugs.map((slug) => ({ slug, url: `https://${slug}.outer.now` })),
+            email: "me@example.com",
+          },
+        });
+
+        break;
+      }
+
+      case "/outer/publish": {
+        // SAFETY: the editor sends this app's own publish request.
+        published.push(route.request().postDataJSON() as Publish);
+        await route.fulfill({ json: null });
+
+        break;
+      }
+
+      default: {
+        const slug = url.searchParams.get("app") ?? "";
+        await route.fulfill({ json: { status: "success", url: `https://${slug}.outer.now` } });
+      }
+    }
+  });
+};
+
+const openWebsite = async (): Promise<void> => {
+  await openDialog("landing");
+  await page.getByRole("tab", { name: "Website" }).click();
+};
+
+test("publishing connects, makes an app, and the next publish updates it", async () => {
+  const published: Publish[] = [];
+  await fakeOuterRoutes(published);
+  await fresh();
+  await page.evaluate(() => window.localStorage.clear());
+  await openWebsite();
+  await page.getByRole("button", { exact: true, name: "Connect Outer" }).click();
+
+  const address = page.locator("input[name=address]");
+  await address.waitFor();
+  expect(await address.inputValue()).toBe("landing");
+  await address.fill("northwind");
+  await page.getByRole("button", { exact: true, name: "Publish" }).click();
+  await page.getByRole("link", { name: "https://northwind.outer.now" }).waitFor();
+  // The same dialog now updates that app.
+  expect(await page.locator("select[name=app]").inputValue()).toBe("northwind");
+
+  await fresh();
+  await openWebsite();
+  await page.locator("select[name=app]").waitFor();
+  expect(await page.locator("select[name=app]").inputValue()).toBe("northwind");
+  await page.getByRole("button", { exact: true, name: "Publish" }).click();
+  await page.getByRole("link", { name: "https://northwind.outer.now" }).waitFor();
+
+  expect(published.map(({ isNew, slug }) => [slug, isNew])).toEqual([
+    ["northwind", true],
+    ["northwind", false],
+  ]);
+  expect(published[0]?.files.map((file) => file.path)).toContain("pages/blog/ferry/index.tsx");
+  await page.context().unrouteAll();
+}, 90_000);

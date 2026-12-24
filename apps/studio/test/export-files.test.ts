@@ -1,7 +1,7 @@
 import { expect, test } from "vite-plus/test";
 
 import { ExportError } from "../editor/export/errors.ts";
-import { evenSize, fileName, soundBytes } from "../editor/export/files.ts";
+import { evenSize, fileName, slugOf, soundBytes } from "../editor/export/files.ts";
 
 test("an artboard's name becomes a file name every system takes", () => {
   expect(fileName("Story: night shift", "png", "@2x")).toBe("Story night shift@2x.png");
@@ -9,6 +9,13 @@ test("an artboard's name becomes a file name every system takes", () => {
   expect(fileName(" .hidden. ", "png")).toBe("hidden.png");
   expect(fileName("///", "png")).toBe("artboard.png");
   expect(fileName("Zażółć gęślą", "png")).toBe("Zażółć gęślą.png");
+});
+
+test("a page name suggests an app address", () => {
+  expect(slugOf("Story: night shift")).toBe("story-night-shift");
+  expect(slugOf("Zażółć, Ärger!")).toBe("zazo-c-arger");
+  expect(slugOf(`${"a".repeat(47)} b`)).toBe("a".repeat(47));
+  expect(slugOf("///")).toBe("");
 });
 
 test("video sides are even", () => {

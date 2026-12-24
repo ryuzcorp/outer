@@ -19,9 +19,11 @@ export const styles = stylex.create({
     overflowY: "auto",
     width: "100%",
   },
+  domain: { alignItems: "center", color: colors.mutedForeground, display: "flex", gap: 4 },
   failed: { color: colors.destructive },
   field: { alignItems: "center", display: "flex", gap: 12, justifyContent: "space-between" },
   head: { alignItems: "center", display: "flex", justifyContent: "space-between" },
+  link: { color: "inherit", fontWeight: 600, overflowWrap: "anywhere" },
   note: { color: colors.mutedForeground, margin: 0 },
   page: {
     borderBottomColor: colors.border,

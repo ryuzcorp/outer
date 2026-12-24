@@ -175,10 +175,15 @@ const Listing = Schema.Struct({
       path: Schema.String,
     }),
   ),
+  truncated: Schema.optional(Schema.Boolean),
 });
 
 /** Every website this editor publishes contains this file. */
 const MARKER = "pages/_site/areia/index.ts";
+
+/** What a publish writes and may take away again: the site's folder and its
+ * route files, one `index` in the folder of each address. */
+const PUBLISHED = /^pages\/(?:_site\/|(?:(?!_)[^/]+\/)*index(?:\.server)?\.tsx?$)/u;
 
 /**
  * Check sizes before anything is created: an app whose first commit is refused
@@ -232,7 +237,7 @@ export const publish = (
       if (isNew) {
         yield* call("create_app", { slug, template: "app", wait: false }, Schema.Unknown);
       } else {
-        const site = yield* call("read_files", { app: slug, list: "pages/_site" }, Listing);
+        const site = yield* call("read_files", { app: slug, list: "pages" }, Listing);
 
         const published = site.files.map(({ path }) => path);
 
@@ -243,8 +248,16 @@ export const publish = (
           });
         }
 
+        // Part of a listing would leave removed pages live.
+        if (site.truncated === true) {
+          return yield* new OuterError({
+            message: `"${slug}" holds too many files to update from here. Pick another address.`,
+            status: 409,
+          });
+        }
+
         const kept = new Set(files.map(({ path }) => path));
-        stale = published.filter((path) => !kept.has(path));
+        stale = published.filter((path) => PUBLISHED.test(path) && !kept.has(path));
       }
 
       yield* call(
@@ -252,7 +265,7 @@ export const publish = (
         {
           app: slug,
           deletes: stale,
-          message: "Publish from Areia",
+          message: "Publish from Studio",
           wait: false,
           writes: files,
         },

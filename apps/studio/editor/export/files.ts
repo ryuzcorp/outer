@@ -69,6 +69,16 @@ export const soundBytes = (src: string, files: ProjectFiles): ArrayBuffer => {
   return bytes.buffer;
 };
 
+/** An Outer app address from a name: lowercase words joined by dashes. */
+export const slugOf = (name: string): string =>
+  name
+    .normalize("NFKD")
+    .replaceAll(/\p{Mn}/gu, "")
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/gu, "-")
+    .slice(0, 48)
+    .replaceAll(/^-+|-+$/gu, "");
+
 /** Hand `blob` to the browser as a download called `name`. */
 export const download = (blob: Blob, name: string): void => {
   const url = URL.createObjectURL(blob);

@@ -24,7 +24,7 @@ export const PicturePanel = ({
   const scale = atom(2);
   const full = atom(false);
   const transparent = atom(false);
-  const job = useJob(onBusy);
+  const job = useJob(onBusy, true);
   const board = source.artboard;
 
   // A timeline artboard shows its current moment; anything else, all of it
@@ -46,7 +46,7 @@ export const PicturePanel = ({
 
       download(blob, name);
 
-      return `Saved ${name}.`;
+      return { message: `Saved ${name}.` };
     });
   };
 
@@ -103,7 +103,11 @@ export const PicturePanel = ({
         />
         Transparent background
       </label>
-      <JobFooter action="Download PNG" job={job.state()} onCancel={job.cancel} onStart={save} />
+      <JobFooter
+        job={job.state()}
+        onCancel={job.cancel}
+        primary={{ label: "Download PNG", onStart: save }}
+      />
     </div>
   );
 };

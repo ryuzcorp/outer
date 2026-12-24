@@ -27,7 +27,7 @@ export const VideoPanel = ({
 }) => {
   const frameRate = atom(30);
   const quality = atom<Quality>("balanced");
-  const job = useJob(onBusy);
+  const job = useJob(onBusy, true);
   const board = source.artboard;
   const { duration } = board;
 
@@ -50,7 +50,7 @@ export const VideoPanel = ({
 
       download(blob, name);
 
-      return `Saved ${name}.`;
+      return { message: `Saved ${name}.` };
     });
   };
 
@@ -98,7 +98,11 @@ export const VideoPanel = ({
           <option value="sharp">Sharp</option>
         </select>
       </label>
-      <JobFooter action="Download MP4" job={job.state()} onCancel={job.cancel} onStart={save} />
+      <JobFooter
+        job={job.state()}
+        onCancel={job.cancel}
+        primary={{ label: "Download MP4", onStart: save }}
+      />
     </div>
   );
 };

@@ -35,7 +35,7 @@ Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (n
 
 ## Export
 
-`editor/export/` draws in a sandboxed frame of its own, never in the editor: the editor asks for one frame at an exact time (`render`), gets an `ImageBitmap`, and encodes it (PNG, or H.264 through `areia/stage/export`). Sounds come back as project file paths or `data:` URLs; the editor reads nothing else. The website (`areia/website`) is the VICE `app` template with one page per artboard that has an address, over only the files those pages import; it passes the template's `check`.
+`editor/export/` draws in a sandboxed frame of its own, never in the editor: the editor asks for one frame at an exact time (`render`), gets an `ImageBitmap`, and encodes it (PNG, or H.264 through `areia/stage/export`). Sounds come back as project file paths or `data:` URLs; the editor reads nothing else. The website (`areia/website`) is the VICE `app` template with one page per artboard that has an address, over only the files those pages import; it passes the template's `check`. Publishing sends that site through `/outer/publish`; the browser remembers the app per project, and publishing again removes the pages that are gone from the canvas (only files a publish writes: `pages/_site/` and the `index` route files).
 
 ## Security model
 

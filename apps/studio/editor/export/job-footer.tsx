@@ -6,28 +6,39 @@ import { button } from "coatx/button";
 import type { JobState } from "./job.ts";
 import { styles } from "./styles.ts";
 
+export interface Action {
+  readonly label: string;
+  readonly onStart: () => void;
+  readonly disabled?: boolean;
+}
+
 export const JobFooter = ({
-  action,
-  busy = "Drawing…",
   job,
   onCancel,
-  onStart,
+  primary,
+  secondary,
 }: {
-  readonly action: string;
-  /** What is happening while there are no frames to count. */
-  readonly busy?: string;
   readonly job: JobState;
-  readonly onCancel: () => void;
-  readonly onStart: () => void;
+  /** Leave out when the work cannot be taken back once sent. */
+  readonly onCancel?: () => void;
+  readonly primary: Action;
+  readonly secondary?: Action | null;
 }) => {
   const working = job.state === "working";
+  let text: string | null = null;
 
-  const progress =
-    working && job.total !== null ? `Frame ${String(job.done)} of ${String(job.total)}` : busy;
+  if (job.state === "working") {
+    text =
+      job.total === null
+        ? (job.status ?? "Working…")
+        : `Frame ${String(job.done)} of ${String(job.total)}`;
+  } else if (job.state !== "idle") {
+    text = job.message;
+  }
 
   return (
     <>
-      {working && job.total !== null ? (
+      {job.state === "working" && job.total !== null ? (
         <progress
           {...stylex.attrs(styles.progress)}
           aria-label="Export progress"
@@ -40,11 +51,15 @@ export const JobFooter = ({
         data-export-status={job.state}
         role="status"
       >
-        {job.state === "done" || job.state === "failed" ? job.message : null}
-        {working ? progress : null}
+        {text}
+        {job.state === "done" && job.link !== undefined ? (
+          <a href={job.link} rel="noreferrer" target="_blank" {...stylex.attrs(styles.link)}>
+            {job.link}
+          </a>
+        ) : null}
       </p>
       <div {...stylex.attrs(styles.actions)}>
-        {working ? (
+        {working && onCancel !== undefined ? (
           <button
             class={button({ size: "sm", variant: "outline" })}
             onclick={() => onCancel()}
@@ -53,13 +68,23 @@ export const JobFooter = ({
             Cancel
           </button>
         ) : null}
+        {secondary === undefined || secondary === null ? null : (
+          <button
+            class={button({ disabled: working, size: "sm", variant: "outline" })}
+            disabled={working || secondary.disabled === true}
+            onclick={() => secondary.onStart()}
+            type="button"
+          >
+            {secondary.label}
+          </button>
+        )}
         <button
-          class={button({ disabled: working, size: "sm" })}
-          disabled={working}
-          onclick={() => onStart()}
+          class={button({ disabled: working || primary.disabled === true, size: "sm" })}
+          disabled={working || primary.disabled === true}
+          onclick={() => primary.onStart()}
           type="button"
         >
-          {action}
+          {primary.label}
         </button>
       </div>
     </>

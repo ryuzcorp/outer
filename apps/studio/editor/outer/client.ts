@@ -17,6 +17,14 @@ interface DeployStatus {
   readonly user_message?: string;
 }
 
+/** A refusal with Outer's own words, or this app's. */
+export class OuterRefusalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OuterRefusalError";
+  }
+}
+
 const request = async <T>(route: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(`/outer/${route}`, init);
 
@@ -24,21 +32,25 @@ const request = async <T>(route: string, init?: RequestInit): Promise<T> => {
   const body = (await response.json()) as T & { error?: string };
 
   if (!response.ok) {
-    throw new Error(body.error ?? `Outer answered ${response.status}`);
+    throw new OuterRefusalError(body.error ?? `Outer answered ${String(response.status)}.`);
   }
 
   return body;
 };
 
 /** The connected account, or null. */
-export const getOuter = async (): Promise<OuterAccount | null> => {
-  const { status } = await fetch("/outer/session");
+export const getOuter = async (signal?: AbortSignal): Promise<OuterAccount | null> => {
+  const { status } = await fetch("/outer/session", { signal });
 
-  return status === 204 ? request<OuterAccount>("apps") : null;
+  if (status === 401) {
+    throw new OuterRefusalError("Sign in to Studio to publish.");
+  }
+
+  return status === 204 ? request<OuterAccount>("apps", { signal }) : null;
 };
 
 /**
- * Sign in in a popup, because leaving the page would close a local folder.
+ * Sign in in a popup, because leaving the page would lose the dialog.
  * Resolves once the popup is done or closed.
  */
 export const connect = (): Promise<OuterAccount | null> => {
@@ -78,18 +90,23 @@ const toBase64 = (bytes: Uint8Array): string => {
   return btoa(binary);
 };
 
-/** Publish the project's website and resolve with its address once live. */
+/**
+ * Publish the project's website and resolve with its address once live.
+ * `signal` stops waiting; a commit already sent still builds.
+ */
 export const publish = async ({
   artboards,
   files,
   isNew,
   onPhase,
+  signal,
   slug,
 }: {
   readonly artboards: readonly PageArtboard[];
   readonly files: ProjectFiles;
   readonly isNew: boolean;
   readonly onPhase: (phase: "building" | "sending") => void;
+  readonly signal: AbortSignal;
   readonly slug: string;
 }): Promise<string> => {
   const { deletes, writes } = createWebsite(files, artboards);
@@ -106,6 +123,7 @@ export const publish = async ({
     }),
     headers: { "Content-Type": "application/json" },
     method: "POST",
+    signal,
   });
   onPhase("building");
 
@@ -114,6 +132,7 @@ export const publish = async ({
     // oxlint-disable-next-line no-await-in-loop -- one question at a time.
     const { error, status, url, user_message } = await request<DeployStatus>(
       `status?app=${encodeURIComponent(slug)}`,
+      { signal },
     );
 
     if (status === "success" && url) {
@@ -121,7 +140,7 @@ export const publish = async ({
     }
 
     if (status === "blocked" || status === "failed") {
-      throw new Error(user_message ?? error ?? "Outer could not build it.");
+      throw new OuterRefusalError(user_message ?? error ?? "Outer could not build it.");
     }
   }
 };

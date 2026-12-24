@@ -20,7 +20,19 @@ interface Commit {
   readonly writes: readonly { readonly path: string }[];
 }
 
+/** What an app holds right after Outer creates it from its template. */
+const TEMPLATE = [
+  "pages/_brand.ts",
+  "pages/app.css",
+  "pages/index.server.ts",
+  "pages/index.tsx",
+  "pages/layout.tsx",
+  "pages/settings.tsx",
+];
+
 interface Recorded {
+  /** The files each app holds, by address. */
+  readonly apps: Map<string, Set<string>>;
   /** Token requests, by grant. */
   readonly grants: string[];
   readonly commits: Commit[];
@@ -45,21 +57,29 @@ const answerTool = (name: string, args: Commit & { app: string; slug: string }) 
 
     case "create_app": {
       recorded.created.push(args.slug);
+      recorded.apps.set(args.slug, new Set(TEMPLATE));
 
       return { app: { slug: args.slug }, deploy: { status: "building" } };
     }
 
     case "read_files": {
       return {
-        files:
-          args.app === "foreign"
-            ? [{ error: "not found", path: "pages/_site" }]
-            : [{ path: "pages/_site/areia/index.ts" }, { path: "pages/_site/old.tsx" }],
+        files: [...(recorded.apps.get(args.app) ?? TEMPLATE)].map((path) => ({ path })),
+        truncated: false,
       };
     }
 
     case "commit": {
       recorded.commits.push(args);
+      const app = recorded.apps.get(args.app) ?? new Set();
+
+      for (const path of args.deletes) {
+        app.delete(path);
+      }
+
+      for (const { path } of args.writes) {
+        app.add(path);
+      }
 
       return { deploy: { status: "building" } };
     }
@@ -118,7 +138,7 @@ const answer = async (request: IncomingMessage) => {
 };
 
 beforeEach(async () => {
-  recorded = { commits: [], created: [], grants: [], revoked: [] };
+  recorded = { apps: new Map(), commits: [], created: [], grants: [], revoked: [] };
   outer = createServer(async (request, response) => {
     if (request.headers.authorization === "Bearer revoked") {
       response.writeHead(401).end("Sign in to Outer to use this tool");
@@ -290,12 +310,36 @@ test.each<Record<string, string>>([
   expect(response.status).toBe(200);
 });
 
-const publishLaunch = async (slug: string, isNew: boolean, cookie = signedIn()) => {
-  const { deletes, writes } = createWebsite(await readExample("launch"), [
-    { file: "launch.composition.tsx", name: "Launch", path: "/", x: 0, y: 0 },
+/** Publish the launch example with a page at each of `addresses`. */
+const publishLaunch = async (
+  slug: string,
+  isNew: boolean,
+  cookie = signedIn(),
+  addresses: readonly string[] = ["/"],
+) => {
+  const example = await readExample("launch");
+
+  const files = new Map([
+    ...example,
+    ...addresses.slice(1).map((address) => {
+      const name = `pages${address}.tsx`;
+
+      return [name, "export default () => <p>page</p>;\n"] as const;
+    }),
   ]);
 
-  const files = [...writes].map(([path, content]) =>
+  const { deletes, writes } = createWebsite(
+    files,
+    addresses.map((address, index) => ({
+      file: index === 0 ? "launch.composition.tsx" : `pages${address}.tsx`,
+      name: address,
+      path: address,
+      x: index,
+      y: 0,
+    })),
+  );
+
+  const written = [...writes].map(([path, content]) =>
     content instanceof Uint8Array
       ? { base64: Buffer.from(content).toString("base64"), path }
       : { content, path },
@@ -303,7 +347,7 @@ const publishLaunch = async (slug: string, isNew: boolean, cookie = signedIn()) 
 
   const context = contextFor("/outer/publish", cookie);
 
-  return respond(publish(context, { deletes, files, isNew, slug }));
+  return respond(publish(context, { deletes, files: written, isNew, slug }));
 };
 
 test("a new website creates the app and commits every file where it belongs", async () => {
@@ -330,11 +374,16 @@ test("a new website creates the app and commits every file where it belongs", as
   });
 });
 
-test("publishing again removes files the project no longer has", async () => {
-  await publishLaunch("mine", false);
+test("publishing again updates the same app and takes removed pages down", async () => {
+  await publishLaunch("fresh", true, signedIn(), ["/", "/pricing", "/blog/post"]);
+  const response = await publishLaunch("fresh", false);
+  const files = [...(recorded.apps.get("fresh") ?? [])];
 
-  expect(recorded.created).toEqual([]);
-  expect(recorded.commits[0]?.deletes).toEqual(["pages/_site/old.tsx"]);
+  expect(response.status).toBe(200);
+  expect(recorded.created).toEqual(["fresh"]);
+  expect(files.filter((path) => /pricing|blog/u.test(path))).toEqual([]);
+  // The template's own files are not the site's to remove.
+  expect(files).toEqual(expect.arrayContaining(["pages/_brand.ts", "pages/app.css"]));
 });
 
 test("publish decodes slugs and payloads within bounds", () => {
@@ -373,6 +422,7 @@ test("publish refuses paths the document would never hold", async () => {
 });
 
 test("an app made another way is never overwritten", async () => {
+  recorded.apps.set("foreign", new Set(TEMPLATE));
   const response = await publishLaunch("foreign", false);
 
   expect(response.status).toBe(409);
