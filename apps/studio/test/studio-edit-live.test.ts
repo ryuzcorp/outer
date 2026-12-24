@@ -435,6 +435,20 @@ test("words in the panel's Text field are offered to copy when their element is 
   expect(await source()).not.toContain("Panel words");
 }, 180_000);
 
+test("undo leaves what someone else changed since and says so", async () => {
+  await insert("heading", "Tide table");
+  await agentCall(base, "edit", [project, FILE, ">Tide table<", ">Ferry table<"]);
+  await expect.poll(() => source(), { timeout: 30_000 }).toContain(">Ferry table<");
+
+  await pageA.keyboard.press("Control+z");
+
+  await expect
+    .poll(() => pageA.getByRole("status").allTextContents())
+    .toContain("Someone changed this since, so undo left it.");
+  expect(await source()).toContain(">Ferry table<");
+  await expect.poll(() => source(pageB)).toContain(">Ferry table<");
+}, 180_000);
+
 test("neither tab threw", () => {
   expect(problems).toEqual([]);
 });
