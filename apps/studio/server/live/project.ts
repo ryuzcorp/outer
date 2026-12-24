@@ -25,6 +25,7 @@ import {
   encodeUpdate,
   exportStudioJson,
   importManifest,
+  isCode,
   isEmptyDoc,
   parseManifest,
   readFiles,
@@ -51,7 +52,7 @@ import { Schema } from "effect";
  */
 import * as Y from "yjs";
 
-import { beforeUpdate, settle } from "./conflicts.ts";
+import { beforeUpdate, leftOut } from "./conflicts.ts";
 import type { Before } from "./conflicts.ts";
 import {
   MAX_ENCODED_BYTES,
@@ -695,28 +696,21 @@ export class LiveProject {
     }
   }
 
-  /**
-   * Merge the arriving author's change with what others wrote meanwhile. A
-   * change that would leave a file less sound than it was is taken back.
-   */
+  /** Take the arriving update back when two writers' changes cannot both stand. */
   private settleWriters(before: Before, changed: ReadonlySet<string>): Settled {
     const files = this.filesMap();
 
-    const texts = new Map(
-      [...changed].flatMap((path) => {
-        const text = files.get(path);
+    const texts = [...changed].flatMap((path) => {
+      const text = files.get(path);
 
-        return text instanceof Y.Text ? [[path, text] as const] : [];
-      }),
-    );
+      return isCode(path) && text instanceof Y.Text ? [text] : [];
+    });
+
+    if (!leftOut(texts, before)) {
+      return NOTHING_SETTLED;
+    }
 
     const applied = Y.encodeStateVector(this.doc);
-    const { landed, result: whole } = this.observe(() => settle(this.doc, texts, before));
-    const repair = landed ? Y.encodeStateAsUpdate(this.doc, applied) : null;
-
-    if (whole) {
-      return { repair };
-    }
 
     while (this.rebounder.canUndo()) {
       this.rebounder.undo();

@@ -296,7 +296,7 @@ export const onMessage = async (
         }
 
         if (result.note !== undefined) {
-          sender.send({ reason: result.note, type: "error" });
+          sender.send({ left: true, reason: result.note, type: "error" });
         }
       }
 

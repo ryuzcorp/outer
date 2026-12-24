@@ -116,6 +116,8 @@ const ServerShot = Schema.Struct({
 
 /** Why the socket is about to close; the client reconnects and resyncs. */
 const ServerError = Schema.Struct({
+  /** The author's change was applied and taken back: nothing of it is pending. */
+  left: Schema.optional(Schema.Boolean),
   reason: Schema.String,
   type: Schema.Literal("error"),
 });

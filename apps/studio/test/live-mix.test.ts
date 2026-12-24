@@ -668,8 +668,6 @@ test.each(SEEDS)(
   async (seed) => {
     const counts = await run(seed, 600, 2 + (seed % 2));
 
-    expect(counts.get("left out") ?? 0, `changes left out in seed ${seed}`).toBeLessThan(12);
-
     for (const name of ["style", "text", "typing", "insert", "remove", "undo", "redo", "agent"]) {
       expect(counts.get(name) ?? 0, `${name} in seed ${seed}`).toBeGreaterThan(0);
     }

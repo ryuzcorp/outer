@@ -1,11 +1,14 @@
 /**
- * What merging two authors' edits needs to know about code: which spans are
- * single values, what a merge can spoil in a file, and what to cut when both
- * added the same thing. The live room runs this in a worker, so it parses
- * with Babel like the rest of the live code.
+ * What two authors' edits of one file need to know about its code: which spans
+ * are single values, and whether a file is sound. The live room runs this in a
+ * worker, so it parses with Babel like the rest of the live code.
  */
 import { packages } from "@babel/standalone";
-import type { JSXOpeningElement, Node, ObjectExpression } from "@babel/types";
+
+/** Any node Babel parses. */
+type Node = NonNullable<Parameters<typeof packages.types.cloneNode>[0]>;
+
+type ObjectExpression = Extract<Node, { readonly type: "ObjectExpression" }>;
 
 const isNode = (value: unknown): value is Node =>
   value instanceof Object && "type" in value && "start" in value;
@@ -134,99 +137,79 @@ export const valuesIn = (source: string): readonly Value[] | null => {
 
 const keyOf = (source: string, key: Node): string => sliceOf(source, key).replaceAll(/["']/gu, "");
 
-interface Entry {
-  readonly key: string;
-  readonly property: Node;
-  readonly value: Node;
-}
-
-const entriesOf = (source: string, object: ObjectExpression): Entry[] =>
-  object.properties.flatMap((property) =>
-    property.type === "ObjectProperty"
-      ? [{ key: keyOf(source, property.key), property, value: property.value }]
-      : [],
-  );
-
-interface Sheet {
-  readonly name: string;
-  readonly object: ObjectExpression;
-}
-
-interface Outline {
-  readonly imports: Node[];
-  readonly objects: ObjectExpression[];
-  readonly openings: JSXOpeningElement[];
-  /** `styles.title`, as read by name. */
-  readonly members: Set<string>;
-  readonly sheets: Sheet[];
-  readonly texts: string[];
-}
-
-const outlineOf = (source: string, program: Node): Outline => {
-  const outline: Outline = {
-    imports: [],
-    members: new Set(),
-    objects: [],
-    openings: [],
-    sheets: [],
-    texts: [],
-  };
-
-  walkCode(program, (node) => {
-    if (node.type === "ImportDeclaration") {
-      outline.imports.push(node);
-    } else if (node.type === "ObjectExpression") {
-      outline.objects.push(node);
-    } else if (node.type === "JSXOpeningElement") {
-      outline.openings.push(node);
-    } else if (node.type === "JSXText") {
-      outline.texts.push(sliceOf(source, node).trim());
-    } else if (node.type === "MemberExpression" && !node.computed) {
-      outline.members.add(sliceOf(source, node));
-    } else if (node.type === "VariableDeclarator" && node.init?.type === "CallExpression") {
-      const [object] = node.init.arguments;
-      const create = sliceOf(source, node.init.callee) === "stylex.create";
-
-      if (create && node.id.type === "Identifier" && object?.type === "ObjectExpression") {
-        outline.sheets.push({ name: node.id.name, object });
-      }
-    }
-  });
-
-  return outline;
-};
-
+/** A pseudo-class, at-rule or `default`: what an object in a style is keyed by. */
 const CONDITION = /^(?:default$|[:@[])/u;
 
-/** One entry that got another written into it. */
-const nestedIn = (source: string, entry: ObjectExpression): string[] =>
-  entriesOf(source, entry).flatMap(({ key, value }) => {
-    if (value.type !== "ObjectExpression" || CONDITION.test(key)) {
-      return [];
+const keysOf = (source: string, node: Node): string[] =>
+  node.type === "ObjectExpression"
+    ? node.properties.flatMap((property) =>
+        property.type === "ObjectProperty" ? [keyOf(source, property.key)] : [],
+      )
+    : [];
+
+/** What a file has twice where it may have it once: keys, imports, spreads. */
+const repeatedIn = (source: string, node: Node): string[] => {
+  let names: string[] = keysOf(source, node);
+
+  if (node.type === "Program") {
+    names = node.body.flatMap((statement) =>
+      statement.type === "ImportDeclaration" ? [sliceOf(source, statement)] : [],
+    );
+  } else if (node.type === "JSXOpeningElement") {
+    names = node.attributes.flatMap((attribute) =>
+      attribute.type === "JSXSpreadAttribute" && attribute.argument.type === "CallExpression"
+        ? [`{...${sliceOf(source, attribute.argument.callee)}()}`]
+        : [],
+    );
+  }
+
+  return names.filter((name, at) => names.indexOf(name) !== at).map((name) => `twice ${name}`);
+};
+
+/** Whether another style got written into this one. */
+const nested = (source: string, style: Node): boolean =>
+  style.type === "ObjectExpression" &&
+  style.properties.some(
+    (property) =>
+      property.type === "ObjectProperty" &&
+      !CONDITION.test(keyOf(source, property.key)) &&
+      keysOf(source, property.value).some((key) => !CONDITION.test(key)),
+  );
+
+interface SheetReading {
+  readonly styles: string[];
+  readonly loose: string[];
+}
+
+/** The styles of a `stylex.create` sheet, and what is in the wrong place. */
+const readSheet = (source: string, name: string, sheet: ObjectExpression): SheetReading => {
+  const styles: string[] = [];
+  const loose: string[] = [];
+
+  for (const property of sheet.properties) {
+    if (property.type !== "ObjectProperty") {
+      continue;
     }
 
-    // An object under a style property holds only conditions.
-    return entriesOf(source, value).every((inner) => CONDITION.test(inner.key))
-      ? []
-      : [`nested ${key}`];
-  });
+    styles.push(`${name}.${keyOf(source, property.key)}`);
 
-/** A value outside every style, or styles inside one another. */
-const sheetFaults = (source: string, sheet: ObjectExpression): string[] =>
-  entriesOf(source, sheet).flatMap(({ property, value }) => {
-    if (value.type === "ArrowFunctionExpression") {
-      return [];
+    if (
+      property.value.type !== "ObjectExpression" &&
+      property.value.type !== "ArrowFunctionExpression"
+    ) {
+      loose.push(`loose ${sliceOf(source, property)}`);
+    } else if (nested(source, property.value)) {
+      loose.push(`nested ${sliceOf(source, property.key)}`);
     }
+  }
 
-    return value.type === "ObjectExpression"
-      ? nestedIn(source, value)
-      : [`loose ${sliceOf(source, property)}`];
-  });
+  return { loose, styles };
+};
 
 /**
- * What a merge can spoil in a file: it does not parse, a style sheet holds a
- * value outside every style, an element names a style that is not there, or
- * a quoted text lost its braces and would show its quotes.
+ * Why a file is unsound: it does not parse, repeats a key, import or spread,
+ * holds a value outside every style or a style inside another, or names a style
+ * that is not there.
  */
 export const faultsIn = (source: string): readonly string[] => {
   const program = parseCode(source);
@@ -235,153 +218,39 @@ export const faultsIn = (source: string): readonly string[] => {
     return ["syntax"];
   }
 
-  const { members, sheets, texts } = outlineOf(source, program);
-  const found = texts.filter((text) => /^".*"$/u.test(text)).map((text) => `quoted ${text}`);
+  const faults: string[] = [];
+  const sheets = new Set<string>();
+  const styles = new Set<string>();
+  const named: string[] = [];
 
-  for (const { name, object } of sheets) {
-    const keys = new Set(entriesOf(source, object).map(({ key }) => key));
-    found.push(...sheetFaults(source, object));
+  walkCode(program, (node) => {
+    faults.push(...repeatedIn(source, node));
 
-    for (const member of members) {
-      if (member.startsWith(`${name}.`) && !keys.has(member.slice(name.length + 1))) {
-        found.push(`missing ${member}`);
+    if (node.type === "MemberExpression" && !node.computed) {
+      named.push(sliceOf(source, node));
+    } else if (node.type === "VariableDeclarator" && node.init?.type === "CallExpression") {
+      const [sheet] = node.init.arguments;
+      const create = sliceOf(source, node.init.callee) === "stylex.create";
+
+      if (create && node.id.type === "Identifier" && sheet?.type === "ObjectExpression") {
+        const read = readSheet(source, node.id.name, sheet);
+        sheets.add(node.id.name);
+        faults.push(...read.loose);
+
+        for (const style of read.styles) {
+          styles.add(style);
+        }
       }
     }
-  }
-
-  return found;
-};
-
-interface Cut {
-  readonly start: number;
-  readonly end: number;
-  readonly insert: string;
-}
-
-/** How willingly a part of the file gives way; `fresh` text was just written. */
-export interface Standing {
-  readonly rank: (part: Span) => number;
-  readonly fresh: (part: Span) => boolean;
-}
-
-/** A property or import with the comma and line it has to itself. */
-const wholeLine = (source: string, node: Node): Cut => {
-  const { end, start } = spanOf(node);
-  const after = /^,?[ \t]*\r?\n?/u.exec(source.slice(end))?.[0].length ?? 0;
-  const line = source.lastIndexOf("\n", start - 1) + 1;
-
-  return source.slice(line, start).trim() === ""
-    ? { end: end + after, insert: "", start: line }
-    : { end: end + after, insert: "", start };
-};
-
-/** Cut the higher ranked of two nodes with the same key. */
-const repeated = (
-  source: string,
-  nodes: readonly (readonly [string, Node])[],
-  { rank }: Standing,
-): Cut[] => {
-  const seen = new Map<string, Node>();
-  const cuts: Cut[] = [];
-
-  for (const [key, node] of nodes) {
-    const first = seen.get(key);
-
-    if (!first) {
-      seen.set(key, node);
-      continue;
-    }
-
-    const other = rank(spanOf(node)) >= rank(spanOf(first)) ? node : first;
-
-    if (rank(spanOf(other)) > 0) {
-      cuts.push(wholeLine(source, other));
-      seen.set(key, other === node ? first : node);
-    }
-  }
-
-  return cuts;
-};
-
-/** Two `{...stylex.attrs()}` on one element, joined into the first. */
-const joinedSpreads = (
-  source: string,
-  { attributes }: JSXOpeningElement,
-  { rank }: Standing,
-): Cut[] => {
-  const spreads = attributes.flatMap((attribute) =>
-    attribute.type === "JSXSpreadAttribute" && attribute.argument.type === "CallExpression"
-      ? [{ attribute, call: attribute.argument }]
-      : [],
-  );
-
-  const [first, ...rest] = spreads;
-
-  if (!first || spreads.every(({ attribute }) => rank(spanOf(attribute)) === 0)) {
-    return [];
-  }
-
-  const callee = sliceOf(source, first.call.callee);
-  const same = rest.filter(({ call }) => sliceOf(source, call.callee) === callee);
-
-  if (same.length === 0) {
-    return [];
-  }
-
-  // Right before the closing parenthesis of the first call.
-  const end = spanOf(first.call).end - 1;
-
-  const added = same.flatMap(({ call }) =>
-    call.arguments.map((argument) => `, ${sliceOf(source, argument)}`),
-  );
-
-  const removed = same.map(({ attribute }) => {
-    const span = spanOf(attribute);
-
-    return { end: span.end, insert: "", start: source.slice(0, span.start).trimEnd().length };
   });
 
-  return [{ end, insert: added.join(""), start: end }, ...removed];
-};
+  for (const member of named) {
+    const [sheet = ""] = member.split(".");
 
-/**
- * Both authors added the same thing at once: a property, an import or a style
- * spread. Also a new property whose style the other removed meanwhile. The
- * cuts that put one file right, last first.
- */
-export const leftoversIn = (source: string, standing: Standing): readonly Cut[] => {
-  const program = parseCode(source);
-
-  if (program === null) {
-    return [];
-  }
-
-  const { imports, objects, openings, sheets } = outlineOf(source, program);
-  const styles = new Set(sheets.map(({ object }) => object));
-
-  const cuts = repeated(
-    source,
-    imports.map((node) => [sliceOf(source, node), node] as const),
-    standing,
-  );
-
-  cuts.push(...openings.flatMap((opening) => joinedSpreads(source, opening, standing)));
-
-  for (const object of objects) {
-    const keyed: (readonly [string, Node])[] = [];
-
-    for (const { key, property, value } of entriesOf(source, object)) {
-      const style = value.type === "ObjectExpression" || value.type === "ArrowFunctionExpression";
-
-      if (styles.has(object) && !style && standing.fresh(spanOf(property))) {
-        cuts.push(wholeLine(source, property));
-      } else {
-        keyed.push([key, property]);
-      }
+    if (sheets.has(sheet) && !styles.has(member)) {
+      faults.push(`missing ${member}`);
     }
-
-    cuts.push(...repeated(source, keyed, standing));
   }
 
-  return cuts.toSorted((a, b) => b.start - a.start);
+  return faults;
 };

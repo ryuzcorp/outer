@@ -2080,7 +2080,7 @@ test("two tabs adding an artboard of the same kind at once keep both", async () 
   }
 }, 30_000);
 
-test("concurrent edits to the same value converge to the later writer's whole value while disjoint text edits merge", async () => {
+test("the second change of a value is left out and its author told, while disjoint text edits merge", async () => {
   const base = `import * as stylex from "@stylexjs/stylex";
 
 const styles = stylex.create({
@@ -2114,8 +2114,23 @@ export default () => (
       text: base,
     });
 
-    const tabA = new StudioClient("ws://sim", "c0", {}, { heartbeatMs: 0, retryDelay: () => 0 });
-    const tabB = new StudioClient("ws://sim", "c1", {}, { heartbeatMs: 0, retryDelay: () => 0 });
+    const notesA: string[] = [];
+    const notesB: string[] = [];
+
+    const tabA = new StudioClient(
+      "ws://sim",
+      "c0",
+      { onError: (reason) => notesA.push(reason) },
+      { heartbeatMs: 0, retryDelay: () => 0 },
+    );
+
+    const tabB = new StudioClient(
+      "ws://sim",
+      "c1",
+      { onError: (reason) => notesB.push(reason) },
+      { heartbeatMs: 0, retryDelay: () => 0 },
+    );
+
     tabA.connect();
     tabB.connect();
 
@@ -2140,6 +2155,21 @@ export default () => (
 
     await settle();
 
+    const note = "Someone changed this at the same moment, so your change was left out.";
+
+    /** Both tabs hold one compiling file, and only B was told its change was left out. */
+    const agreed = (leftOut: number): string => {
+      const source = tabA.view.get("pages/a.tsx") ?? "";
+      expect(tabB.view.get("pages/a.tsx")).toBe(source);
+      expect(notesA).toEqual([]);
+      expect(notesB).toEqual(Array.from({ length: leftOut }, () => note));
+      expect(() =>
+        compileEntries(new Map([["pages/a.tsx", source]]), ["pages/a.tsx"]),
+      ).not.toThrow();
+
+      return source;
+    };
+
     // 1. Concurrent opacity edits: 0.5 -> 0.7 (A) and 0.5 -> 0.9 (B, arrives second).
     const before1 = tabA.view.get("pages/a.tsx") ?? "";
     const editA1 = setStyles(before1, before1.indexOf("<h1"), { opacity: 0.7 }).source;
@@ -2147,26 +2177,16 @@ export default () => (
     void tabA.submitEdits(diffToEdits("pages/a.tsx", before1, editA1));
     void tabB.submitEdits(diffToEdits("pages/a.tsx", before1, editB1));
     await settle();
+    expect(agreed(1)).toBe(editA1);
 
-    const after1 = tabA.view.get("pages/a.tsx") ?? "";
-    expect(tabB.view.get("pages/a.tsx")).toBe(after1);
-    expect(after1).toContain("opacity: 0.9");
-    expect(after1).not.toContain("0.79");
-    expect(after1).not.toContain("0.97");
-    expect(() => compileEntries(new Map([["pages/a.tsx", after1]]), ["pages/a.tsx"])).not.toThrow();
-
-    // 2. Concurrent opacity with different prefix: 0.9 -> 1 (A) and 0.9 -> 0.4 (B, arrives second).
+    // 2. Concurrent opacity with different prefix: 0.7 -> 1 (A) and 0.7 -> 0.4 (B, arrives second).
     const before2 = tabA.view.get("pages/a.tsx") ?? "";
     const editA2 = setStyles(before2, before2.indexOf("<h1"), { opacity: 1 }).source;
     const editB2 = setStyles(before2, before2.indexOf("<h1"), { opacity: 0.4 }).source;
     void tabA.submitEdits(diffToEdits("pages/a.tsx", before2, editA2));
     void tabB.submitEdits(diffToEdits("pages/a.tsx", before2, editB2));
     await settle();
-
-    const after2 = tabA.view.get("pages/a.tsx") ?? "";
-    expect(tabB.view.get("pages/a.tsx")).toBe(after2);
-    expect(after2).toContain("opacity: 0.4");
-    expect(() => compileEntries(new Map([["pages/a.tsx", after2]]), ["pages/a.tsx"])).not.toThrow();
+    expect(agreed(2)).toBe(editA2);
 
     // 3. Concurrent text edits to the same heading: A -> "Winter sale ends Friday", B -> "Autumn sale starts today".
     const before3 = tabA.view.get("pages/a.tsx") ?? "";
@@ -2193,10 +2213,7 @@ export default () => (
     );
     await settle();
 
-    const after3 = tabA.view.get("pages/a.tsx") ?? "";
-    expect(tabB.view.get("pages/a.tsx")).toBe(after3);
-    expect(after3).toContain(">Autumn sale starts today<");
-    expect(() => compileEntries(new Map([["pages/a.tsx", after3]]), ["pages/a.tsx"])).not.toThrow();
+    expect(agreed(3)).toContain(">Winter sale ends Friday<");
 
     // 4. Person and agent change the same value concurrently: agent lands 0.8 first, person's 0.2 arrives second.
     const before4 = tabA.view.get("pages/a.tsx") ?? "";
@@ -2205,15 +2222,11 @@ export default () => (
       file: "pages/a.tsx",
       key: "agent-race",
       next: "opacity: 0.8",
-      old: "opacity: 0.4",
+      old: "opacity: 1",
     });
-    void tabA.submitEdits(diffToEdits("pages/a.tsx", before4, personEdit));
+    void tabB.submitEdits(diffToEdits("pages/a.tsx", before4, personEdit));
     await settle();
-
-    const after4 = tabA.view.get("pages/a.tsx") ?? "";
-    expect(tabB.view.get("pages/a.tsx")).toBe(after4);
-    expect(after4).toContain("opacity: 0.2");
-    expect(() => compileEntries(new Map([["pages/a.tsx", after4]]), ["pages/a.tsx"])).not.toThrow();
+    expect(agreed(4)).toContain("opacity: 0.8");
 
     // 5. Concurrent addition of the SAME new property on styles.box: A adds padding: 12, B adds padding: 24.
     const before5 = tabA.view.get("pages/a.tsx") ?? "";
@@ -2223,11 +2236,9 @@ export default () => (
     void tabB.submitEdits(diffToEdits("pages/a.tsx", before5, editB5));
     await settle();
 
-    const after5 = tabA.view.get("pages/a.tsx") ?? "";
-    expect(tabB.view.get("pages/a.tsx")).toBe(after5);
+    const after5 = agreed(5);
     expect(after5.match(/\bpadding:/gu)?.length).toBe(1);
-    expect(after5).toContain("padding: 24");
-    expect(() => compileEntries(new Map([["pages/a.tsx", after5]]), ["pages/a.tsx"])).not.toThrow();
+    expect(after5).toContain("padding: 12");
 
     // 6. Both type into one <p>: insertions at different places keep both.
     const before6 = tabA.view.get("pages/a.tsx") ?? "";
@@ -2236,9 +2247,7 @@ export default () => (
     void tabB.submitEdits([{ end: pAt + 11, file: "pages/a.tsx", insert: "!", start: pAt + 11 }]);
     await settle();
 
-    const after6 = tabA.view.get("pages/a.tsx") ?? "";
-    expect(tabB.view.get("pages/a.tsx")).toBe(after6);
-    expect(after6).toContain("<p>Oh, Hello world!</p>");
+    expect(agreed(5)).toContain("<p>Oh, Hello world!</p>");
 
     tabA.close();
     tabB.close();

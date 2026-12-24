@@ -140,9 +140,31 @@ interface Outgoing {
   readonly since: Uint8Array | null;
   /** An undo or redo puts earlier text back rather than writing new text. */
   restores: boolean;
-  /** Set once sent: the room echoes exactly this. */
+  /** The one text it changed, if it changed nothing else. */
+  readonly text: Y.Text | null;
+  /** The undo step it is part of; null for an undo or redo. */
+  readonly step: object | null;
+  /** Once sent: the room echoes exactly this. */
   coded: string | null;
+  /** On its way; an entry that is not goes with the next flush. */
+  sent: boolean;
+  /** Waited for a connection: goes at a pace the room accepts. */
+  held: boolean;
 }
+
+/** Changes waiting for the room are kept apart up to this many. */
+const MAX_OUTBOX = 500;
+
+/** Held changes leave under the room's rate, leaving room for live ones. */
+const HELD_PER_SECOND = 20;
+const HELD_BURST = 40;
+
+/** Make one change of two: the room then judges them together. */
+const join = (first: Outgoing, next: Outgoing): void => {
+  first.update = Y.mergeUpdates([first.update, next.update]);
+  first.restores ||= next.restores;
+  first.held ||= next.held;
+};
 
 /** True when two state vectors name the same structs. */
 const vectorsEqual = (left: Uint8Array, right: Uint8Array): boolean =>
@@ -168,6 +190,10 @@ export class StudioClient {
    * the network swallowed is not lost, deletions included.
    */
   private outbox: Outgoing[] = [];
+  /** Held changes allowed out right now, and when that was last counted. */
+  private allowance = HELD_BURST;
+  private countedAt = Date.now();
+  private paceTimer: ReturnType<typeof setTimeout> | undefined;
   /** True while applying the echo of our own send: not a remote change. */
   private echoing = false;
   /** True once a socket has opened: a later 4001 ended a live session. */
@@ -216,7 +242,15 @@ export class StudioClient {
       // Agent changes applied here stand for the room's; nothing to send.
       if (transaction.local && origin !== AGENT_ORIGIN) {
         const restores = origin === this.localUndo || origin === this.agentUndo;
-        this.queue(update, Y.encodeStateVector(transaction.beforeState), restores);
+        const [only, ...others] = transaction.changed.keys();
+
+        this.queue({
+          restores,
+          since: Y.encodeStateVector(transaction.beforeState),
+          step: restores ? null : (this.localUndo.undoStack.at(-1) ?? null),
+          text: others.length === 0 && only instanceof Y.Text ? only : null,
+          update,
+        });
       }
 
       this.afterUpdate(update, origin);
@@ -236,7 +270,7 @@ export class StudioClient {
 
   /** Updates made offline and not yet synced. */
   get pendingCount(): number {
-    return this.outbox.some(({ coded }) => coded === null) ? 1 : 0;
+    return this.outbox.some(({ sent }) => !sent) ? 1 : 0;
   }
 
   /** The current files, for rendering. */
@@ -310,6 +344,7 @@ export class StudioClient {
   close(): void {
     this.wanted = false;
     clearTimeout(this.heartbeatTimer);
+    clearTimeout(this.paceTimer);
     this.heartbeatTimer = undefined;
     this.socket?.close();
     this.socket = null;
@@ -343,7 +378,17 @@ export class StudioClient {
       return false;
     }
 
-    this.outbox.push({ coded: null, restores: true, since: null, update });
+    // Stashed before the sign-in: nothing says what its author had seen.
+    this.outbox.push({
+      coded: null,
+      held: false,
+      restores: true,
+      sent: false,
+      since: null,
+      step: null,
+      text: null,
+      update,
+    });
     this.flush();
 
     return true;
@@ -584,7 +629,10 @@ export class StudioClient {
   }
 
   private revert(manager: Y.UndoManager, direction: "redo" | "undo", own: number | null): boolean {
+    const from = this.outbox.length;
     const result = takeBack(manager, direction, own);
+    // An undo that had to be put back goes as one change, never half.
+    this.joinFrom(from);
     this.lastUndoNote =
       result === "left" ? `Someone changed this since, so ${direction} left it.` : null;
     this.flush();
@@ -611,6 +659,7 @@ export class StudioClient {
   private step(change: () => string | null): string | null {
     let problem: string | null = null;
     const before = Y.encodeStateVector(this.doc);
+    const from = this.outbox.length;
     this.localUndo.stopCapturing();
 
     this.doc.transact(() => {
@@ -622,6 +671,7 @@ export class StudioClient {
       this.flush();
     } else if (!vectorsEqual(before, Y.encodeStateVector(this.doc))) {
       this.localUndo.undo();
+      this.joinFrom(from);
     }
 
     return problem;
@@ -686,7 +736,6 @@ export class StudioClient {
       this.send({ sv: this.codedVector(), type: "sync.sv" });
       this.sendPresence();
       this.resend();
-      this.flush();
       this.beat();
       this.setStatus("open");
     });
@@ -812,7 +861,11 @@ export class StudioClient {
       case "error": {
         // The server refused an update and sent its state alongside:
         // merge it, keep our text, and tell the editor why.
-        this.outbox = this.outbox.filter(({ coded }) => coded === null);
+        // A change left out is already settled. Otherwise the room refused
+        // one, and what went with it builds on it.
+        if (!message.left) {
+          this.outbox = this.outbox.filter(({ sent }) => !sent);
+        }
 
         try {
           this.events.onError?.(message.reason);
@@ -1025,45 +1078,115 @@ export class StudioClient {
     );
   }
 
-  private queue(update: Uint8Array, since: Uint8Array, restores: boolean): void {
+  private queue(change: Pick<Outgoing, "restores" | "since" | "step" | "text" | "update">): void {
+    const offline = this.socket?.readyState !== WebSocket.OPEN;
+    const next: Outgoing = { ...change, coded: null, held: offline, sent: false };
     const last = this.outbox.at(-1);
 
-    // Offline typing gathers into one change instead of one per keystroke.
-    if (last?.coded === null && this.socket?.readyState !== WebSocket.OPEN) {
-      last.update = Y.mergeUpdates([last.update, update]);
-      last.restores ||= restores;
-    } else {
-      this.outbox.push({ coded: null, restores, since, update });
+    // Offline typing into one text gathers per undo step, not per keystroke.
+    if (
+      offline &&
+      last?.coded === null &&
+      next.text !== null &&
+      next.step !== null &&
+      last.text === next.text &&
+      last.step === next.step
+    ) {
+      join(last, next);
+
+      return;
+    }
+
+    this.outbox.push(next);
+
+    if (this.outbox.length > MAX_OUTBOX) {
+      this.joinOldest();
     }
   }
 
-  /** Send what has not gone yet, as one change per author step. */
+  /** Gather what was queued from `from` on into one change. */
+  private joinFrom(from: number): void {
+    const [first, ...rest] = this.outbox.splice(from);
+
+    if (first) {
+      for (const next of rest) {
+        join(first, next);
+      }
+
+      this.outbox.push(first);
+    }
+  }
+
+  /** Make room: join the oldest unsent neighbors that change the same text. */
+  private joinOldest(): void {
+    const at = this.outbox.findIndex((entry, index) => {
+      const next = this.outbox[index + 1];
+
+      return entry.coded === null && next?.coded === null && next.text === entry.text;
+    });
+
+    const first = this.outbox[at];
+    const next = this.outbox[at + 1];
+
+    if (first && next) {
+      join(first, next);
+      this.outbox.splice(at + 1, 1);
+    }
+  }
+
+  /** Send what is not on its way, oldest first, each as a change of its own. */
   private flush(): void {
-    if (this.socket === null || this.socket.readyState !== WebSocket.OPEN) {
-      return;
+    clearTimeout(this.paceTimer);
+
+    for (const entry of this.outbox) {
+      if (this.socket?.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      if (entry.sent) {
+        continue;
+      }
+
+      const wait = entry.held ? this.takeAllowance() : 0;
+
+      if (wait > 0) {
+        this.paceTimer = setTimeout(() => this.flush(), wait);
+
+        return;
+      }
+
+      entry.coded ??= encodeUpdate(entry.update);
+      entry.sent = true;
+      this.sendChange(entry);
     }
-
-    const fresh = this.outbox.filter(({ coded }) => coded === null);
-    const [first] = fresh;
-
-    if (first === undefined) {
-      return;
-    }
-
-    // An undo that had to be put back goes as one change, never half.
-    first.update = Y.mergeUpdates(fresh.map(({ update }) => update));
-    first.restores = fresh.some(({ restores }) => restores);
-    this.outbox = this.outbox.filter((entry) => entry === first || entry.coded !== null);
-    first.coded = encodeUpdate(first.update);
-    this.sendChange(first);
   }
 
+  /** Zero when one more held change may go now, else how long to wait. */
+  private takeAllowance(): number {
+    const now = Date.now();
+    const gained = ((now - this.countedAt) / 1000) * HELD_PER_SECOND;
+    this.allowance = Math.min(HELD_BURST, this.allowance + gained);
+    this.countedAt = now;
+
+    if (this.allowance < 1) {
+      return Math.ceil(((1 - this.allowance) * 1000) / HELD_PER_SECOND);
+    }
+
+    this.allowance -= 1;
+
+    return 0;
+  }
+
+  /** Send again what was never confirmed. */
   private resend(): void {
     for (const entry of this.outbox) {
-      if (entry.coded !== null) {
-        this.sendChange(entry);
+      if (entry.sent) {
+        entry.sent = false;
+        entry.held = true;
       }
     }
+
+    this.flush();
   }
 
   private sendChange({ coded, restores, since }: Outgoing): void {
