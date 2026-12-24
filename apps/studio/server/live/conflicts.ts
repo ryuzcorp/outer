@@ -3,6 +3,9 @@
  * everything in the files it touches is left out whole when it removes or
  * writes into something already removed, or when it would leave a sound file
  * unsound. Otherwise Yjs merges it as it stands.
+ *
+ * An undo or redo writes where text was removed on purpose, so for one of
+ * those the test is whether someone else has already put the same text back.
  */
 import { FILES_MAP, faultsIn, isCode } from "areia/live";
 import * as Y from "yjs";
@@ -56,6 +59,51 @@ const deletesGone = (doc: Y.Doc, removed: ReturnType<typeof Y.createDeleteSet>):
     }),
   );
 
+/**
+ * Whether `copy`, text an undo or redo puts back, already stands put back by
+ * someone the author had not seen. A copy is written in front of the removed
+ * text it restores, which is its right origin.
+ */
+const alreadyBack = (
+  doc: Y.Doc,
+  { content, rightOrigin }: Y.Item,
+  since: ReadonlyMap<number, number>,
+): boolean => {
+  if (rightOrigin === null || !(content instanceof Y.ContentString)) {
+    return false;
+  }
+
+  const { client, clock } = rightOrigin;
+  const end = clock + content.str.length;
+  const last = structAt(doc, Y.createID(client, end - 1));
+
+  // Back from the end of the removed text, across what the author cannot see.
+  for (let item = last instanceof Y.Item ? last : null; item !== null; item = item.left) {
+    const unseen = item.id.clock >= (since.get(item.id.client) ?? 0);
+
+    if (!item.deleted && !unseen) {
+      return false;
+    }
+
+    const { rightOrigin: origin } = item;
+
+    if (!item.deleted && origin?.client === client && item.content instanceof Y.ContentString) {
+      const from = Math.max(clock, origin.clock);
+      const to = Math.min(end, origin.clock + item.length);
+
+      if (
+        from < to &&
+        content.str.slice(from - clock, to - clock) ===
+          item.content.str.slice(from - origin.clock, to - origin.clock)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+};
+
 /** Null when the author had seen all there is. */
 export const beforeUpdate = (
   doc: Y.Doc,
@@ -69,13 +117,15 @@ export const beforeUpdate = (
   // a removed one means they missed the removal. An undo puts text back there.
   const overlaps =
     deletesGone(doc, ds) ||
-    (!restores &&
-      structs.some(
-        (struct) =>
-          struct instanceof Y.Item &&
-          struct.rightOrigin !== null &&
-          isGone(structAt(doc, struct.rightOrigin)),
-      ));
+    structs.some((struct) => {
+      if (!(struct instanceof Y.Item)) {
+        return false;
+      }
+
+      return restores
+        ? alreadyBack(doc, struct, since)
+        : struct.rightOrigin !== null && isGone(structAt(doc, struct.rightOrigin));
+    });
 
   const unseen = [...state].some(([client, clock]) => (since.get(client) ?? 0) < clock);
 
