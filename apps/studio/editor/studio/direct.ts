@@ -15,7 +15,7 @@ import { writeCard } from "./cards.ts";
 import type { CardStore } from "./cards.ts";
 import type { Commands } from "./commands.ts";
 import type { FrameHost } from "./frames.ts";
-import { locateLayer, pixels, styleValues } from "./model.ts";
+import { locateLayer, pixels, sizeStyles, styleValues } from "./model.ts";
 import type { SourceModel } from "./model.ts";
 import type { Studio } from "./store.ts";
 
@@ -379,30 +379,11 @@ export const createDirect = (context: DirectContext): Direct => {
 
           const element = context.element();
 
-          const values = element
-            ? styleValues(
-                String(studio.state().files.get(element.file) ?? ""),
-                element.source.styles,
-              )
-            : null;
-
-          const minWidth = values ? pixels(values.get("minWidth")) : null;
-          const minHeight = values ? pixels(values.get("minHeight")) : null;
-
-          context.commands().styles({
-            ...size,
-            // Measured boxes are border-boxes; without this, padding and border
-            // grow the element on every resize.
-            ...(values?.get("boxSizing")?.locked === undefined
-              ? { boxSizing: "border-box" }
-              : null),
-            ...(size.width !== undefined && minWidth !== null && size.width < minWidth
-              ? { minWidth: null }
-              : null),
-            ...(size.height !== undefined && minHeight !== null && size.height < minHeight
-              ? { minHeight: null }
-              : null),
-          });
+          if (element) {
+            const code = String(studio.state().files.get(element.file) ?? "");
+            const values = styleValues(code, element.source.styles);
+            context.commands().styles(sizeStyles(values, element.source.tag, size));
+          }
         },
       );
     },

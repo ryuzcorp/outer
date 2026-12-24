@@ -141,6 +141,7 @@ export const Inspector = (props: InspectorProps) => {
           key={`${file}:${String(source.start)}`}
           layout={props.layout}
           onChange={props.onStyles}
+          tag={source.tag}
           values={values}
         />
       )}
