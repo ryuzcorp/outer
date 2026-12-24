@@ -216,6 +216,8 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
       ["backgroundColor", '"#f1f5f9"'],
       ["borderRadius", "12"],
       ["minHeight", "120"],
+      // Empty, it has no width of its own to keep beside others in a row.
+      ["minWidth", "120"],
       ["padding", "24"],
     ],
     tag: "div",
@@ -258,6 +260,8 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
       ["flexDirection", '"column"'],
       ["gap", "16"],
       ["minHeight", "160"],
+      // Empty, it has no width of its own to keep beside others in a row.
+      ["minWidth", "120"],
       ["padding", "24"],
     ],
     tag: "div",
@@ -305,6 +309,8 @@ const KINDS: Readonly<Record<ElementKind, Kind>> = {
       ["flexDirection", '"row"'],
       ["gap", "16"],
       ["minHeight", "96"],
+      // Empty, it has no width of its own to keep beside others in a row.
+      ["minWidth", "120"],
       ["padding", "24"],
     ],
     tag: "div",
