@@ -34,7 +34,7 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderWidth: 1,
     // Above the zoom buttons where the canvas is too narrow for both.
-    bottom: { default: 12, "@media (max-width: 1200px)": 56 },
+    bottom: { default: 12, "@media (max-width: 1280px)": 56 },
     boxShadow: shadows.md,
     display: "flex",
     gap: 2,

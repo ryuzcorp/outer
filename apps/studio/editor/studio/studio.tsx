@@ -56,6 +56,7 @@ import { swallowRejection } from "./frames.ts";
 import { CELL } from "./grid.ts";
 import { locateLayer, SourceModel } from "./model.ts";
 import { RightPanel } from "./panel.tsx";
+import { useScreen } from "./screen.ts";
 import { ShortcutHelp, onShortcut, releaseTimeline } from "./shortcuts.tsx";
 import { ArtboardShotError } from "./shot-error.ts";
 import { StageChrome } from "./stage-chrome.tsx";
@@ -163,25 +164,6 @@ const syncGuests = (presence: readonly PresenceView[], cards: CardStore): void =
   }
 };
 
-/** The layers list stays closed once someone closed it. */
-const LAYERS_KEY = "studio.layers";
-
-const initialLayers = (): boolean => {
-  try {
-    return window.localStorage.getItem(LAYERS_KEY) !== "closed";
-  } catch {
-    return true;
-  }
-};
-
-const storeLayers = (open: boolean): void => {
-  try {
-    window.localStorage.setItem(LAYERS_KEY, open ? "open" : "closed");
-  } catch {
-    // A private window forgets the choice; the atom still holds it.
-  }
-};
-
 /** The selected artboard's tree, and whether the selection holds others. */
 const layerView = (
   model: SourceModel,
@@ -233,10 +215,8 @@ const styles = stylex.create({
     color: colors.mutedForeground,
     flexShrink: 0,
     fontSize: 13,
-    overflow: "hidden",
+    margin: 0,
     padding: "6px 12px",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
   },
   // The whole app paints below the pool's picture frames (positioned above
   // at 1% opacity for full-rate compositor paints): opaque everywhere, in
@@ -434,12 +414,10 @@ export const Studio = () => {
   const recent = atom<readonly string[]>([]);
   const editing = atom<ReadonlySet<string>>(new Set());
 
-  const viewOnly = atom(
-    window.matchMedia("(max-width: 700px), (pointer: coarse) and (max-width: 1100px)").matches,
-  );
+  const screen = useScreen();
+  const { viewOnly } = screen;
 
   const dark = atom(initialDark());
-  const layersOpen = atom(initialLayers());
 
   followTheme(dark);
 
@@ -1954,16 +1932,6 @@ export const Studio = () => {
 
     window.addEventListener("pointerdown", releaseTimeline, { capture: true, signal });
 
-    const media = window.matchMedia(
-      "(max-width: 700px), (pointer: coarse) and (max-width: 1100px)",
-    );
-
-    const onMedia = (): void => {
-      viewOnly.set(media.matches);
-    };
-
-    media.addEventListener("change", onMedia);
-
     // Pictures are shot for one pixel ratio: moving the window across
     // monitors with different ratios leaves them soft until something
     // repumps. The query re-arms itself, since a second hop may not flip
@@ -2038,7 +2006,6 @@ export const Studio = () => {
     };
 
     signal.addEventListener("abort", () => {
-      media.removeEventListener("change", onMedia);
       dpr.removeEventListener("change", onDpr);
       playback.pause();
       box().shotWorker?.terminate();
@@ -2099,10 +2066,7 @@ export const Studio = () => {
     commands,
   );
 
-  const toggleLayers = (open: boolean): void => {
-    layersOpen.set(open);
-    storeLayers(open);
-  };
+  const panels = screen.panels();
 
   return (
     <main {...stylex.attrs(styles.root)} data-studio="">
@@ -2192,20 +2156,18 @@ export const Studio = () => {
           </TooltipContent>
         </Tooltip>
       </header>
-      {backed ? (
-        <p {...stylex.attrs(styles.notice)} title={noteText}>
-          {noteText}
-        </p>
-      ) : null}
-      <div {...stylex.attrs(styles.main)}>
-        {!backed && layersOpen() ? (
+      {backed ? <p {...stylex.attrs(styles.notice)}>{noteText}</p> : null}
+      {/* Keys keep the canvas and its frames in place when a neighbor comes
+          or goes: a node moved into a new parent reloads every frame in it. */}
+      <div {...stylex.attrs(styles.main)} key="main">
+        {panels.layers ? (
           <Layers
             key="layers"
             artboards={state.manifest.artboards}
             code={code}
             element={own}
             layers={tree}
-            onClose={() => toggleLayers(false)}
+            onClose={() => screen.openLayers(false)}
             onHold={(start) => hold(file, start)}
             onHover={(start) => direct().hover(start)}
             onMove={(start, to, place) => commands().move(start, to, place)}
@@ -2229,7 +2191,7 @@ export const Studio = () => {
             selected={selectedId()}
           />
         ) : null}
-        <div {...stylex.attrs(styles.column)} style={{ flexGrow: 1 }}>
+        <div {...stylex.attrs(styles.column)} key="column" style={{ flexGrow: 1 }}>
           <div {...stylex.attrs(styles.stage)} key="stage">
             <InfiniteCanvas
               key="canvas"
@@ -2247,10 +2209,10 @@ export const Studio = () => {
             {backed ? null : (
               <StageChrome
                 disabled={selected === null}
-                layersOpen={layersOpen()}
+                layersOpen={panels.layers}
                 onArtboard={(kind) => commands().artboard.add(kind)}
                 onInsert={(kind) => commands().insert(kind)}
-                onShowLayers={() => toggleLayers(true)}
+                onShowLayers={() => screen.openLayers(true)}
               />
             )}
           </div>
@@ -2268,7 +2230,7 @@ export const Studio = () => {
             />
           ) : null}
         </div>
-        {backed ? null : (
+        {panels.properties ? (
           <RightPanel
             key="panel"
             inspector={{
@@ -2282,7 +2244,7 @@ export const Studio = () => {
               onText: (value) => editText(value, selection()),
             }}
           />
-        )}
+        ) : null}
       </div>
     </main>
   );

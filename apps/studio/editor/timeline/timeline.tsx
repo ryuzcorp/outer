@@ -62,8 +62,16 @@ export interface TimelineProps {
 
 const maxHeight = (): number => Math.max(MIN_HEIGHT, Math.round(window.innerHeight * 0.6));
 
+/** Between the side panels of a smaller screen, the fields go under the lanes. */
+const NARROW = "@media (max-width: 1100px)";
+
 const styles = stylex.create({
-  body: { display: "flex", flexGrow: 1, minHeight: 0 },
+  body: {
+    display: "flex",
+    flexDirection: { default: "row", [NARROW]: "column" },
+    flexGrow: 1,
+    minHeight: 0,
+  },
   empty: {
     alignItems: "center",
     color: colors.mutedForeground,
@@ -105,18 +113,20 @@ const styles = stylex.create({
   // The fields and the presets sit side by side while there is room.
   side: {
     alignContent: "flex-start",
-    borderLeftColor: colors.border,
-    borderLeftStyle: "solid",
-    borderLeftWidth: 1,
+    borderColor: colors.border,
+    borderLeftStyle: { default: "solid", [NARROW]: "none" },
+    borderTopStyle: { default: "none", [NARROW]: "solid" },
+    borderWidth: 1,
     boxSizing: "border-box",
     display: "flex",
     flexShrink: 0,
     flexWrap: "wrap",
     gap: 12,
-    minWidth: 240,
+    maxHeight: { default: "none", [NARROW]: "50%" },
+    minWidth: { default: 240, [NARROW]: 0 },
     overflowY: "auto",
     padding: 10,
-    width: "min(44%, 460px)",
+    width: { default: "min(44%, 460px)", [NARROW]: "auto" },
   },
 });
 

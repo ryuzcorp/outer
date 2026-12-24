@@ -1319,6 +1319,69 @@ test("an open text editor keeps focus, text and caret while pictures arrive", as
   expect(new Map(counts.cards).get("landing") ?? 0).toBe(0);
 }, 300_000);
 
+/** Which of the floating tools and side panels lie on top of each other. */
+const overlaps = async (): Promise<readonly string[]> => {
+  const parts = await Promise.all(
+    ["[data-layers]", "[data-panel]", "[data-insert]", "[data-timeline]"].map(async (part) => ({
+      part,
+      box: (await page.locator(part).count()) === 0 ? null : await page.locator(part).boundingBox(),
+    })),
+  );
+
+  return parts.flatMap(({ part, box }, index) =>
+    parts
+      .slice(index + 1)
+      .flatMap((other) =>
+        box &&
+        other.box &&
+        box.x < other.box.x + other.box.width &&
+        other.box.x < box.x + box.width &&
+        box.y < other.box.y + other.box.height &&
+        other.box.y < box.y + box.height
+          ? [`${part} ${other.part}`]
+          : [],
+      ),
+  );
+};
+
+test("narrow screens drop or make room for the tools, and frames stay loaded", async () => {
+  await load(0);
+  await page.waitForSelector('[data-artboard="landing"] iframe[title]');
+  const card = await page.$('[data-artboard="landing"] iframe[title]');
+  const frame = await card?.contentFrame();
+  await expect.poll(() => frame?.evaluate(() => document.body.textContent)).toContain("Northwind");
+  // A frame that is moved in the page starts over and forgets this.
+  await frame?.evaluate(() => Object.assign(window, { kept: true }));
+
+  const count = (name: string): Promise<number> => page.getByRole("button", { name }).count();
+  const tools = page.locator("[data-layers], [data-insert], [data-panel], [data-handle-edge]");
+
+  await page.getByRole("button", { name: "Hide layers" }).click();
+  await page.getByRole("button", { name: "Show layers" }).click();
+
+  await page.setViewportSize({ height: 844, width: 390 });
+  await expect.poll(() => tools.count()).toBe(0);
+  expect(await count("Keyboard shortcuts")).toBe(0);
+  expect(await count("Export")).toBe(0);
+
+  // Room for one side panel: Properties until the layers list is asked for.
+  await page.setViewportSize({ height: 1000, width: 700 });
+  await expect.poll(() => page.locator("[data-insert]").count()).toBe(1);
+  expect(await page.locator("[data-layers]").count()).toBe(0);
+  expect(await overlaps()).toEqual([]);
+  await page.getByRole("button", { name: "Show layers" }).click();
+  await expect.poll(() => page.locator("[data-panel]").count()).toBe(0);
+  expect(await overlaps()).toEqual([]);
+
+  await page.setViewportSize({ height: 800, width: 1100 });
+  await expect.poll(() => page.locator("[data-panel]").count()).toBe(1);
+  expect(await page.locator("[data-layers]").count()).toBe(1);
+  expect(await overlaps()).toEqual([]);
+
+  await page.setViewportSize({ height: 1080, width: 1920 });
+  expect(await frame?.evaluate(() => "kept" in window)).toBe(true);
+}, 120_000);
+
 test("the page never threw", () => {
   // The runtime-error test above deliberately throws in project code twice;
   // the card and the status line surface both through the typed inbox, and

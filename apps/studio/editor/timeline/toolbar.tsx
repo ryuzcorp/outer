@@ -37,8 +37,9 @@ const styles = stylex.create({
     alignItems: "center",
     display: "flex",
     flexShrink: 0,
+    flexWrap: "wrap",
     gap: 4,
-    height: 36,
+    minHeight: 36,
     paddingInline: 8,
   },
 });
