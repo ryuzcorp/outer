@@ -270,6 +270,26 @@ const filesChanged = (before: ProjectFiles, after: ProjectFiles): string[] => {
   return out;
 };
 
+/** True when the board's middle sits inside the visible canvas. */
+const inViewport = (
+  board: { x: number; y: number; width: number; height: number },
+  viewport: { x: number; y: number; width: number; height: number },
+): boolean => {
+  if (viewport.width === 0) {
+    return true;
+  }
+
+  const cx = board.x + board.width / 2;
+  const cy = board.y + board.height / 2;
+
+  return (
+    cx >= viewport.x &&
+    cx <= viewport.x + viewport.width &&
+    cy >= viewport.y &&
+    cy <= viewport.y + viewport.height
+  );
+};
+
 /** World-unit gap between a board and the viewport (0 when overlapping). */
 const gapToViewport = (
   board: { x: number; y: number; width: number; height: number },
@@ -2264,7 +2284,9 @@ export const Studio = () => {
             onRemoveArtboard={(id) => commands().artboard.remove(id)}
             onRename={(id, name) => commands().artboard.rename(id, name)}
             onSelect={(id) => {
-              if (!box().visibleIds.includes(id)) {
+              const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
+
+              if (board && !inViewport(board, box().viewport)) {
                 panTo(id);
               }
 
