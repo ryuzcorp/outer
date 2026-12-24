@@ -19,7 +19,7 @@ export interface AudioTrack {
 const numberAttribute = (element: Element, name: string, src: string): number => {
   const value = clipNumber(element, name);
 
-  if (value === undefined) {
+  if (value === undefined || value < 0) {
     throw new AreiaError(
       "VALUE_INVALID",
       `audio "${src}" has an invalid ${name}: ${element.getAttribute(name) ?? "missing"}`,

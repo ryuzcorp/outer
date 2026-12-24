@@ -25,13 +25,17 @@ bun server/live/proof/run.ts --target URL --session-cookie C --outer-token T --k
 bun server/live/proof/keystroke.ts --target URL --session-cookie C --outer-token T --kill-cmd S  # typing proof, real server only
 ```
 
-Preview suites use fixed ports in the 5250s: 5252 canvas, 5253 pictures, 5254 hostile, 5255 website, 5256 live-prod, 5257 exfil, 5259 bench/artboard origins (`vp preview --port 53xx`, kill what you start). The sign-in suites (`studio-live`, the proofs) run the worker in a Void test app with `OUTER_URL` and `STUDIO_SECRET` pointed at the fake Outer in `test/fake-outer.ts`, then drive real HTTP, sockets and `/agent` against it (the real `OUTER_URL` and a real account in `vp preview` for the browser suites).
+Preview suites use fixed ports in the 5250s: 5252 canvas, 5253 pictures, 5254 hostile, 5255 website, 5256 live-prod, 5257 exfil, 5258 export, 5259 bench/artboard origins (`vp preview --port 53xx`, kill what you start). The sign-in suites (`studio-live`, the proofs) run the worker in a Void test app with `OUTER_URL` and `STUDIO_SECRET` pointed at the fake Outer in `test/fake-outer.ts`, then drive real HTTP, sockets and `/agent` against it (the real `OUTER_URL` and a real account in `vp preview` for the browser suites).
 
 TypeScript stays on 7.1.2 (the site catalog holds 6.0.3) because this tree was built and typechecked under 7; unify only after verifying the studio tree under 6.
 
 ## Architecture
 
 Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (no `toBlob`; Chrome runs blob encoding as a 1 s-deferred idle task and it cliffs at ~1 s). Three hidden frames take one picture at a time each; a picture that misses its 3 s deadline costs the frame, and an artboard that silences two fresh frames gets an error card. The editor keeps each picture as a finished `<canvas>`, so a card that scrolls back into view shows it again without a new picture. A hidden frame must really be painted (not covered, not transparent, not off-screen), or Chrome paints it once a second. Live: person and agent share one Y.Doc per project in one Durable Object cell, synced over the existing WebSocket with state vectors; updates are idempotent, so the network may lose, duplicate or reorder them. Persistence lands before broadcast, so a restart can only lose what nobody was told about.
+
+## Export
+
+`editor/export/` draws in a sandboxed frame of its own, never in the editor: the editor asks for one frame at an exact time (`render`), gets an `ImageBitmap`, and encodes it (PNG, or H.264 through `areia/stage/export`). Sounds come back as project file paths or `data:` URLs; the editor reads nothing else.
 
 ## Security model
 

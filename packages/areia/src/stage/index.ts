@@ -33,11 +33,11 @@ export {
   type FrameBox,
   type FrameMessage,
   type FrameStyle,
+  MAX_PICTURE_SIDE,
+  MAX_SHOT_PIXELS,
   dropKindOf,
   parseEditorMessage,
   parseFrameMessage,
 } from "./protocol.ts";
 
 export { type RunState, isLive, liveIds } from "./scheduler.ts";
-
-export { type ExportVideoOptions, exportStill, exportVideo, type VideoCodec } from "./export.ts";

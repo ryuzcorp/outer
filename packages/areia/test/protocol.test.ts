@@ -161,3 +161,64 @@ test("the frame accepts seeks and freezes", () => {
     }),
   ).toBeNull();
 });
+
+test("an export frame is asked for by exact time, scale and paper", () => {
+  const request = {
+    full: false,
+    kind: "render",
+    ms: null,
+    requestId: 2,
+    scale: 3,
+    token: "secret",
+    transparent: true,
+  } as const;
+
+  expect(parseEditorMessage({ ...request })).toEqual(request);
+  expect(parseEditorMessage({ ...request, ms: 1234.5 })?.kind).toBe("render");
+  expect(parseEditorMessage({ ...request, ms: -1 })).toBeNull();
+  expect(parseEditorMessage({ ...request, ms: Number.NaN })).toBeNull();
+  expect(parseEditorMessage({ ...request, scale: 5 })).toBeNull();
+  expect(parseEditorMessage({ ...request, full: undefined })).toBeNull();
+});
+
+const answer = (tracks: readonly object[]) =>
+  parseFrameMessage({ kind: "tracks", ok: true, requestId: 3, token: "secret", tracks });
+
+test("a frame's sounds are bounded in count and range", () => {
+  const track = {
+    duration: undefined,
+    fadeIn: 0,
+    fadeOut: 0,
+    offset: 0,
+    src: "sounds/wave.m4a",
+    start: 500,
+    volume: 0.5,
+  };
+
+  expect(answer([track])?.kind).toBe("tracks");
+  expect(answer([{ ...track, volume: -1 }])).toBeNull();
+  expect(answer([{ ...track, start: Number.POSITIVE_INFINITY }])).toBeNull();
+  expect(answer(Array.from({ length: 65 }, () => track))).toBeNull();
+  expect(answer([{ ...track, src: "x".repeat(2_000_001) }])).toBeNull();
+  // Without a real picture, a drawn frame is refused; a failure is heard.
+  expect(
+    parseFrameMessage({
+      bitmap: {},
+      height: 10,
+      kind: "rendered",
+      ok: true,
+      requestId: 3,
+      token: "secret",
+      width: 10,
+    }),
+  ).toBeNull();
+  expect(
+    parseFrameMessage({
+      error: "no paint",
+      kind: "rendered",
+      ok: false,
+      requestId: 3,
+      token: "secret",
+    }),
+  ).toMatchObject({ error: "no paint", ok: false });
+});
