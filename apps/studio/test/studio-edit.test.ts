@@ -1179,6 +1179,30 @@ test("Seconds takes 7,5 and 8s, and refuses words with a reason", async () => {
   expect(await duration()).toBe(8000);
 }, 180_000);
 
+test("one layers row stays in the tab order when the focused one scrolls away", async () => {
+  await freshSample();
+
+  // Selected on the canvas, so Layers never activates its row to keep it rendered.
+  const landingTarget = { artboard: "landing", file: "pages/landing.tsx", page };
+  const heading = readLayers(await landing())[0]?.children[1]?.children[1];
+  await click(landingTarget, heading);
+
+  // Scroll the selection out of the layers list.
+  await page.evaluate(() => {
+    const layers = document.querySelector("[data-layers]");
+    const inner = layers === null ? [] : [...layers.querySelectorAll("*")];
+
+    const scrollable = inner.find(
+      (entry): entry is HTMLElement =>
+        entry instanceof HTMLElement && entry.scrollHeight > entry.clientHeight,
+    );
+
+    scrollable?.scrollTo({ top: scrollable?.scrollHeight ?? 0 });
+  });
+
+  await expect.poll(() => page.locator('[data-layers] [tabindex="0"]').count()).toBe(1);
+}, 180_000);
+
 test("the page never threw", () => {
   expect(problems).toEqual([]);
 });

@@ -132,6 +132,23 @@ const selectedRow = (rows: readonly Row[], props: LayersProps): string | null =>
   return element?.key ?? (props.selected === null ? null : `a:${props.selected}`);
 };
 
+/**
+ * The row the Tab key lands on, among the rendered ones: the wanted row
+ * when it is on screen, else the first row on screen. There is always
+ * exactly one.
+ */
+const tabbableRow = (
+  rows: readonly Row[],
+  rendered: readonly number[],
+  wanted: string | null,
+): string | null => {
+  if (wanted !== null && rendered.some((index) => rows[index]?.key === wanted)) {
+    return wanted;
+  }
+
+  return rendered.map((index) => rows[index]?.key).find((key) => key !== undefined) ?? null;
+};
+
 /** Where the active row is now; -1 once it is gone. */
 const activeIndex = (
   rows: readonly Row[],
@@ -563,6 +580,8 @@ export const Layers = (props: LayersProps) => {
 
   // The Tab key lands on the active row, else the selection, else the first.
   const focusKey = rows[at]?.key ?? selectedKey ?? rows[0]?.key ?? null;
+  const rendered = (virtual?.getVirtualItems() ?? []).map((item) => item.index);
+  const tabbable = tabbableRow(rows, rendered, focusKey);
   const dropping = drop();
   const renamed = renaming();
 
@@ -587,7 +606,7 @@ export const Layers = (props: LayersProps) => {
           onkeydown={(event: KeyboardEvent) =>
             treeKeys(
               event,
-              rows.findIndex((row) => row.key === focusKey),
+              rows.findIndex((row) => row.key === tabbable),
             )
           }
           ref={(element: HTMLElement | null) => {
@@ -612,7 +631,7 @@ export const Layers = (props: LayersProps) => {
                 renaming={renamed === row.key}
                 row={row}
                 selected={row.key === selectedKey}
-                tabbable={row.key === focusKey}
+                tabbable={row.key === tabbable}
                 top={item.start}
               />
             ) : null;
