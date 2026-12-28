@@ -1134,6 +1134,20 @@ test("a held Delete removes only one layers row", async () => {
   await expect.poll(spanCount).toBe(before - 1);
 }, 180_000);
 
+test("Escape closes the shortcuts popover instead of moving the selection", async () => {
+  await freshSample();
+  await row("h1").click();
+  await expect.poll(selectedTag).toBe("h1");
+
+  const dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: "Keyboard shortcuts" }).click();
+  await expect.poll(() => dialog.count()).toBe(1);
+
+  await page.keyboard.press("Escape");
+  await expect.poll(() => dialog.count()).toBe(0);
+  expect(await selectedTag()).toBe("h1");
+}, 180_000);
+
 test("the page never threw", () => {
   expect(problems).toEqual([]);
 });

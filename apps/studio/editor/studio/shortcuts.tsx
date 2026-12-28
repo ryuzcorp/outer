@@ -181,6 +181,15 @@ const plainKey = (event: KeyboardEvent, actions: ShortcutActions): boolean => {
     }
 
     case "Escape": {
+      const popover = document.querySelector(`#${HELP_ID}`);
+
+      // An open popover takes Escape: the selection stays where it is.
+      if (popover instanceof HTMLElement && popover.matches(":popover-open")) {
+        popover.hidePopover();
+
+        return true;
+      }
+
       return actions.up();
     }
 
