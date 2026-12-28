@@ -518,10 +518,15 @@ const elementRow = (page: Page, tag: string): Locator =>
 
 /** The row the keys would act on, or the role of whatever else has the focus. */
 const focusedRow = (page: Page): Promise<string | null> =>
-  page.evaluate(
-    () =>
-      document.activeElement?.dataset.row ?? document.activeElement?.getAttribute("role") ?? null,
-  );
+  page.evaluate(() => {
+    const active = document.activeElement;
+
+    if (active instanceof HTMLElement && active.dataset["row"] !== undefined) {
+      return active.dataset["row"];
+    }
+
+    return active?.getAttribute("role") ?? null;
+  });
 
 const hasLanding = (page: Page): Promise<boolean> =>
   page.evaluate(() =>

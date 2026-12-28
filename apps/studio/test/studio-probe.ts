@@ -104,9 +104,11 @@ export interface StudioProbe {
     files: Map<string, unknown>;
     manifest: {
       artboards: {
+        duration?: number;
         file: string;
         height: number;
         id: string;
+        name: string;
         width: number;
         x: number;
         y: number;
