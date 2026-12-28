@@ -1231,8 +1231,13 @@ test("the layers tree is the only tab stop and arrows name the active row", asyn
   });
   await expect.poll(tabbables).toEqual(["0:tree"]);
 
-  // Arrows move the active row and name it.
+  // The first arrow lands on the selection, the next ones move from there.
   await page.locator('[data-layers] [role="tree"]').focus();
+  expect(await treeRow()).toBeNull();
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(treeRow).toBe("h1");
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(treeRow).toBe("p");
   await page.keyboard.press("End");
 
   const lastBoard = (): Promise<string | null> =>

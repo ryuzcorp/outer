@@ -22,6 +22,8 @@ import { PanelLeftClose } from "lucide";
 import { Icon } from "../icon.tsx";
 import { startRowDrag } from "./drag.ts";
 import type { Drop, RowDragging } from "./drag.ts";
+import { treeKey } from "./keys.ts";
+import type { TreeKey } from "./keys.ts";
 import { INDENT, ROW_HEIGHT, RowView } from "./row-view.tsx";
 import type { RowActions } from "./row-view.tsx";
 import { buildRows, rowId } from "./rows.ts";
@@ -58,10 +60,11 @@ const styles = stylex.create({
     width: 240,
   },
   scroll: { flexGrow: 1, minHeight: 0, overflowY: "auto", position: "relative" },
-  tree: {
+  tree: { outlineStyle: "none" },
+  treeRing: {
     outlineColor: colors.ring,
     outlineOffset: -2,
-    outlineStyle: { default: "none", ":focus-visible": "solid" },
+    outlineStyle: "solid",
     outlineWidth: 2,
   },
   title: { fontSize: 13, fontWeight: 700, margin: 0 },
@@ -124,93 +127,6 @@ const selectedRow = (rows: readonly Row[], props: LayersProps): string | null =>
       : rows.find((row) => row.kind === "layer" && row.layer.start === props.element);
 
   return element?.key ?? (props.selected === null ? null : `a:${props.selected}`);
-};
-
-/** The arrows that move the active row to another one. */
-const isArrow = (key: string): boolean =>
-  key === "ArrowDown" || key === "ArrowUp" || key === "End" || key === "Home";
-
-/** Alt+Up and Alt+Down step the active element past its sibling. */
-const altStep = (
-  event: KeyboardEvent,
-  row: Row | null,
-  step: (row: Row, by: -1 | 1) => void,
-): void => {
-  const { key } = event;
-
-  if ((key === "ArrowUp" || key === "ArrowDown") && row?.kind === "layer") {
-    event.preventDefault();
-    event.stopPropagation();
-    step(row, key === "ArrowUp" ? -1 : 1);
-  }
-};
-
-/** Where an arrow moves the active row: a neighbor, an end, or the selection. */
-const arrowTo = (
-  rows: readonly Row[],
-  at: number,
-  selectedKey: string | null,
-  key: string,
-): number => {
-  const base =
-    at === -1
-      ? Math.max(
-          0,
-          rows.findIndex((entry) => entry.key === selectedKey),
-        )
-      : at;
-
-  if (key === "ArrowDown") {
-    return Math.min(rows.length - 1, base + 1);
-  }
-
-  if (key === "ArrowUp") {
-    return Math.max(0, base - 1);
-  }
-
-  if (key === "End") {
-    return rows.length - 1;
-  }
-
-  return 0;
-};
-
-/** Open or close the active branch, or move onto the branch beside it. */
-const branchActive = (
-  row: Row,
-  at: number,
-  forward: boolean,
-  setOpen: (row: Row, open: boolean) => void,
-  show: (index: number) => void,
-): void => {
-  if (forward) {
-    if (row.expanded === false) {
-      setOpen(row, true);
-    } else if (row.expanded === true) {
-      show(at + 1);
-    }
-
-    return;
-  }
-
-  if (row.expanded === true) {
-    setOpen(row, false);
-  } else if (row.parent !== -1) {
-    show(row.parent);
-  }
-};
-
-/** Delete the active row's element, or refuse when no row is active. */
-const removeActiveRow = (now: () => LayersProps, rows: readonly Row[], at: number): void => {
-  const row = rows[at] ?? null;
-
-  if (!row) {
-    now().onNothing();
-  } else if (row.kind === "artboard") {
-    now().onRemoveArtboard(row.board.id);
-  } else {
-    now().onRemove(row.layer.start);
-  }
 };
 
 /** Where the active row is now; -1 once it is gone. */
@@ -442,73 +358,68 @@ export const Layers = (props: LayersProps) => {
     }
   };
 
-  /** The tree's keys act on the active row; arrows move it. */
+  const run = (action: TreeKey): void => {
+    switch (action.do) {
+      case "show": {
+        show(action.index);
+        break;
+      }
+
+      case "open": {
+        setOpen(action.row, action.open);
+        break;
+      }
+
+      case "choose": {
+        choose(action.row);
+        break;
+      }
+
+      case "rename": {
+        renaming.set(action.row.key);
+        break;
+      }
+
+      case "step": {
+        step(action.row, action.by);
+        break;
+      }
+
+      default: {
+        if (action.row === null) {
+          now().onNothing();
+        } else if (action.row.kind === "artboard") {
+          now().onRemoveArtboard(action.row.board.id);
+        } else {
+          now().onRemove(action.row.layer.start);
+        }
+      }
+    }
+  };
+
+  /** The tree's keys act on the active row. */
   const onTreeKey = (event: KeyboardEvent): void => {
     // Typing a new artboard name belongs to the input.
     if (event.target instanceof HTMLInputElement) {
       return;
     }
 
-    if (event.ctrlKey || event.metaKey) {
+    const state = box();
+    const active = activeIndex(state.rows, state.active, now().selected);
+    const chosen = selectedRow(state.rows, now());
+    const home = state.rows.findIndex((row) => row.key === chosen);
+    const action = treeKey(event, state.rows, active, Math.max(0, home));
+
+    if (!action) {
       return;
     }
 
-    const activeAt = activeIndex(box().rows, box().active, now().selected);
-    const row = box().rows[activeAt] ?? null;
-    const { key } = event;
+    event.preventDefault();
+    event.stopPropagation();
 
-    if (event.altKey) {
-      altStep(event, row, step);
-
-      return;
-    }
-
-    if (isArrow(key)) {
-      event.preventDefault();
-      event.stopPropagation();
-      show(arrowTo(box().rows, activeAt, selectedKey, key));
-
-      return;
-    }
-
-    if (key === "ArrowRight" || key === "ArrowLeft") {
-      if (row) {
-        event.preventDefault();
-        event.stopPropagation();
-        branchActive(row, activeAt, key === "ArrowRight", setOpen, show);
-      }
-
-      return;
-    }
-
-    if (key === "Enter" || key === " ") {
-      if (row) {
-        event.preventDefault();
-        event.stopPropagation();
-        choose(row);
-      }
-
-      return;
-    }
-
-    if (key === "F2") {
-      if (row?.kind === "artboard") {
-        event.preventDefault();
-        event.stopPropagation();
-        renaming.set(row.key);
-      }
-
-      return;
-    }
-
-    if (key === "Delete" || key === "Backspace") {
-      // A held key must not go on deleting sibling after sibling.
-      event.preventDefault();
-      event.stopPropagation();
-
-      if (!event.repeat) {
-        removeActiveRow(now, box().rows, activeAt);
-      }
+    // A held key must not go on deleting sibling after sibling.
+    if (action.do !== "remove" || !event.repeat) {
+      run(action);
     }
   };
 
@@ -552,15 +463,9 @@ export const Layers = (props: LayersProps) => {
     toggle: (row) => setOpen(row, row.expanded !== true),
   };
 
-  // The one tab stop names the active row when it is on screen.
-  const activeKey = at === -1 ? null : (rows[at]?.key ?? null);
-  const rendered = (virtual?.getVirtualItems() ?? []).map((item) => item.index);
-
-  const activeId =
-    activeKey !== null && rendered.some((index) => rows[index]?.key === activeKey)
-      ? rowId(activeKey)
-      : undefined;
-
+  const items = virtual?.getVirtualItems() ?? [];
+  // The one tab stop names the active row while that is rendered.
+  const active = items.some((item) => item.index === at) ? rows[at] : undefined;
   const ring = visible();
   const dropping = drop();
   const renamed = renaming();
@@ -581,8 +486,8 @@ export const Layers = (props: LayersProps) => {
       </div>
       <div {...stylex.attrs(styles.scroll)} onpointerleave={() => now().onHover(null)} ref={mount}>
         <div
-          {...stylex.attrs(styles.tree)}
-          aria-activedescendant={activeId}
+          {...stylex.attrs(styles.tree, ring && !active && styles.treeRing)}
+          aria-activedescendant={active && rowId(active.key)}
           aria-label="Artboards and elements"
           onblur={() => visible.set(false)}
           onfocus={(event: FocusEvent) => {
@@ -599,7 +504,7 @@ export const Layers = (props: LayersProps) => {
           tabindex={0}
           style={{ height: `${String(virtual?.getTotalSize() ?? 0)}px`, position: "relative" }}
         >
-          {(virtual?.getVirtualItems() ?? []).map((item) => {
+          {items.map((item) => {
             const row = rows[item.index];
 
             return row ? (
@@ -609,7 +514,7 @@ export const Layers = (props: LayersProps) => {
                 inside={dropping?.place === "inside" && dropping.index === item.index}
                 key={row.key}
                 renaming={renamed === row.key}
-                ring={ring && row.key === activeKey}
+                ring={ring && row === active}
                 row={row}
                 selected={row.key === selectedKey}
                 top={item.start}
