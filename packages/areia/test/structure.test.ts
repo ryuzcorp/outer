@@ -654,6 +654,25 @@ export default () => (
   expectSound(sample, "lists.tsx", source, both.source);
 });
 
+test("removing a list keeps data whose making runs code", () => {
+  for (const data of ['[track("crew")]', '[{ name: fetch("/crew") }]', "[...load()]"]) {
+    const source = `const crew = ${data};
+
+export default () => (
+  <main>
+    <ul>
+      {crew.map((name) => (
+        <li key={name}>{name}</li>
+      ))}
+    </ul>
+  </main>
+);
+`;
+
+    expect(removeElement(source, at(source, "<ul>")).source).toContain(`const crew = ${data};`);
+  }
+});
+
 test("removing a list keeps data that is exported, local or still read", () => {
   const source = `export const shared = ["ann", "bo"];
 

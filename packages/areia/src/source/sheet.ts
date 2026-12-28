@@ -533,32 +533,7 @@ interface Usage {
   readonly sheets: readonly Sheet[];
   /** Calls whose result only matters when something reads it. */
   readonly callees: ReadonlySet<string>;
-  /** Top-level names another file may still import. */
-  readonly exported: ReadonlySet<string>;
 }
-
-/** Top-level `const` names an `export` keeps: another file may import them. */
-const exportedOf = (body: readonly Node[]): Set<string> => {
-  const exported = new Set<string>();
-
-  for (const statement of body) {
-    if (statement.type !== "ExportNamedDeclaration") {
-      continue;
-    }
-
-    const { declaration } = statement;
-
-    if (declaration?.type === "VariableDeclaration") {
-      for (const { id } of declaration.declarations) {
-        if (id.type === "Identifier") {
-          exported.add(id.name);
-        }
-      }
-    }
-  }
-
-  return exported;
-};
 
 const usageOf = (tree: Tree): Usage => {
   const { body } = tree;
@@ -570,7 +545,6 @@ const usageOf = (tree: Tree): Usage => {
       ...namespaces.map((local) => `${local}.keyframes`),
       ...[...named].flatMap(([local, imported]) => (imported === "keyframes" ? [local] : [])),
     ]),
-    exported: exportedOf(body),
     references: referencesIn(tree, body),
     sheets: sheetsOf(tree),
     tree,
@@ -594,58 +568,44 @@ const unusedStyle = ({ references, sheets, tree }: Usage, candidate: string): Un
     : null;
 };
 
-/** Plain data a removed list leaves behind: arrays, objects and literals. */
+/** Whether making this value runs no code, all the way down. */
 const isData = (node: Node): boolean => {
-  if (node.type === "ArrayExpression" || node.type === "ObjectExpression") {
-    return true;
-  }
+  switch (node.type) {
+    case "ArrayExpression": {
+      return node.elements.every((element) => element === null || isData(element));
+    }
 
-  if (node.type === "TemplateLiteral") {
-    return node.expressions.length === 0;
-  }
+    case "ObjectExpression": {
+      return node.properties.every(
+        (entry) => entry.type === "Property" && !entry.computed && isData(entry.value),
+      );
+    }
 
-  return node.type === "Literal" && !(node.value instanceof RegExp);
+    case "TemplateLiteral": {
+      return node.expressions.length === 0;
+    }
+
+    case "UnaryExpression": {
+      return isData(node.argument);
+    }
+
+    case "Identifier":
+    case "Literal": {
+      return true;
+    }
+
+    default: {
+      return false;
+    }
+  }
 };
 
 /**
- * A top-level plain data `const` named `candidate` that nothing reads and no
- * export keeps. Anything else may run code or cross a file, so it stays.
- */
-const unusedData = (
-  { exported, tree }: Pick<Usage, "exported" | "tree">,
-  statement: Node,
-  candidate: string,
-): Unused | null => {
-  if (
-    statement.type !== "VariableDeclaration" ||
-    statement.kind !== "const" ||
-    statement.declarations.length !== 1
-  ) {
-    return null;
-  }
-
-  const [declaration] = statement.declarations;
-
-  if (declaration?.id.type !== "Identifier" || declaration.id.name !== candidate) {
-    return null;
-  }
-
-  const { init } = declaration;
-
-  if (init === undefined || init === null || !isData(init) || exported.has(candidate)) {
-    return null;
-  }
-
-  return { cut: statementRemoval(tree.source, statement), gone: init };
-};
-
-/**
- * An import, stylesheet, keyframes or data named `candidate` that nothing
- * reads. Data goes only when it is top-level, plain and unexported: anything
- * else may run code or cross a file, so it stays.
+ * An import, stylesheet, keyframes or plain data named `candidate` that
+ * nothing reads. A value that runs code when it is made stays.
  */
 const unusedBinding = (
-  { callees, exported, references, sheets, tree }: Usage,
+  { callees, references, sheets, tree }: Usage,
   candidate: string,
 ): Unused | null => {
   const { body, source } = tree;
@@ -671,20 +631,15 @@ const unusedBinding = (
       }
     } else if (statement.type === "VariableDeclaration" && statement.declarations.length === 1) {
       const [declaration] = statement.declarations;
+      const init = declaration?.init;
 
       if (
-        declaration?.id.type === "Identifier" &&
+        init &&
+        declaration.id.type === "Identifier" &&
         declaration.id.name === candidate &&
-        declaration.init?.type === "CallExpression" &&
-        callees.has(sliceOf(source, declaration.init.callee))
+        (init.type === "CallExpression" ? callees.has(sliceOf(source, init.callee)) : isData(init))
       ) {
-        return { cut: statementRemoval(source, statement), gone: declaration.init };
-      }
-
-      const data = unusedData({ exported, tree }, statement, candidate);
-
-      if (data !== null) {
-        return data;
+        return { cut: statementRemoval(source, statement), gone: init };
       }
     }
   }
