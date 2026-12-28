@@ -80,6 +80,8 @@ const sheetsOf = (source: string, ids: readonly string[]): Sheet[] =>
 
 export interface InspectorProps {
   readonly element: SelectedElement | null;
+  /** One name for the life of the selection: fields key off this, not offsets. */
+  readonly identity: string;
   /** The element holds others, so it has a layout. */
   readonly layout: boolean;
   /** The selected artboard, shown when no element is. */
@@ -163,7 +165,7 @@ export const Inspector = (props: InspectorProps) => {
         </p>
       ) : (
         <StyleGroups
-          key={`${file}:${String(source.start)}`}
+          key={props.identity}
           layout={props.layout}
           onChange={props.onStyles}
           tag={source.tag}
@@ -179,7 +181,7 @@ export const Inspector = (props: InspectorProps) => {
               {sheet.values.map((style) => (
                 <Field
                   color={HEX.test(style.value)}
-                  key={`${file}:${String(source.start)}:${sheet.id}.${style.property}`}
+                  key={`${props.identity}:${sheet.id}.${style.property}`}
                   label={style.property}
                   locked={style.locked}
                   name={style.property}

@@ -389,6 +389,9 @@ interface StudioBox {
   chosen: "artboard" | "element" | null;
   /** Past element selections, oldest first. */
   readonly picked: { readonly board: string; readonly selection: Selection }[];
+  /** One name per selection, steady while edits move it. */
+  readonly identities: WeakMap<Anchor, string>;
+  identityCount: number;
   readonly blankAttempts: Map<string, number>;
   readonly dropped: Set<string>;
   readonly needRev: Map<string, number>;
@@ -475,6 +478,8 @@ export const Studio = () => {
     () => ({
       blankAttempts: new Map<string, number>(),
       chosen: null,
+      identities: new WeakMap<Anchor, string>(),
+      identityCount: 0,
       picked: [],
       dragSend: { last: 0, pending: null, timer: 0 },
       dropped: new Set<string>(),
@@ -619,6 +624,28 @@ export const Studio = () => {
     const source = start === null ? null : sourceAt(at.at.file, start);
 
     return source === null ? null : { copy: at.copy, file: at.at.file, source };
+  };
+
+  /**
+   * What the panel keys off: one name for the life of a selection. Offsets
+   * shift under remote edits; the anchor they hang from does not.
+   */
+  const identityOf = (at: Selection | null): string => {
+    if (at === null) {
+      return "none";
+    }
+
+    const known = box().identities.get(at.at);
+
+    if (known !== undefined) {
+      return known;
+    }
+
+    box().identityCount += 1;
+    const identity = `selection-${String(box().identityCount)}`;
+    box().identities.set(at.at, identity);
+
+    return identity;
   };
 
   const boardNow = (): Artboard | null =>
@@ -2467,6 +2494,7 @@ export const Studio = () => {
               artboard: commands().artboard,
               board: selected,
               element: picked,
+              identity: identityOf(selection()),
               files: state.shown,
               layout,
               onStyle: (id, property, value) => commands().style(id, property, value),

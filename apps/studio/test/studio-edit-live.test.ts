@@ -586,6 +586,41 @@ test("Delete after another tab removed the selected element never takes the artb
   await expect.poll(() => hasLanding(pageA)).toBe(false);
 }, 180_000);
 
+test("a remote edit above keeps the typed style and the element", async () => {
+  await freshLanding("style-remote");
+  const target: Target = { artboard: "landing", file: LANDING, page: pageA };
+  const heading = readLayers(await landing(pageA))[0]?.children[1]?.children[1];
+  await click(target, heading);
+
+  const color = pageA.locator('[data-panel] input[name="color"]').first();
+  await color.focus();
+  await pageA.keyboard.type("#ff00");
+
+  // The other tab adds a paragraph above the heading.
+  const text = await landing(pageB);
+  const layer = readLayers(text)[0]?.children[1]?.children[1];
+  const element = text.slice(layer?.start ?? 0, layer?.end ?? 0);
+  await agentCall(base, "edit", [
+    project,
+    LANDING,
+    element,
+    `<p>Agent paragraph</p>\n      ${element}`,
+  ]);
+  await expect.poll(() => landing(pageA)).toContain("Agent paragraph");
+
+  // The field kept the typed text and the focus.
+  await expect
+    .poll(() => pageA.evaluate(() => document.activeElement?.getAttribute("name")))
+    .toBe("color");
+  const typed = await color.inputValue();
+  expect(typed.endsWith("#ff00")).toBe(true);
+
+  // Backspace edits the field, not the element.
+  await pageA.keyboard.press("Backspace");
+  expect(await color.inputValue()).toBe(typed.slice(0, -1));
+  expect(await landing(pageA)).toContain(HEADING);
+}, 180_000);
+
 test("neither tab threw", () => {
   expect(problems).toEqual([]);
 });
