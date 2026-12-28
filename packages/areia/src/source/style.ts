@@ -7,6 +7,7 @@ import type { Node, ObjectProperty, ObjectPropertyKind, Span } from "oxc-parser"
  * anything without a single plain value lists as locked.
  */
 import { AreiaError } from "../runtime/error.ts";
+import type { StyleNamespace } from "./parse.ts";
 import {
   keyOf,
   lockReason,
@@ -46,6 +47,35 @@ interface Entry {
   readonly node: Span;
   readonly quote: string;
 }
+
+/** Stylesheets parsed from recent sources, so reading one file reads it once. */
+const parsed = new Map<string, readonly StyleNamespace[]>();
+
+/** How many file texts the parsed stylesheet cache keeps. */
+const PARSED_CACHE_SIZE = 8;
+
+/** Every `stylex.create` namespace of `source`, parsed once per text. */
+const namespacesOf = (source: string): readonly StyleNamespace[] => {
+  const cached = parsed.get(source);
+
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const namespaces = styleNamespaces(source, parseSource(source));
+
+  if (parsed.size >= PARSED_CACHE_SIZE) {
+    const oldest = parsed.keys().next();
+
+    if (!oldest.done) {
+      parsed.delete(oldest.value);
+    }
+  }
+
+  parsed.set(source, namespaces);
+
+  return namespaces;
+};
 
 /** Anything but a single plain value: the raw source plus a reason. */
 const lockedEntry = (source: string, property: string, node: Node, reason: string): Entry => ({
@@ -118,7 +148,7 @@ const readEntry = (
 };
 
 const findEntries = (source: string, id: string): Entry[] => {
-  const namespace = styleNamespaces(source, parseSource(source)).find((entry) => entry.id === id);
+  const namespace = namespacesOf(source).find((entry) => entry.id === id);
 
   if (namespace === undefined) {
     throw new AreiaError("EDIT_LOCKED", `${id} is not a style in this file`);
