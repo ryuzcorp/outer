@@ -112,7 +112,6 @@ export interface RowActions {
   readonly toggle: (row: Row) => void;
   readonly renameStart: (row: Row) => void;
   readonly renameEnd: (row: Row, name: string | null) => void;
-  readonly mounted: (row: Row, element: HTMLElement) => void;
 }
 
 export interface RowViewProps {
@@ -203,6 +202,8 @@ export const RowView = (props: RowViewProps) => {
       aria-posinset={row.position}
       aria-selected={ariaFlag(selected)}
       aria-setsize={row.setSize}
+      data-index={props.index}
+      data-key={row.key}
       data-row={row.kind === "artboard" ? row.board.id : row.layer.tag}
       onclick={() => actions.choose(row)}
       ondblclick={() => actions.renameStart(row)}
@@ -210,11 +211,6 @@ export const RowView = (props: RowViewProps) => {
       onkeydown={(event: KeyboardEvent) => actions.key(event, props.index)}
       onpointerdown={(event: PointerEvent) => actions.press(event, row)}
       onpointerenter={() => actions.hover(row)}
-      ref={(element: HTMLElement | null) => {
-        if (element) {
-          actions.mounted(row, element);
-        }
-      }}
       role="treeitem"
       style={{
         paddingLeft: `${String(4 + (row.level - 1) * INDENT)}px`,

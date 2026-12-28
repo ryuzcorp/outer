@@ -49,6 +49,10 @@ export interface CommandContext {
   /** Select the element now at `start`, or nothing. */
   readonly select: (file: string, start: number | null) => void;
   readonly selectBoard: (id: string | null) => void;
+  /** Select the artboard itself, as the person asked: Delete may take it. */
+  readonly chooseBoard: () => void;
+  /** The person chose the artboard itself, and nothing in it since. */
+  readonly boardChosen: () => boolean;
   /** Bring a new artboard into view. */
   readonly reveal: (id: string) => void;
   /** Open the text editor on the selected element once it is on screen. */
@@ -63,9 +67,15 @@ export interface Commands {
     readonly add: (kind: ArtboardKind) => void;
   };
   readonly insert: (kind: ElementKind) => void;
-  readonly move: (start: number, to: number, place: Place) => void;
-  /** Remove the element at `start`, or the selected element or artboard. */
-  readonly remove: (start?: number | null) => void;
+  /** Where the moved element starts now; null when it did not move. */
+  readonly move: (start: number, to: number, place: Place) => number | null;
+  /**
+   * Remove the element at `start`, or the selected element, or the artboard
+   * when the person chose it.
+   */
+  readonly remove: (start?: number) => void;
+  /** Say that there is nothing for Delete to remove. */
+  readonly refuseRemove: () => void;
   readonly duplicate: () => void;
   readonly copy: () => boolean;
   readonly cut: () => void;
@@ -76,7 +86,7 @@ export interface Commands {
   readonly style: (id: string, property: string, value: string) => void;
   /** Move a positioned element by its left and top; false when it flows. */
   readonly nudge: (dx: number, dy: number) => boolean;
-  /** Select the parent element, or nothing from the outermost one. */
+  /** Select the parent element, or the artboard from the outermost one. */
   readonly up: () => boolean;
   /** The element of the artboard's own file the selection stands for. */
   readonly ownElement: () => number | null;
@@ -87,8 +97,6 @@ export const createCommands = (context: CommandContext): Commands => {
   let clipboard: Clipping | null = null;
   /** The copied element, or its last paste: the next copy goes beside it. */
   let twin: Anchor | null = null;
-  /** The artboard an element was just deleted from; its own deletion asks first. */
-  let spared: string | null = null;
 
   const sourceOf = (file: string): string => String(studio.state().files.get(file) ?? "");
 
@@ -232,11 +240,11 @@ export const createCommands = (context: CommandContext): Commands => {
     }
   };
 
-  const move = (start: number, to: number, place: Place): void => {
+  const move = (start: number, to: number, place: Place): number | null => {
     const board = context.board();
 
     if (!board) {
-      return;
+      return null;
     }
 
     const selected = ownElement();
@@ -245,33 +253,35 @@ export const createCommands = (context: CommandContext): Commands => {
     if (result && selected === start) {
       context.select(board.file, result.start);
     }
+
+    return result?.start ?? null;
   };
 
-  const remove = (start?: number | null): void => {
+  const refuseRemove = (): void => {
+    studio.note("Select something to delete.");
+  };
+
+  const remove = (start?: number): void => {
     const board = context.board();
 
     if (!board) {
+      refuseRemove();
+
       return;
     }
 
-    const chosen = start === undefined ? ownElement() : start;
+    const target = start ?? ownElement();
 
-    if (chosen === null) {
-      if (context.element() !== null) {
-        studio.note("This is part of a component. Select the whole component to delete it.");
-      } else if (spared === board.id) {
-        spared = null;
-        studio.note("Press Delete again to delete the artboard.");
-      } else {
-        removeArtboard(board.id);
+    if (target !== null) {
+      if (edit(board.file, (source) => removeElement(source, target))) {
+        context.select(board.file, null);
       }
-
-      return;
-    }
-
-    if (edit(board.file, (source) => removeElement(source, chosen))) {
-      spared = board.id;
-      context.select(board.file, null);
+    } else if (context.element() !== null) {
+      studio.note("This is part of a component. Select the whole component to delete it.");
+    } else if (context.boardChosen()) {
+      removeArtboard(board.id);
+    } else {
+      refuseRemove();
     }
   };
 
@@ -395,23 +405,36 @@ export const createCommands = (context: CommandContext): Commands => {
 
   const up = (): boolean => {
     const board = context.board();
-    const element = context.element();
 
-    if (!board || !element) {
+    if (!board) {
       return false;
     }
 
-    const own = ownElement();
+    const element = context.element();
 
-    // From inside a component, the element that draws it comes first.
-    if (element.file !== board.file) {
-      context.select(board.file, own);
+    if (!element) {
+      if (context.boardChosen()) {
+        return false;
+      }
+
+      context.chooseBoard();
 
       return true;
     }
 
-    const parent = own === null ? null : (locateLayer(layers(), own)?.parent?.start ?? null);
-    context.select(board.file, parent);
+    const own = ownElement();
+    let next = own;
+
+    // From inside a component, the element that draws it comes first.
+    if (element.file === board.file) {
+      next = own === null ? null : (locateLayer(layers(), own)?.parent?.start ?? null);
+    }
+
+    if (next === null) {
+      context.chooseBoard();
+    } else {
+      context.select(board.file, next);
+    }
 
     return true;
   };
@@ -499,6 +522,7 @@ export const createCommands = (context: CommandContext): Commands => {
     nudge,
     ownElement,
     paste,
+    refuseRemove,
     remove,
     style,
     styles,

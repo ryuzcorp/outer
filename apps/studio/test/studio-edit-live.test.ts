@@ -10,7 +10,7 @@ import path from "node:path";
 import { readLayers } from "areia/source";
 import type { Layer } from "areia/source";
 import { chromium } from "playwright";
-import type { Browser, Page, WebSocketRoute } from "playwright";
+import type { Browser, Locator, Page, WebSocketRoute } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { createTestApp } from "void/testing";
 
@@ -496,6 +496,94 @@ test("words left out because the agent changed the text first are offered to cop
   await expect.poll(() => source(pageB)).toContain(">Agent table<");
   expect(await source(pageA)).not.toContain("Sailing times");
   await shot(pageA, "live-left-out");
+}, 180_000);
+
+const LANDING = "pages/landing.tsx";
+
+/** Both tabs on a new project of their own, its landing page open. */
+const freshLanding = async (name: string): Promise<void> => {
+  project = await provision(base, pageA, `${name}-${Date.now().toString(36)}`);
+
+  await open(pageA);
+  await open(pageB);
+  await expect.poll(() => elementRow(pageA, "h1").count(), { timeout: 60_000 }).toBe(1);
+  await expect.poll(() => elementRow(pageB, "h1").count(), { timeout: 60_000 }).toBe(1);
+};
+
+const landing = (page: Page): Promise<string> =>
+  page.evaluate((file) => String(window.__studio.state().files.get(file) ?? ""), LANDING);
+
+const elementRow = (page: Page, tag: string): Locator =>
+  page.locator(`[data-layers] [role="treeitem"][data-row="${tag}"]`).first();
+
+/** The row the keys would act on, or the role of whatever else has the focus. */
+const focusedRow = (page: Page): Promise<string | null> =>
+  page.evaluate(
+    () =>
+      document.activeElement?.dataset.row ?? document.activeElement?.getAttribute("role") ?? null,
+  );
+
+const hasLanding = (page: Page): Promise<boolean> =>
+  page.evaluate(() =>
+    window.__studio.state().manifest.artboards.some((board) => board.id === "landing"),
+  );
+
+const refused = async (page: Page): Promise<void> => {
+  await expect
+    .poll(() => page.locator("header").textContent())
+    .toContain("Select something to delete.");
+  expect(await hasLanding(page)).toBe(true);
+};
+
+const HEADING = "Shipping software across the fjords";
+const LEAD = "Northwind is the quiet backbone";
+
+test("the layers focus stays on its element, and Delete after another tab removed it does nothing", async () => {
+  await freshLanding("delete-row");
+  await elementRow(pageB, "h1").click();
+
+  await elementRow(pageA, "Nav").focus();
+  await pageA.keyboard.press("Alt+ArrowDown");
+  await expect
+    .poll(async () => {
+      const code = await landing(pageB);
+
+      return code.indexOf("<Nav />") - code.indexOf(HEADING);
+    })
+    .toBeGreaterThan(0);
+  expect(await focusedRow(pageA)).toBe("Nav");
+  await expect.poll(() => focusedRow(pageB)).toBe("h1");
+
+  await elementRow(pageA, "h1").click();
+  await pageA.keyboard.press("Delete");
+  await expect.poll(() => landing(pageB)).not.toContain(HEADING);
+  await expect.poll(() => focusedRow(pageB)).toBe("tree");
+
+  await pageB.keyboard.press("Delete");
+  await refused(pageB);
+  expect(await landing(pageB)).toContain(LEAD);
+}, 180_000);
+
+test("Delete after another tab removed the selected element never takes the artboard", async () => {
+  await freshLanding("delete-canvas");
+  const target: Target = { artboard: "landing", file: LANDING, page: pageB };
+  const heading = readLayers(await landing(pageB))[0]?.children[1]?.children[1];
+  await click(target, heading);
+
+  await elementRow(pageA, "h1").click();
+  await pageA.keyboard.press("Delete");
+  await expect.poll(() => landing(pageB)).not.toContain(HEADING);
+
+  await pageB.keyboard.press("Delete");
+  await refused(pageB);
+  await pageB.keyboard.press("Delete");
+  expect(await hasLanding(pageB)).toBe(true);
+
+  // Its title chooses the artboard itself.
+  await zoomTo(target, 0.5);
+  await boardOf(target).locator("[data-handle]").click();
+  await pageB.keyboard.press("Delete");
+  await expect.poll(() => hasLanding(pageA)).toBe(false);
 }, 180_000);
 
 test("neither tab threw", () => {

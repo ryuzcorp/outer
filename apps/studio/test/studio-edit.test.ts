@@ -574,8 +574,9 @@ test("copy, cut and paste move elements between artboards, and Delete removes el
   await page.keyboard.press("Delete");
   await expect
     .poll(() => page.locator("header").textContent())
-    .toContain("Press Delete again to delete the artboard.");
+    .toContain("Select something to delete.");
   expect(await hasSecond()).toBe(true);
+  await boardOf(secondTarget).locator("[data-handle]").click();
   await page.keyboard.press("Delete");
   await expect.poll(hasSecond).toBe(false);
   expect(await sourceOf(second.file)).toBe("");
@@ -588,7 +589,12 @@ test("copy, cut and paste move elements between artboards, and Delete removes el
     .locator('[data-layers] [role="treeitem"]', { hasText: /^Page 2$/u })
     .first();
 
+  // The keys standing on its row is not choosing it.
   await secondRow.focus();
+  await page.keyboard.press("Delete");
+  await expect.poll(header).toContain("Select something to delete.");
+  expect(await hasSecond()).toBe(true);
+  await secondRow.click();
   await page.keyboard.press("Delete");
   await expect.poll(hasSecond).toBe(false);
 }, 180_000);
@@ -1059,6 +1065,54 @@ test("the timeline names an element by its words, not by how they are written", 
   const selected = timeline.getByRole("region", { name: "Selected bar" });
   await expect.poll(() => selected.getByRole("heading").textContent()).toBe("<b> {x}");
   expect(await timeline.textContent()).not.toContain("&#");
+}, 180_000);
+
+/** The untouched sample, its landing page open. */
+const freshSample = async (): Promise<void> => {
+  await page.goto(`${app.url}/sample`, { waitUntil: "load" });
+  await page.waitForFunction(() => window.__studio && window.__studio.hosts.size > 0, null, {
+    timeout: 120_000,
+  });
+  await expect.poll(() => row("h1").count(), { timeout: 60_000 }).toBe(1);
+};
+
+const landing = (): Promise<string> => sourceOf("pages/landing.tsx");
+
+const hasBoard = (id: string): Promise<boolean> =>
+  page.evaluate(
+    (wanted) => window.__studio.state().manifest.artboards.some((entry) => entry.id === wanted),
+    id,
+  );
+
+const selectedTag = (): Promise<string | null> =>
+  page.evaluate(() => window.__studio.selected().element?.source.tag ?? null);
+
+const header = (): Promise<string | null> => page.locator("header").textContent();
+
+test("undo brings the selection back, and the artboard goes only once chosen itself", async () => {
+  await freshSample();
+  await row("h1").click();
+  await insert("box");
+  await expect.poll(selectedTag).toBe("div");
+  await page.keyboard.press("Control+z");
+  await expect.poll(selectedTag).toBe("h1");
+
+  await page.keyboard.press("Delete");
+  await expect.poll(landing).not.toContain("across the fjords");
+  await page.keyboard.press("Delete");
+  await expect.poll(header).toContain("Select something to delete.");
+  expect(await hasBoard("landing")).toBe(true);
+
+  await page.keyboard.press("Control+z");
+  await expect.poll(selectedTag).toBe("h1");
+
+  // Up from the heading, one element at a time, to the artboard itself.
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await expect.poll(selectedTag).toBe(null);
+  await page.keyboard.press("Delete");
+  await expect.poll(() => hasBoard("landing")).toBe(false);
 }, 180_000);
 
 test("the page never threw", () => {

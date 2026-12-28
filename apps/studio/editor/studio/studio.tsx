@@ -377,8 +377,18 @@ const pictureOf = (bitmap: ImageBitmap): HTMLCanvasElement => {
   return canvas;
 };
 
+/** How many past selections an undo can bring one back from. */
+const REMEMBERED = 50;
+
 /** Plain studio box: everything the render cycle must not subscribe to. */
 interface StudioBox {
+  /**
+   * What the person last chose, so Delete takes the artboard only when that
+   * was the artboard itself, never because a selection was lost.
+   */
+  chosen: "artboard" | "element" | null;
+  /** Past element selections, oldest first. */
+  readonly picked: { readonly board: string; readonly selection: Selection }[];
   readonly blankAttempts: Map<string, number>;
   readonly dropped: Set<string>;
   readonly needRev: Map<string, number>;
@@ -464,6 +474,8 @@ export const Studio = () => {
   const box = atom.lazy<StudioBox>(
     () => ({
       blankAttempts: new Map<string, number>(),
+      chosen: null,
+      picked: [],
       dragSend: { last: 0, pending: null, timer: 0 },
       dropped: new Set<string>(),
       /**
@@ -1105,6 +1117,7 @@ export const Studio = () => {
     playback.pause();
     box().direct?.hover(null);
     setSelection(null);
+    box().chosen = null;
     selectedId.set(id);
     box().pickTurn += 1;
 
@@ -1117,6 +1130,19 @@ export const Studio = () => {
     syncLive();
   };
 
+  /** The person chose an artboard itself: Delete may take it now. */
+  const choose = (id: string | null): void => {
+    select(id);
+    box().chosen = "artboard";
+  };
+
+  /** Let go of the elements and choose the selected artboard itself. */
+  const chooseBoard = (): void => {
+    setSelection(null);
+    box().chosen = "artboard";
+    sendPresence(selectedId());
+  };
+
   /** Change the element selection of the selected artboard. */
   const setSelection = (next: Selection | null): void => {
     const before = resolve(selection());
@@ -1124,6 +1150,14 @@ export const Studio = () => {
     box().typing = false;
     const id = selectedId();
     const after = resolve(next);
+
+    if (next !== null && id !== null) {
+      box().chosen = "element";
+
+      if (box().picked.push({ board: id, selection: next }) > REMEMBERED) {
+        box().picked.shift();
+      }
+    }
 
     const moved =
       before?.file !== after?.file ||
@@ -1147,6 +1181,12 @@ export const Studio = () => {
 
     const at = start === null ? null : studio.anchor(file, start);
     setSelection(at === null ? null : { at, copy });
+
+    // Removing something is not choosing the artboard.
+    if (at === null && box().chosen === "artboard") {
+      box().chosen = null;
+    }
+
     sendPresence(id);
     direct().outline();
   };
@@ -1176,8 +1216,17 @@ export const Studio = () => {
           })
         : null;
 
+      // Empty space is the artboard's own.
+      if (!hit.mark) {
+        chooseBoard();
+
+        return;
+      }
+
+      // An element the sources no longer have chooses nothing.
       if (!target || sourceAt(target.file, target.start) === null) {
         setSelection(null);
+        box().chosen = null;
         sendPresence(id);
 
         return;
@@ -1321,6 +1370,7 @@ export const Studio = () => {
 
     if (selectedId() === id) {
       setSelection(null);
+      box().chosen = null;
       sendPresence(id);
     }
 
@@ -1532,14 +1582,39 @@ export const Studio = () => {
     void changed(ids, liveSet());
   };
 
+  /** Select again the latest past selection of this artboard still there. */
+  const bringBack = (): void => {
+    const id = selectedId();
+
+    const last = box().picked.findLast(
+      (entry) => entry.board === id && resolve(entry.selection) !== null,
+    );
+
+    if (last) {
+      setSelection(last.selection);
+      sendPresence(id);
+      direct().outline();
+    }
+  };
+
   const undo = (): boolean => {
     const before = studio.state().files;
+    const held = selection();
+
+    // Only what the person's own step takes away comes back, never what
+    // someone else removed.
+    const mine = box().chosen === "element" && (held === null || resolve(held) !== null);
 
     if (!studio.undo()) {
       return false;
     }
 
     checkDrafts();
+
+    if (mine && resolve(selection()) === null) {
+      bringBack();
+    }
+
     const ids = studio.touchedBy(filesChanged(before, studio.state().files));
 
     touchLive(ids);
@@ -1730,6 +1805,8 @@ export const Studio = () => {
     state.commands ??= createCommands({
       apply: applyText,
       board: boardNow,
+      boardChosen: () => box().chosen === "artboard",
+      chooseBoard,
       element: () => resolve(selection()),
       model: state.model,
       reveal: panTo,
@@ -1807,7 +1884,7 @@ export const Studio = () => {
       retire: onRetired,
       retry: onRetry,
       seedOf,
-      select,
+      select: choose,
       setPan: (x, y) => pan.set({ x, y }),
       setZoom,
       undo,
@@ -2320,8 +2397,16 @@ export const Studio = () => {
                 selectElement(board.file, start);
               }
             }}
+            onNothing={() => commands().refuseRemove()}
             onRemove={(start) => commands().remove(start)}
-            onRemoveArtboard={(id) => commands().artboard.remove(id)}
+            onRemoveArtboard={(id) => {
+              // The keys can stand on a row nobody chose.
+              if (id === selectedId() && box().chosen === "artboard") {
+                commands().artboard.remove(id);
+              } else {
+                commands().refuseRemove();
+              }
+            }}
             onRename={(id, name) => commands().artboard.rename(id, name)}
             onSelect={(id) => {
               const board = studio.state().manifest.artboards.find((entry) => entry.id === id);
@@ -2330,7 +2415,7 @@ export const Studio = () => {
                 panTo(id);
               }
 
-              select(id);
+              choose(id);
             }}
             selected={selectedId()}
           />
