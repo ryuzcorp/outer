@@ -96,3 +96,67 @@ test("each canvas node names the element of the artboard that draws it", () => {
     [1, startOf(page, "Button>Start"), true],
   ]);
 });
+
+const art = `import * as stylex from "@stylexjs/stylex";
+
+const fade = stylex.keyframes({ from: { opacity: 0 }, to: { opacity: 1 } });
+
+const styles = stylex.create({
+  art: {
+    animationName: fade,
+    content: '"fade"',
+    transitionProperty: "fade",
+    fontFamily: \`fade,
+fade\`,
+  },
+});
+
+export default function Art() {
+  return (
+    <main>
+      <pre {...stylex.attrs(styles.art)}>
+        {\`a
+  b\`}
+      </pre>
+    </main>
+  );
+}
+`;
+
+test("a paste indents the code and renames the keyframes, never what is in quotes", () => {
+  // The names are taken here, by keyframes that move something else.
+  const taken = `import * as stylex from "@stylexjs/stylex";
+
+const fade = stylex.keyframes({ to: { rotate: "1turn" } });
+
+const styles = stylex.create({
+  art: { animationName: fade },
+});
+
+export default function Other() {
+  return (
+    <div>
+      <section {...stylex.attrs(styles.art)}>
+      </section>
+    </div>
+  );
+}
+`.replaceAll("\n", "\r\n");
+
+  const clipping = copyElement(art, "pages/art.tsx", startOf(art, "pre"));
+
+  const { source } = pasteElement(
+    taken,
+    "other.tsx",
+    clipping,
+    startOf(taken, "section"),
+    "inside",
+  );
+
+  compileEntries(new Map([["other.tsx", source]]), ["other.tsx"]);
+  expect(source).toContain("animationName: fade2,");
+  expect(source).toContain(`content: '"fade"',\r\n`);
+  expect(source).toContain('transitionProperty: "fade",\r\n');
+  expect(source).toContain("fontFamily: `fade,\nfade`,\r\n");
+  expect(source).toContain("{`a\n  b`}\r\n        </pre>");
+});

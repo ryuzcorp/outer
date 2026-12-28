@@ -591,10 +591,10 @@ export const insertElement = (
 };
 
 /** Spans whose line breaks are part of a string. */
-export const stringsIn = (source: string, element: JSXElement): Span[] => {
+export const stringsIn = (source: string, root: Node): Span[] => {
   const spans: Span[] = [];
 
-  walk([element], (node) => {
+  walk([root], (node) => {
     if (node.type === "TemplateLiteral" || isStringLiteral(source, node)) {
       spans.push(node);
     }

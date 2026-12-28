@@ -80,7 +80,7 @@ export const keysOf = (source: string, object: ObjectExpression): string[] =>
   );
 
 /** Whether an identifier reads a binding, rather than naming a key or one. */
-const isReference = (node: Node, parent: Node | undefined): boolean => {
+export const isReference = (node: Node, parent: Node | undefined): boolean => {
   switch (parent?.type) {
     case "MemberExpression": {
       return parent.computed || parent.property !== node;
@@ -410,7 +410,7 @@ export class Declarations {
 
     const name = this.freeName(base);
     const newline = newlineOf(this.tree.source);
-    this.constants.push(`const ${name} = ${callee}(${body.replaceAll("\n", newline)});`);
+    this.constants.push(`const ${name} = ${callee}(${body.replaceAll(/\r?\n/gu, newline)});`);
 
     return name;
   }

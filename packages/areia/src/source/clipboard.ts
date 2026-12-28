@@ -7,7 +7,14 @@ import type { Node, Span } from "oxc-parser";
 
 import { AreiaError } from "../runtime/error.ts";
 import { importedNames, keyOf, moduleOf, sliceOf, walk } from "./parse.ts";
-import { Declarations, propertyOf, referencesIn, sheetsOf, taggedKey } from "./sheet.ts";
+import {
+  Declarations,
+  isReference,
+  propertyOf,
+  referencesIn,
+  sheetsOf,
+  taggedKey,
+} from "./sheet.ts";
 import type { EditOptions, Sheet } from "./sheet.ts";
 import { editsOf, newlineOf, reindent, splice } from "./splice.ts";
 import type { Splice } from "./splice.ts";
@@ -27,19 +34,28 @@ interface Needed {
   readonly imported: string | null;
 }
 
-/** A name in the markup to rewrite: an import, a style or `stylex.attrs`. */
+/** A name in copied code to rewrite: an import, keyframes, a style or `stylex.attrs`. */
 interface Reference extends Span {
   readonly name: string;
+  /** `{ name }` in an object, so the key stays when the name changes. */
+  readonly shorthand: boolean;
+}
+
+/** A piece of copied code, its own indentation taken off every line. */
+interface Snippet {
+  readonly text: string;
+  readonly references: readonly Reference[];
+  /** Where its strings are: their lines are content, not layout. */
+  readonly strings: readonly Span[];
 }
 
 export interface Clipping {
-  /** The element with its own indentation taken off every line. */
-  readonly markup: string;
+  /** The element. */
+  readonly markup: Snippet;
   readonly tag: string;
-  readonly references: readonly Reference[];
   readonly imports: ReadonlyMap<string, Needed>;
-  /** `styles.title` to its key and object text. */
-  readonly styles: ReadonlyMap<string, { readonly key: string; readonly body: string }>;
+  /** `styles.title` to its key and object. */
+  readonly styles: ReadonlyMap<string, Snippet & { readonly key: string }>;
   readonly keyframes: ReadonlyMap<string, string>;
 }
 
@@ -163,11 +179,35 @@ const keyframesBody = (tree: Tree, name: string): string | null => {
   return null;
 };
 
-/** `node`'s text, its later lines moved back to no indentation. */
-const outdented = (source: string, node: Span): string => {
-  const moved = splice(source, reindent(source, node, "", []));
+/** The reference an identifier makes, as `name` is known where it was copied. */
+const referenceAt = (tree: Tree, node: Node, name: string): Reference => {
+  const parent = tree.parents.get(node);
 
-  return moved.source.slice(node.start, moved.at(node.end));
+  return {
+    end: node.end,
+    name,
+    shorthand: parent?.type === "Property" && parent.shorthand,
+    start: node.start,
+  };
+};
+
+/** `node`'s text, its later lines moved back to no indentation. */
+const snippetOf = (source: string, node: Node, references: readonly Reference[]): Snippet => {
+  const strings = stringsIn(source, node);
+  const moved = splice(source, reindent(source, node, "", strings));
+  const from = node.start;
+
+  const shifted = <Spanned extends Span>(span: Spanned): Spanned => ({
+    ...span,
+    end: moved.at(span.end) - from,
+    start: moved.at(span.start) - from,
+  });
+
+  return {
+    references: references.toSorted((a, b) => a.start - b.start).map(shifted),
+    strings: strings.map(({ end, start }) => shifted({ end, start })),
+    text: moved.source.slice(from, moved.at(node.end)),
+  };
 };
 
 /** What a copied style reads: keyframes of its file and imports. */
@@ -176,8 +216,9 @@ const styleNeeds = (
   value: Node,
   imports: ReadonlyMap<string, Needed>,
   clipping: { imports: Map<string, Needed>; keyframes: Map<string, string> },
-): void => {
+): Reference[] => {
   const own = boundNames(tree, value);
+  const needs = new Set<string>();
 
   for (const name of referencesIn(tree, [value]).names) {
     if (own.has(name)) {
@@ -189,14 +230,30 @@ const styleNeeds = (
 
     if (needed) {
       clipping.imports.set(name, needed);
+      needs.add(name);
     } else if (frames === null) {
       if (boundNames(tree, null).has(name)) {
         throw new AreiaError("EDIT_LOCKED", BOUND);
       }
     } else {
       clipping.keyframes.set(name, frames);
+      needs.add(name);
     }
   }
+
+  const references: Reference[] = [];
+
+  walk([value], (node) => {
+    if (
+      node.type === "Identifier" &&
+      needs.has(node.name) &&
+      isReference(node, tree.parents.get(node))
+    ) {
+      references.push(referenceAt(tree, node, node.name));
+    }
+  });
+
+  return references;
 };
 
 /** `styles.key` in a local sheet, with its entry. */
@@ -240,7 +297,7 @@ export const copyElement = (source: string, file: string, start: number): Clippi
   const clipping = {
     imports: new Map<string, Needed>(),
     keyframes: new Map<string, string>(),
-    styles: new Map<string, { key: string; body: string }>(),
+    styles: new Map<string, Snippet & { key: string }>(),
   };
 
   walk([element], (node) => {
@@ -248,14 +305,15 @@ export const copyElement = (source: string, file: string, start: number): Clippi
 
     if (style && node.type === "MemberExpression") {
       styled.add(node.object);
-      found.push({ end: node.end, name: style.ref, start: node.start });
+      found.push({ end: node.end, name: style.ref, shorthand: false, start: node.start });
 
       if (!clipping.styles.has(style.ref)) {
+        const needs = styleNeeds(tree, style.value, imports, clipping);
+
         clipping.styles.set(style.ref, {
-          body: outdented(source, style.value),
+          ...snippetOf(source, style.value, needs),
           key: style.key,
         });
-        styleNeeds(tree, style.value, imports, clipping);
       }
     }
   });
@@ -279,26 +337,16 @@ export const copyElement = (source: string, file: string, start: number): Clippi
     const needed = imports.get(name);
 
     if (needed) {
-      found.push({ end: node.end, name, start: node.start });
+      found.push(referenceAt(tree, node, name));
       clipping.imports.set(name, needed);
     } else if (bound.has(name)) {
       throw new AreiaError("EDIT_LOCKED", BOUND);
     }
   });
 
-  const moved = splice(source, reindent(source, element, "", stringsIn(source, element)));
-  const from = element.start;
-
   return {
     ...clipping,
-    markup: moved.source.slice(from, moved.at(element.end)),
-    references: found
-      .map((reference) => ({
-        end: moved.at(reference.end) - from,
-        name: reference.name,
-        start: moved.at(reference.start) - from,
-      }))
-      .toSorted((a, b) => a.start - b.start),
+    markup: snippetOf(source, element, found),
     tag: tagName(tree, element),
   };
 };
@@ -404,16 +452,34 @@ const importsFor = (
   return { renames, splices } satisfies Imports;
 };
 
-/** Markup with its names rewritten for the file it lands in. */
-const renamed = (clipping: Clipping, names: ReadonlyMap<string, string>): string =>
-  splice(
-    clipping.markup,
-    clipping.references.flatMap(({ end, name, start }): Splice[] => {
-      const next = names.get(name);
+/**
+ * Copied code with its names rewritten for the file it lands in, its lines
+ * ended and indented as they are there. Strings stay as they were.
+ */
+const written = (
+  { references, strings, text }: Snippet,
+  names: ReadonlyMap<string, string>,
+  newline: string,
+  indent: string,
+): string => {
+  const splices = references.flatMap(({ end, name, shorthand, start }): Splice[] => {
+    const next = names.get(name);
 
-      return next === undefined || next === name ? [] : [{ end, start, text: next }];
-    }),
-  ).source;
+    return next === undefined || next === name
+      ? []
+      : [{ end, start, text: shorthand ? `${name}: ${next}` : next }];
+  });
+
+  for (const { 0: found, index } of text.matchAll(/\r?\n/gu)) {
+    if (strings.every(({ end, start }) => index < start || index >= end)) {
+      const end = index + found.length;
+      const blank = /^(?:\r?\n|$)/u.test(text.slice(end));
+      splices.push({ end, start: index, text: blank ? newline : newline + indent });
+    }
+  }
+
+  return splice(text, splices).source;
+};
 
 export const pasteElement = (
   source: string,
@@ -441,26 +507,19 @@ export const pasteElement = (
     options?.tag,
   );
 
-  for (const [ref, { key, body }] of clipping.styles) {
-    let text = body;
+  const names = new Map([...renames, ...frames]);
 
-    for (const [name, next] of [...frames, ...renames]) {
-      const whole = name.replaceAll("$", String.raw`\$`);
-      text = text.replaceAll(new RegExp(String.raw`(?<![.\w$])${whole}(?![\w$])`, "gu"), next);
-    }
-
-    renames.set(
+  for (const [ref, style] of clipping.styles) {
+    names.set(
       ref,
-      declarations.addStyle(key, (indent) => text.replaceAll("\n", `${newline}${indent}`)),
+      declarations.addStyle(style.key, (indent) => written(style, names, newline, indent)),
     );
   }
-
-  const markup = renamed(clipping, renames);
 
   const splices = [
     ...imports,
     ...declarations.splices(),
-    ...placement(tree, slot, (indent) => markup.replaceAll("\n", `\n${indent}`)),
+    ...placement(tree, slot, (indent) => written(clipping.markup, names, newline, indent)),
   ];
 
   const placed = splice(source, splices);
