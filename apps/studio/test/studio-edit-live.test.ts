@@ -524,9 +524,11 @@ const activeRow = (page: Page): Promise<string | null> =>
       ?.getAttribute("aria-activedescendant");
 
     const row =
-      id === null || id === undefined || id === "" ? null : document.querySelector(`#${id}`);
+      id === null || id === undefined || id === ""
+        ? null
+        : document.querySelector(`#${CSS.escape(id)}`);
 
-    if (row) {
+    if (row instanceof HTMLElement) {
       return row.dataset["row"] ?? null;
     }
 

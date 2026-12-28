@@ -1193,9 +1193,11 @@ const treeRow = (): Promise<string | null> =>
       ?.getAttribute("aria-activedescendant");
 
     const match =
-      id === null || id === undefined || id === "" ? null : document.querySelector(`#${id}`);
+      id === null || id === undefined || id === ""
+        ? null
+        : document.querySelector(`#${CSS.escape(id)}`);
 
-    return match?.dataset["row"] ?? null;
+    return match instanceof HTMLElement ? (match.dataset["row"] ?? null) : null;
   });
 
 test("the layers tree is the only tab stop and arrows name the active row", async () => {
