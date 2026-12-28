@@ -516,16 +516,21 @@ const landing = (page: Page): Promise<string> =>
 const elementRow = (page: Page, tag: string): Locator =>
   page.locator(`[data-layers] [role="treeitem"][data-row="${tag}"]`).first();
 
-/** The row the keys would act on, or the role of whatever else has the focus. */
-const focusedRow = (page: Page): Promise<string | null> =>
+/** The tag of the row the tree names, or the role with DOM focus. */
+const activeRow = (page: Page): Promise<string | null> =>
   page.evaluate(() => {
-    const active = document.activeElement;
+    const id = document
+      .querySelector('[data-layers] [role="tree"]')
+      ?.getAttribute("aria-activedescendant");
 
-    if (active instanceof HTMLElement && active.dataset["row"] !== undefined) {
-      return active.dataset["row"];
+    const row =
+      id === null || id === undefined || id === "" ? null : document.querySelector(`#${id}`);
+
+    if (row) {
+      return row.dataset["row"] ?? null;
     }
 
-    return active?.getAttribute("role") ?? null;
+    return document.activeElement?.getAttribute("role") ?? null;
   });
 
 const hasLanding = (page: Page): Promise<boolean> =>
@@ -547,7 +552,7 @@ test("the layers focus stays on its element, and Delete after another tab remove
   await freshLanding("delete-row");
   await elementRow(pageB, "h1").click();
 
-  await elementRow(pageA, "Nav").focus();
+  await elementRow(pageA, "Nav").click();
   await pageA.keyboard.press("Alt+ArrowDown");
   await expect
     .poll(async () => {
@@ -556,13 +561,13 @@ test("the layers focus stays on its element, and Delete after another tab remove
       return code.indexOf("<Nav />") - code.indexOf(HEADING);
     })
     .toBeGreaterThan(0);
-  expect(await focusedRow(pageA)).toBe("Nav");
-  await expect.poll(() => focusedRow(pageB)).toBe("h1");
+  expect(await activeRow(pageA)).toBe("Nav");
+  await expect.poll(() => activeRow(pageB)).toBe("h1");
 
   await elementRow(pageA, "h1").click();
   await pageA.keyboard.press("Delete");
   await expect.poll(() => landing(pageB)).not.toContain(HEADING);
-  await expect.poll(() => focusedRow(pageB)).toBe("tree");
+  await expect.poll(() => activeRow(pageB)).toBe("tree");
 
   await pageB.keyboard.press("Delete");
   await refused(pageB);

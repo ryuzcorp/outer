@@ -178,7 +178,7 @@ test("elements are inserted where the selection says, ready to type", async () =
 }, 180_000);
 
 test("the layers list reorders by keyboard and by dragging", async () => {
-  await row("h2").focus();
+  await row("h2").click();
   await page.keyboard.press("Alt+ArrowDown");
   await expect.poll(tags).toBe("h1 p h2 button div(div div)");
 
@@ -1126,8 +1126,8 @@ test("a held Delete removes only one layers row", async () => {
   const before = await spanCount();
   expect(before).toBeGreaterThan(1);
 
-  // The keys stand on the first span without choosing anything.
-  await row("span").focus();
+  // The keys stand on the first span; holding Delete removes only one row.
+  await row("span").click();
   await page.keyboard.down("Delete");
   await page.keyboard.down("Delete");
   await page.keyboard.up("Delete");
@@ -1185,10 +1185,32 @@ test("Seconds takes 7,5 and 8s, and refuses words with a reason", async () => {
   expect(await duration()).toBe(8000);
 }, 180_000);
 
-test("one layers row stays in the tab order when the focused one scrolls away", async () => {
+/** The tag of the row the layers tree names. */
+const treeRow = (): Promise<string | null> =>
+  page.evaluate(() => {
+    const id = document
+      .querySelector('[data-layers] [role="tree"]')
+      ?.getAttribute("aria-activedescendant");
+
+    const match =
+      id === null || id === undefined || id === "" ? null : document.querySelector(`#${id}`);
+
+    return match?.dataset["row"] ?? null;
+  });
+
+test("the layers tree is the only tab stop and arrows name the active row", async () => {
   await freshSample();
 
-  // Selected on the canvas, so Layers never activates its row to keep it rendered.
+  const tabbables = (): Promise<readonly string[]> =>
+    page.evaluate(() =>
+      [...document.querySelectorAll("[data-layers] [tabindex]")].map(
+        (entry) => `${entry.getAttribute("tabindex")}:${entry.getAttribute("role")}`,
+      ),
+    );
+
+  await expect.poll(tabbables).toEqual(["0:tree"]);
+
+  // Selected on the canvas, without touching the tree.
   const landingTarget = { artboard: "landing", file: "pages/landing.tsx", page };
   const heading = readLayers(await landing())[0]?.children[1]?.children[1];
   await click(landingTarget, heading);
@@ -1205,8 +1227,16 @@ test("one layers row stays in the tab order when the focused one scrolls away", 
 
     scrollable?.scrollTo({ top: scrollable?.scrollHeight ?? 0 });
   });
+  await expect.poll(tabbables).toEqual(["0:tree"]);
 
-  await expect.poll(() => page.locator('[data-layers] [tabindex="0"]').count()).toBe(1);
+  // Arrows move the active row and name it.
+  await page.locator('[data-layers] [role="tree"]').focus();
+  await page.keyboard.press("End");
+
+  const lastBoard = (): Promise<string | null> =>
+    page.evaluate(() => window.__studio.state().manifest.artboards.at(-1)?.id ?? null);
+
+  await expect.poll(treeRow).toBe(await lastBoard());
 }, 180_000);
 
 test("the page never threw", () => {

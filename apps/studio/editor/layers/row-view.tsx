@@ -26,6 +26,7 @@ import type { IconNode } from "lucide";
 import { ariaFlag } from "../aria.ts";
 import { Icon } from "../icon.tsx";
 import { kindName } from "./names.ts";
+import { rowId } from "./rows.ts";
 import type { Row } from "./rows.ts";
 
 export const ROW_HEIGHT = 28;
@@ -63,10 +64,6 @@ const styles = stylex.create({
     gap: 6,
     height: ROW_HEIGHT,
     left: 4,
-    outlineColor: colors.ring,
-    outlineOffset: -2,
-    outlineStyle: { default: "none", ":focus-visible": "solid" },
-    outlineWidth: 2,
     paddingRight: 8,
     position: "absolute",
     right: 4,
@@ -74,6 +71,12 @@ const styles = stylex.create({
   },
   rowHover: { backgroundColor: { default: null, ":hover": colors.accent } },
   rowSelected: { backgroundColor: colors.accent, color: colors.accentForeground, fontWeight: 600 },
+  ring: {
+    outlineColor: colors.ring,
+    outlineOffset: -2,
+    outlineStyle: "solid",
+    outlineWidth: 2,
+  },
 });
 
 const HEADING = /^h[1-6]$/u;
@@ -105,9 +108,7 @@ const boardIcon = (board: Artboard): IconNode => {
 
 export interface RowActions {
   readonly choose: (row: Row) => void;
-  readonly focus: (row: Row) => void;
   readonly hover: (row: Row) => void;
-  readonly key: (event: KeyboardEvent, index: number) => void;
   readonly press: (event: PointerEvent, row: Row) => void;
   readonly toggle: (row: Row) => void;
   readonly renameStart: (row: Row) => void;
@@ -118,11 +119,10 @@ export interface RowViewProps {
   readonly row: Row;
   /** The source of the open artboard, to name its elements by kind. */
   readonly code: string;
-  readonly index: number;
   readonly top: number;
   readonly selected: boolean;
-  /** The row the tab key lands on. */
-  readonly tabbable: boolean;
+  /** The tree's keyboard focus shows on the active row. */
+  readonly ring: boolean;
   readonly renaming: boolean;
   /** A drag would put the element inside this one. */
   readonly inside: boolean;
@@ -196,19 +196,17 @@ export const RowView = (props: RowViewProps) => {
         styles.row,
         selected ? styles.rowSelected : styles.rowHover,
         props.inside && styles.inside,
+        props.ring && styles.ring,
       )}
       aria-expanded={row.expanded === null ? undefined : ariaFlag(row.expanded)}
       aria-level={row.level}
       aria-posinset={row.position}
       aria-selected={ariaFlag(selected)}
       aria-setsize={row.setSize}
-      data-index={props.index}
-      data-key={row.key}
       data-row={row.kind === "artboard" ? row.board.id : row.layer.tag}
+      id={rowId(row.key)}
       onclick={() => actions.choose(row)}
       ondblclick={() => actions.renameStart(row)}
-      onfocus={() => actions.focus(row)}
-      onkeydown={(event: KeyboardEvent) => actions.key(event, props.index)}
       onpointerdown={(event: PointerEvent) => actions.press(event, row)}
       onpointerenter={() => actions.hover(row)}
       role="treeitem"
@@ -216,7 +214,6 @@ export const RowView = (props: RowViewProps) => {
         paddingLeft: `${String(4 + (row.level - 1) * INDENT)}px`,
         top: `${String(props.top)}px`,
       }}
-      tabindex={props.tabbable ? 0 : -1}
     >
       <span
         {...stylex.attrs(styles.chevron)}

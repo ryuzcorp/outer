@@ -84,6 +84,10 @@ export const isContainer = (layer: Layer, code: string): boolean => {
 
 export const layerKey = (path: readonly number[]): string => `l:${path.join(".")}`;
 
+/** The row's DOM id, naming it for the tree's active descendant. */
+export const rowId = (key: string): string =>
+  `layers-row-${key.replaceAll(/[^a-z0-9_-]+/giu, "-")}`;
+
 /**
  * The visible rows: every artboard, and under the selected one its element
  * tree except the branches the person closed.

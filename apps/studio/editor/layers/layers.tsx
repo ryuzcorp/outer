@@ -8,12 +8,10 @@
 import * as stylex from "@stylexjs/stylex";
 import {
   Virtualizer,
-  defaultRangeExtractor,
   elementScroll,
   observeElementOffset,
   observeElementRect,
 } from "@tanstack/virtual-core";
-import type { Range } from "@tanstack/virtual-core";
 import type { Layer, Place } from "areia/source";
 import type { Artboard } from "areia/stage";
 import { button } from "coatx/button";
@@ -24,11 +22,9 @@ import { PanelLeftClose } from "lucide";
 import { Icon } from "../icon.tsx";
 import { startRowDrag } from "./drag.ts";
 import type { Drop, RowDragging } from "./drag.ts";
-import { treeKey } from "./keys.ts";
-import type { TreeKey } from "./keys.ts";
 import { INDENT, ROW_HEIGHT, RowView } from "./row-view.tsx";
 import type { RowActions } from "./row-view.tsx";
-import { buildRows } from "./rows.ts";
+import { buildRows, rowId } from "./rows.ts";
 import type { Row } from "./rows.ts";
 
 const styles = stylex.create({
@@ -112,8 +108,6 @@ interface Box {
   release: (() => void) | null;
   rows: readonly Row[];
   active: Active | null;
-  /** Who held the keys at the last render, while the page still showed it. */
-  focusNode: HTMLElement | null;
   tree: HTMLElement | null;
   /** The last selection scrolled into view. */
   shown: string | null;
@@ -132,21 +126,91 @@ const selectedRow = (rows: readonly Row[], props: LayersProps): string | null =>
   return element?.key ?? (props.selected === null ? null : `a:${props.selected}`);
 };
 
-/**
- * The row the Tab key lands on, among the rendered ones: the wanted row
- * when it is on screen, else the first row on screen. There is always
- * exactly one.
- */
-const tabbableRow = (
+/** The arrows that move the active row to another one. */
+const isArrow = (key: string): boolean =>
+  key === "ArrowDown" || key === "ArrowUp" || key === "End" || key === "Home";
+
+/** Alt+Up and Alt+Down step the active element past its sibling. */
+const altStep = (
+  event: KeyboardEvent,
+  row: Row | null,
+  step: (row: Row, by: -1 | 1) => void,
+): void => {
+  const { key } = event;
+
+  if ((key === "ArrowUp" || key === "ArrowDown") && row?.kind === "layer") {
+    event.preventDefault();
+    event.stopPropagation();
+    step(row, key === "ArrowUp" ? -1 : 1);
+  }
+};
+
+/** Where an arrow moves the active row: a neighbor, an end, or the selection. */
+const arrowTo = (
   rows: readonly Row[],
-  rendered: readonly number[],
-  wanted: string | null,
-): string | null => {
-  if (wanted !== null && rendered.some((index) => rows[index]?.key === wanted)) {
-    return wanted;
+  at: number,
+  selectedKey: string | null,
+  key: string,
+): number => {
+  const base =
+    at === -1
+      ? Math.max(
+          0,
+          rows.findIndex((entry) => entry.key === selectedKey),
+        )
+      : at;
+
+  if (key === "ArrowDown") {
+    return Math.min(rows.length - 1, base + 1);
   }
 
-  return rendered.map((index) => rows[index]?.key).find((key) => key !== undefined) ?? null;
+  if (key === "ArrowUp") {
+    return Math.max(0, base - 1);
+  }
+
+  if (key === "End") {
+    return rows.length - 1;
+  }
+
+  return 0;
+};
+
+/** Open or close the active branch, or move onto the branch beside it. */
+const branchActive = (
+  row: Row,
+  at: number,
+  forward: boolean,
+  setOpen: (row: Row, open: boolean) => void,
+  show: (index: number) => void,
+): void => {
+  if (forward) {
+    if (row.expanded === false) {
+      setOpen(row, true);
+    } else if (row.expanded === true) {
+      show(at + 1);
+    }
+
+    return;
+  }
+
+  if (row.expanded === true) {
+    setOpen(row, false);
+  } else if (row.parent !== -1) {
+    show(row.parent);
+  }
+};
+
+/** Delete the active row's element, or refuse when no row is active. */
+const removeActiveRow = (now: () => LayersProps, rows: readonly Row[], at: number): void => {
+  const row = rows[at] ?? null;
+
+  if (!row) {
+    now().onNothing();
+  } else if (row.kind === "artboard") {
+    now().onRemoveArtboard(row.board.id);
+  } else {
+    now().onRemove(row.layer.start);
+  }
 };
 
 /** Where the active row is now; -1 once it is gone. */
@@ -170,90 +234,10 @@ const activeIndex = (
     : rows.findIndex((row) => row.kind === "layer" && row.layer.start === start);
 };
 
-/** How often a lost focus waits for its row to render before giving up. */
-const SETTLE_TRIES = 20;
-
 /**
- * Focus the active row's node once it is in the page. The node carries its
- * row's key, so a commit that has not landed yet cannot pass off another
- * row for it: without a match this tries again.
- */
-const settleRow = (box: Box, selected: string | null, tries: number): void => {
-  const { active, tree } = box;
-
-  if (!tree || document.activeElement instanceof HTMLInputElement) {
-    return;
-  }
-
-  const index = activeIndex(box.rows, active, selected);
-
-  if (index === -1) {
-    return;
-  }
-
-  const key = box.rows[index]?.key;
-  const wanted = tree.querySelector<HTMLElement>(`[data-index="${String(index)}"]`);
-
-  if (wanted && wanted.dataset.key === key) {
-    if (document.activeElement !== wanted) {
-      wanted.focus({ preventScroll: true });
-    }
-  } else if (tries > 0) {
-    queueMicrotask(() => settleRow(box, selected, tries - 1));
-  }
-};
-
-/**
- * Put the focus back where the keys were. An edit can remount the focused
- * row, which drops the focus to the page, or reuse its node for another
- * element; the render remembered who held the keys while their row still
- * stood for their element.
- */
-const settle = (box: Box, selected: string | null): void => {
-  // The keys were elsewhere at the last render: nothing here may take them.
-  if (box.focusNode === null) {
-    return;
-  }
-
-  box.focusNode = null;
-
-  const { active, tree } = box;
-
-  if (!tree || document.activeElement instanceof HTMLInputElement) {
-    return;
-  }
-
-  const focus = document.activeElement;
-
-  // Deliberately elsewhere: the canvas, the inspector, a button.
-  if (focus !== document.body && !tree.contains(focus)) {
-    return;
-  }
-
-  const index = activeIndex(box.rows, active, selected);
-  const want = index === -1 ? null : (box.rows[index]?.key ?? null);
-
-  // Still on the element's own row.
-  if (want !== null && focus instanceof HTMLElement && focus.dataset.key === want) {
-    return;
-  }
-
-  if (want === null) {
-    // The element is gone: the tree takes the keys, with no row to hit.
-    tree.focus({ preventScroll: true });
-
-    return;
-  }
-
-  // On a row that now stands for another element, or on the bare page.
-  settleRow(box, selected, SETTLE_TRIES);
-};
-
-/**
- * Follow a render with what only a render can see: who holds the keys while
- * the page still shows them, so a settle can put the focus back when their
- * row is gone or stands for another element; scroll a new selection into
- * view; refresh a drag when someone else changed the rows.
+ * Follow a render with what only the render knows: refresh a drag when
+ * someone else changed the rows, and scroll a new selection into view.
+ * DOM focus stays on the tree itself throughout.
  */
 const syncTree = (
   state: Box,
@@ -269,11 +253,6 @@ const syncTree = (
     state.built = built;
     queueMicrotask(() => state.drag?.refresh());
   }
-
-  const focus = document.activeElement;
-  state.focusNode =
-    focus instanceof HTMLElement && state.tree?.contains(focus) === true ? focus : null;
-  queueMicrotask(() => settle(state, props.selected));
 
   if (selectedKey === state.shown || !virtual) {
     return;
@@ -292,13 +271,14 @@ export const Layers = (props: LayersProps) => {
   const closed = atom<ReadonlySet<string>>(new Set());
   const renaming = atom<string | null>(null);
   const drop = atom<Drop | null>(null);
+  /** The tree keeps DOM focus; the ring follows the keyboard onto the active row. */
+  const visible = atom(false);
 
   const box = atom.lazy<Box>(
     () => ({
       active: null,
       built: "",
       drag: null,
-      focusNode: null,
       props: null,
       release: null,
       rows: [],
@@ -330,13 +310,6 @@ export const Layers = (props: LayersProps) => {
     observeElementRect,
     onChange: rerender,
     overscan: 8,
-    // The active row stays rendered, so scrolling never takes its focus.
-    rangeExtractor: (range: Range) => {
-      const shown = defaultRangeExtractor(range);
-      const at = activeIndex(box().rows, box().active, now().selected);
-
-      return at === -1 || shown.includes(at) ? shown : [...shown, at].toSorted((a, b) => a - b);
-    },
     scrollToFn: elementScroll,
   });
 
@@ -412,13 +385,13 @@ export const Layers = (props: LayersProps) => {
     }
   };
 
-  const focusRow = (index: number): void => {
+  /** Make a row active and bring it into view. */
+  const show = (index: number): void => {
     const row = box().rows[index];
 
     if (row) {
       activate(row);
       box().virtual?.scrollToIndex(index, { align: "auto" });
-      settleRow(box(), props.selected, SETTLE_TRIES);
     }
   };
 
@@ -449,10 +422,18 @@ export const Layers = (props: LayersProps) => {
     }
 
     move(row.layer.start, target.layer.start, by === -1 ? "before" : "after");
+
+    const activeAt = activeIndex(box().rows, box().active, now().selected);
+
+    if (activeAt !== -1) {
+      box().virtual?.scrollToIndex(activeAt, { align: "auto" });
+    }
   };
 
+  /** A press makes the row active and keeps DOM focus on the tree. */
   const choose = (row: Row): void => {
     activate(row);
+    box().tree?.focus({ preventScroll: true });
 
     if (row.kind === "artboard") {
       now().onSelect(row.board.id);
@@ -461,91 +442,83 @@ export const Layers = (props: LayersProps) => {
     }
   };
 
-  const run = (action: TreeKey, row: Row): void => {
-    switch (action.do) {
-      case "focus": {
-        focusRow(action.index);
-        break;
+  /** The tree's keys act on the active row; arrows move it. */
+  const onTreeKey = (event: KeyboardEvent): void => {
+    // Typing a new artboard name belongs to the input.
+    if (event.target instanceof HTMLInputElement) {
+      return;
+    }
+
+    if (event.ctrlKey || event.metaKey) {
+      return;
+    }
+
+    const activeAt = activeIndex(box().rows, box().active, now().selected);
+    const row = box().rows[activeAt] ?? null;
+    const { key } = event;
+
+    if (event.altKey) {
+      altStep(event, row, step);
+
+      return;
+    }
+
+    if (isArrow(key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      show(arrowTo(box().rows, activeAt, selectedKey, key));
+
+      return;
+    }
+
+    if (key === "ArrowRight" || key === "ArrowLeft") {
+      if (row) {
+        event.preventDefault();
+        event.stopPropagation();
+        branchActive(row, activeAt, key === "ArrowRight", setOpen, show);
       }
 
-      case "open":
-      case "close": {
-        activate(row);
-        setOpen(row, action.do === "open");
-        break;
-      }
+      return;
+    }
 
-      case "choose": {
+    if (key === "Enter" || key === " ") {
+      if (row) {
+        event.preventDefault();
+        event.stopPropagation();
         choose(row);
-        break;
       }
 
-      case "rename": {
+      return;
+    }
+
+    if (key === "F2") {
+      if (row?.kind === "artboard") {
+        event.preventDefault();
+        event.stopPropagation();
         renaming.set(row.key);
-        break;
       }
 
-      case "step": {
-        step(row, action.by);
-        break;
-      }
-
-      default: {
-        if (row.kind === "artboard") {
-          now().onRemoveArtboard(row.board.id);
-        } else {
-          now().onRemove(row.layer.start);
-        }
-
-        break;
-      }
-    }
-  };
-
-  /** The tree has the focus but no row does: arrows go to one. */
-  const treeKeys = (event: KeyboardEvent, tabbable: number): void => {
-    if (event.target !== event.currentTarget || event.ctrlKey || event.metaKey || event.altKey) {
       return;
     }
 
-    if (event.key === "Delete" || event.key === "Backspace") {
+    if (key === "Delete" || key === "Backspace") {
+      // A held key must not go on deleting sibling after sibling.
+      event.preventDefault();
+      event.stopPropagation();
+
       if (!event.repeat) {
-        now().onNothing();
+        removeActiveRow(now, box().rows, activeAt);
       }
-    } else if (["ArrowDown", "ArrowUp", "End", "Home"].includes(event.key)) {
-      focusRow(tabbable);
-    } else {
-      return;
     }
-
-    event.preventDefault();
-    event.stopPropagation();
   };
 
   const actions: RowActions = {
     choose,
-    focus: activate,
     hover: (row) => now().onHover(row.kind === "layer" ? row.layer.start : null),
-    key: (event, index) => {
-      const row = box().rows[index];
-      const action = row && treeKey(event, row, index, box().rows.length);
-
-      if (!row || !action) {
-        return;
-      }
-
-      // A held key must not go on deleting sibling after sibling.
-      if (action.do === "remove" && event.repeat) {
-        event.preventDefault();
-
-        return;
-      }
-
-      event.preventDefault();
-      event.stopPropagation();
-      run(action, row);
-    },
     press: (event, row) => {
+      activate(row);
+      box().tree?.focus({ preventScroll: true });
+
       const { scroll } = box();
 
       if (scroll && row.kind === "layer") {
@@ -565,6 +538,7 @@ export const Layers = (props: LayersProps) => {
       }
 
       renaming.set(null);
+      box().tree?.focus({ preventScroll: true });
 
       if (name !== null && name.trim() !== "" && name.trim() !== row.board.name) {
         now().onRename(row.board.id, name.trim());
@@ -578,10 +552,16 @@ export const Layers = (props: LayersProps) => {
     toggle: (row) => setOpen(row, row.expanded !== true),
   };
 
-  // The Tab key lands on the active row, else the selection, else the first.
-  const focusKey = rows[at]?.key ?? selectedKey ?? rows[0]?.key ?? null;
+  // The one tab stop names the active row when it is on screen.
+  const activeKey = at === -1 ? null : (rows[at]?.key ?? null);
   const rendered = (virtual?.getVirtualItems() ?? []).map((item) => item.index);
-  const tabbable = tabbableRow(rows, rendered, focusKey);
+
+  const activeId =
+    activeKey !== null && rendered.some((index) => rows[index]?.key === activeKey)
+      ? rowId(activeKey)
+      : undefined;
+
+  const ring = visible();
   const dropping = drop();
   const renamed = renaming();
 
@@ -602,20 +582,21 @@ export const Layers = (props: LayersProps) => {
       <div {...stylex.attrs(styles.scroll)} onpointerleave={() => now().onHover(null)} ref={mount}>
         <div
           {...stylex.attrs(styles.tree)}
+          aria-activedescendant={activeId}
           aria-label="Artboards and elements"
-          onkeydown={(event: KeyboardEvent) =>
-            treeKeys(
-              event,
-              rows.findIndex((row) => row.key === tabbable),
-            )
-          }
+          onblur={() => visible.set(false)}
+          onfocus={(event: FocusEvent) => {
+            const tree = event.currentTarget;
+            visible.set(tree instanceof HTMLElement && tree.matches(":focus-visible"));
+          }}
+          onkeydown={onTreeKey}
           ref={(element: HTMLElement | null) => {
             if (element) {
               box().tree = element;
             }
           }}
           role="tree"
-          tabindex="-1"
+          tabindex={0}
           style={{ height: `${String(virtual?.getTotalSize() ?? 0)}px`, position: "relative" }}
         >
           {(virtual?.getVirtualItems() ?? []).map((item) => {
@@ -625,13 +606,12 @@ export const Layers = (props: LayersProps) => {
               <RowView
                 actions={actions}
                 code={props.code}
-                index={item.index}
                 inside={dropping?.place === "inside" && dropping.index === item.index}
                 key={row.key}
                 renaming={renamed === row.key}
+                ring={ring && row.key === activeKey}
                 row={row}
                 selected={row.key === selectedKey}
-                tabbable={row.key === tabbable}
                 top={item.start}
               />
             ) : null;
