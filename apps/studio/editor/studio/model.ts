@@ -34,41 +34,11 @@ export const locateLayer = (
   return null;
 };
 
-/** Derived values of recent sources: one Layers render asks once per row. */
-const derivedValues = new Map<string, Map<string, ReadonlyMap<string, StyleValue>>>();
-
-/** How many source texts the derived values are kept for. */
-const DERIVED_SOURCES = 8;
-
 /** Every style property the element's own-file styles set, later winning. */
 export const styleValues = (
   source: string,
   ids: readonly string[],
 ): ReadonlyMap<string, StyleValue> => {
-  let perSource = derivedValues.get(source);
-
-  if (!perSource) {
-    perSource = new Map<string, ReadonlyMap<string, StyleValue>>();
-    derivedValues.set(source, perSource);
-
-    while (derivedValues.size > DERIVED_SOURCES) {
-      const oldest = derivedValues.keys().next();
-
-      if (oldest.done) {
-        break;
-      }
-
-      derivedValues.delete(oldest.value);
-    }
-  }
-
-  const key = ids.join("\0");
-  const known = perSource.get(key);
-
-  if (known !== undefined) {
-    return known;
-  }
-
   const values = new Map<string, StyleValue>();
 
   for (const id of ids) {
@@ -80,8 +50,6 @@ export const styleValues = (
       // A style from another file is that file's to edit.
     }
   }
-
-  perSource.set(key, values);
 
   return values;
 };
