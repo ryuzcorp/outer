@@ -57,6 +57,14 @@ test("a specifier that does not decode names no file", () => {
   expect(resolveImport(files, "motion/b.tsx", "./%61")).toBe("motion/a.tsx");
 });
 
+test("an encoded injection in an import is refused, never written out", () => {
+  const source = 'import X from "./x%22;globalThis.pwned=1;%22";\nexport default () => <X />;';
+
+  expect(() => compileProject(single(source))).toThrow(
+    'app.composition.tsx: cannot import "./x%22;globalThis.pwned=1;%22" in the editor',
+  );
+});
+
 test("failures name the file and the reason", () => {
   expect(() => compileProject(single("export default {"))).toThrow(
     /app\.composition\.tsx: Unexpected token \(1:16\)$/u,

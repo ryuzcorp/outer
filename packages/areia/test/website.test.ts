@@ -195,6 +195,20 @@ test("hostile paths never reach the zip", () => {
   );
 });
 
+test("an encoded injection in an import is refused before anything is written", () => {
+  const files: ProjectFiles = new Map([
+    ["pages/p.tsx", 'import { X } from "./evil.tsx";\nexport default () => <X />;\n'],
+    [
+      "pages/evil.tsx",
+      'import X from "./x%22;globalThis.pwned=1;%22";\nexport default () => <X />;\n',
+    ],
+  ]);
+
+  expect(() => createWebsite(files, [page("pages/p.tsx", "/")])).toThrow(
+    "pages/evil.tsx imports ./x%22;globalThis.pwned=1;%22, which is not in the project",
+  );
+});
+
 test("a file the site would overwrite is refused by name", () => {
   for (const taken of ["areia/index.ts", "Areia/Pages.json"]) {
     const files: ProjectFiles = new Map([
