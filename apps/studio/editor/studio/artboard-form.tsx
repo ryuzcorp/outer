@@ -24,6 +24,8 @@ export interface ArtboardActions {
   readonly address: (id: string, path: string) => void;
   /** Zero length turns a video into an image. */
   readonly length: (id: string, milliseconds: number) => void;
+  /** Say why a typed value did not apply. */
+  readonly note: (message: string) => void;
   readonly duplicate: (id: string) => void;
   readonly remove: (id: string) => void;
 }
@@ -41,6 +43,22 @@ const positive = (value: string): number | null => {
   const parsed = Number(value);
 
   return value !== "" && Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+};
+
+/**
+ * Seconds someone typed, when they name any. A comma reads as the decimal
+ * point and a trailing s as the unit; only an empty value or zero clears
+ * the length, anything else invalid keeps the old one.
+ */
+const secondsOf = (value: string): number | null => {
+  const cleaned = value.trim().replace(/s$/iu, "").trim().replace(",", ".");
+  const parsed = Number(cleaned);
+
+  if (cleaned === "") {
+    return 0;
+  }
+
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 };
 
 export const ArtboardForm = ({
@@ -109,9 +127,15 @@ export const ArtboardForm = ({
         label="Seconds"
         name="artboardLength"
         onChange={(value) => {
-          const seconds = positive(value);
+          const seconds = secondsOf(value);
 
-          actions.length(board.id, seconds === null ? 0 : Math.round(seconds * 1000));
+          if (seconds === null) {
+            actions.note(
+              "Seconds takes a number like 8 or 7,5. Empty or 0 makes it an image again.",
+            );
+          } else {
+            actions.length(board.id, Math.round(seconds * 1000));
+          }
         }}
         value={String(board.duration / 1000)}
       />

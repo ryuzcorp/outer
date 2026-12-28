@@ -504,6 +504,9 @@ export const createCommands = (context: CommandContext): Commands => {
       length: (id: string, milliseconds: number): void => {
         studio.canvas([{ duration: milliseconds === 0 ? null : milliseconds, id, op: "set" }]);
       },
+      note: (message: string): void => {
+        studio.note(message);
+      },
       remove: removeArtboard,
       rename: (id: string, name: string): void => {
         studio.beginDrag();

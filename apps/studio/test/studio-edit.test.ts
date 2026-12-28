@@ -1148,6 +1148,37 @@ test("Escape closes the shortcuts popover instead of moving the selection", asyn
   expect(await selectedTag()).toBe("h1");
 }, 180_000);
 
+test("Seconds takes 7,5 and 8s, and refuses words with a reason", async () => {
+  await freshSample();
+  await page.getByRole("button", { name: "Artboard" }).click();
+  await page.getByRole("menuitem", { name: /^Video/u }).click();
+
+  const seconds = page.locator('[data-panel] input[name="artboardLength"]');
+  await expect.poll(() => seconds.count()).toBe(1);
+
+  const duration = (): Promise<number | null> =>
+    page.evaluate(
+      () =>
+        window.__studio.state().manifest.artboards.find((entry) => entry.name === "Video")
+          ?.duration ?? null,
+    );
+
+  await expect.poll(duration).toBe(5000);
+
+  await seconds.fill("7,5");
+  await page.keyboard.press("Tab");
+  await expect.poll(duration).toBe(7500);
+
+  await seconds.fill("8s");
+  await page.keyboard.press("Tab");
+  await expect.poll(duration).toBe(8000);
+
+  await seconds.fill("soon");
+  await page.keyboard.press("Tab");
+  await expect.poll(header).toContain("Seconds takes a number");
+  expect(await duration()).toBe(8000);
+}, 180_000);
+
 test("the page never threw", () => {
   expect(problems).toEqual([]);
 });
