@@ -6,7 +6,7 @@
 import type { Node, Span } from "oxc-parser";
 
 import { AreiaError } from "../runtime/error.ts";
-import { importedNames, keyOf, moduleOf, sliceOf, walk } from "./parse.ts";
+import { importedNames, keyOf, sliceOf, walk } from "./parse.ts";
 import {
   Declarations,
   isReference,
@@ -61,15 +61,29 @@ export interface Clipping {
 
 const BOUND = "This uses values from its component, so it cannot be copied. Duplicate it instead.";
 
-/** A module specifier's place in the project, or the package itself. */
+/**
+ * A module specifier's place in the project, or the package itself. A path is
+ * taken as written, the way the website's build reads it: nothing in it is
+ * decoded, so it lands in another file as the same text.
+ */
 const resolved = (file: string, specifier: string) => {
   const project = specifier.startsWith(".");
 
-  const from = project
-    ? decodeURIComponent(new URL(specifier, `file:///${file}`).pathname).slice(1)
-    : specifier;
+  if (!project) {
+    return { from: specifier, project };
+  }
 
-  return { from, project } satisfies Pick<Needed, "from" | "project">;
+  const path = file.split("/").slice(0, -1);
+
+  for (const segment of specifier.split("/")) {
+    if (segment === "..") {
+      path.pop();
+    } else if (segment !== "." && segment !== "") {
+      path.push(segment);
+    }
+  }
+
+  return { from: path.join("/"), project } satisfies Pick<Needed, "from" | "project">;
 };
 
 /** `from` (a project path) as `file` imports it. */
@@ -95,7 +109,7 @@ const importsOf = (tree: Tree, file: string): Map<string, Needed> => {
       continue;
     }
 
-    const where = resolved(file, moduleOf(tree.source, statement.source));
+    const where = resolved(file, statement.source.value);
 
     for (const specifier of statement.specifiers) {
       let imported: string | null = null;
@@ -149,7 +163,7 @@ const boundNames = (tree: Tree, inside: Span | null): Set<string> => {
 
 /** A top-level `const name = stylex.keyframes(body)`. */
 const keyframesBody = (tree: Tree, name: string): string | null => {
-  const { named, namespaces } = importedNames(tree.source, tree.body, STYLEX);
+  const { named, namespaces } = importedNames(tree.body, STYLEX);
 
   const callees = new Set([
     ...namespaces.map((local) => `${local}.keyframes`),
@@ -356,7 +370,7 @@ const namedImport = (tree: Tree, file: string, from: string): Span | null => {
   for (const statement of tree.body) {
     if (
       statement.type === "ImportDeclaration" &&
-      resolved(file, moduleOf(tree.source, statement.source)).from === from
+      resolved(file, statement.source.value).from === from
     ) {
       const last = statement.specifiers.findLast((entry) => entry.type === "ImportSpecifier");
 
@@ -414,12 +428,12 @@ const importsFor = (
     taken.push(name);
     renames.set(local, name);
 
-    const module = needed.project ? relative(file, needed.from) : needed.from;
+    const module = JSON.stringify(needed.project ? relative(file, needed.from) : needed.from);
 
     if (needed.imported === null) {
-      lines.push(`import ${name} from "${module}";`);
+      lines.push(`import ${name} from ${module};`);
     } else if (needed.imported === "*") {
-      lines.push(`import * as ${name} from "${module}";`);
+      lines.push(`import * as ${name} from ${module};`);
     } else {
       const alias = needed.imported === name ? name : `${needed.imported} as ${name}`;
       const beside = namedImport(tree, file, needed.from);
@@ -427,7 +441,7 @@ const importsFor = (
       if (beside) {
         joined.set(beside, [...(joined.get(beside) ?? []), alias]);
       } else {
-        lines.push(`import { ${alias} } from "${module}";`);
+        lines.push(`import { ${alias} } from ${module};`);
       }
     }
   }

@@ -243,7 +243,7 @@ const readTimedElement = (
 };
 
 const findTimedElements = (source: string, body: readonly Node[]): Found[] => {
-  const { named } = importedNames(source, body, "areia");
+  const { named } = importedNames(body, "areia");
   const elements: JSXElement[] = [];
 
   walk(body, (node) => {

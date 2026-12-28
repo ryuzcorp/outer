@@ -16,8 +16,8 @@ export interface SourceElement {
 }
 
 /** Bare `attrs`/`props` names imported from StyleX in this module. */
-export const bareAttrs = (source: string, body: readonly Node[]): Set<string> => {
-  const { named } = importedNames(source, body, "@stylexjs/stylex");
+export const bareAttrs = (body: readonly Node[]): Set<string> => {
+  const { named } = importedNames(body, "@stylexjs/stylex");
   const bare = new Set<string>();
 
   for (const [local, exported] of named) {
@@ -64,7 +64,7 @@ export const spreadStyles = (
 
 export const readElements = (source: string): SourceElement[] => {
   const body = parseSource(source);
-  const bare = bareAttrs(source, body);
+  const bare = bareAttrs(body);
   const found: SourceElement[] = [];
 
   walk(body, (node) => {

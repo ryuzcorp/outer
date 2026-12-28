@@ -342,7 +342,7 @@ export const restyle = (
   changes: Changes,
 ): StructureEdit => {
   const { source } = tree;
-  const call = styleCalls(source, bareAttrs(source, tree.body), element).at(-1);
+  const call = styleCalls(source, bareAttrs(tree.body), element).at(-1);
   const argumentsList: readonly Node[] = call?.arguments ?? [];
   const inline = takeInline(tree, element, changes);
   const last = argumentsList.findLast((argument) => !isCondition(argument));
@@ -603,7 +603,7 @@ const ANIMATION = [
 const stopAnimation = (tree: Tree, element: JSXElement, tag?: string): StructureEdit => {
   const { source } = tree;
   const declarations = new Declarations(tree, tag);
-  const call = styleCalls(source, bareAttrs(source, tree.body), element).at(-1);
+  const call = styleCalls(source, bareAttrs(tree.body), element).at(-1);
   const inline = takeInline(tree, element, new Map(ANIMATION.map((name) => [name, null])));
   const splices = [...inline.splices];
   const used = new Set<string>();

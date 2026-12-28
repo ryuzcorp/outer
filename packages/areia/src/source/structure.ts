@@ -177,7 +177,7 @@ const labelOf = (tree: Tree, element: JSXElement, tag: string): string => {
 /** The default export's element tree, as the layers list shows it. */
 export const readLayers = (source: string): Layer[] => {
   const tree = readTree(source);
-  const bare = bareAttrs(source, tree.body);
+  const bare = bareAttrs(tree.body);
 
   const layerOf = (element: JSXElement): Layer => {
     const tag = tagName(tree, element);
@@ -394,7 +394,7 @@ const cannotHold = (tree: Tree, element: JSXElement, childTag: string): string |
   const tag = tagName(tree, element);
 
   if (isComponentTag(tag)) {
-    const clip = importedNames(tree.source, tree.body, "areia").named.get(tag) === "Clip";
+    const clip = importedNames(tree.body, "areia").named.get(tag) === "Clip";
 
     // A component is only known to show children when it is given some.
     return clip || element.children.some((child) => isContent(tree, child))

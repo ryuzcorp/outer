@@ -2,6 +2,7 @@ import { expect, test } from "vite-plus/test";
 
 import { compileEntries } from "../src/compiler/index.ts";
 import { copyElement, pasteElement, readLayers, readRendered } from "../src/source/index.ts";
+import { parseSource } from "../src/source/parse.ts";
 
 const ui = `import * as stylex from "@stylexjs/stylex";
 
@@ -159,4 +160,51 @@ export default function Other() {
   expect(source).toContain('transitionProperty: "fade",\r\n');
   expect(source).toContain("fontFamily: `fade,\nfade`,\r\n");
   expect(source).toContain("{`a\n  b`}\r\n        </pre>");
+});
+
+test("a pasted import says the path as it was written, inside its quotes", () => {
+  const source = `import X from "./x%22;globalThis.pwned=1;%22";
+import Y from './y";globalThis.pwned=2;"';
+import Z from "../my cards/100%.tsx";
+import W from 'w";globalThis.pwned=3;"';
+
+export default () => (
+  <div>
+    <X />
+    <Y />
+    <Z />
+    <W />
+  </div>
+);
+`;
+
+  const clipping = copyElement(source, "pages/a.tsx", startOf(source, "div"));
+
+  const pasted = pasteElement(
+    empty,
+    "other.tsx",
+    clipping,
+    readLayers(empty)[0]?.start ?? 0,
+    "inside",
+  );
+
+  const body = parseSource(pasted.source);
+
+  const modules = body.flatMap((statement) =>
+    statement.type === "ImportDeclaration" ? [statement.source.value] : [],
+  );
+
+  expect(modules.toSorted()).toEqual([
+    "./my cards/100%.tsx",
+    "./pages/x%22;globalThis.pwned=1;%22",
+    './pages/y";globalThis.pwned=2;"',
+    'w";globalThis.pwned=3;"',
+  ]);
+  expect(body.map((statement) => statement.type)).toEqual([
+    "ImportDeclaration",
+    "ImportDeclaration",
+    "ImportDeclaration",
+    "ImportDeclaration",
+    "ExportDefaultDeclaration",
+  ]);
 });

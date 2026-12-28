@@ -39,7 +39,7 @@ export interface Sheet {
 }
 
 export const sheetsOf = ({ body, source }: Tree): Sheet[] => {
-  const callees = createCallees(source, body);
+  const callees = createCallees(body);
 
   return body.flatMap((statement) => {
     const exported = statement.type === "ExportNamedDeclaration";
@@ -318,7 +318,7 @@ export class Declarations {
 
   /** The local text that calls StyleX's `name`, importing it when needed. */
   callee(name: "attrs" | "create" | "keyframes"): string {
-    const { namespaces, named } = importedNames(this.tree.source, this.tree.body, STYLEX);
+    const { namespaces, named } = importedNames(this.tree.body, STYLEX);
     const [namespace] = namespaces;
 
     if (namespace !== undefined) {
@@ -536,12 +536,12 @@ interface Usage {
 }
 
 const usageOf = (tree: Tree): Usage => {
-  const { body, source } = tree;
-  const { named, namespaces } = importedNames(source, body, STYLEX);
+  const { body } = tree;
+  const { named, namespaces } = importedNames(body, STYLEX);
 
   return {
     callees: new Set([
-      ...createCallees(source, body),
+      ...createCallees(body),
       ...namespaces.map((local) => `${local}.keyframes`),
       ...[...named].flatMap(([local, imported]) => (imported === "keyframes" ? [local] : [])),
     ]),

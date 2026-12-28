@@ -10,7 +10,6 @@ import {
   importedNames,
   isStringLiteral,
   keyOf,
-  moduleOf,
   parseSource,
   readLiteral,
   sliceOf,
@@ -203,7 +202,7 @@ const declared = (statement: Node): { name: string; isDefault: boolean }[] => {
   );
 };
 
-const readImports = (source: string, body: readonly Node[]): Map<string, TimedImport> => {
+const readImports = (body: readonly Node[]): Map<string, TimedImport> => {
   const imports = new Map<string, TimedImport>();
 
   for (const statement of body) {
@@ -211,7 +210,7 @@ const readImports = (source: string, body: readonly Node[]): Map<string, TimedIm
       continue;
     }
 
-    const specifier = moduleOf(source, statement.source);
+    const specifier = statement.source.value;
 
     if (!specifier.startsWith(".")) {
       continue;
@@ -275,8 +274,8 @@ const readAliases = (
 
 export const readTimed = (source: string): TimedSource => {
   const body = parseSource(source);
-  const { named } = importedNames(source, body, "areia");
-  const stylex = importedNames(source, body, "@stylexjs/stylex").named;
+  const { named } = importedNames(body, "areia");
+  const stylex = importedNames(body, "@stylexjs/stylex").named;
 
   const bare = new Set(
     [...stylex].flatMap(([local, exported]) =>
@@ -359,7 +358,7 @@ export const readTimed = (source: string): TimedSource => {
     aliases: readAliases(source, body, ids),
     defaultName,
     elements: elements.toSorted((a, b) => a.start - b.start),
-    imports: readImports(source, body),
+    imports: readImports(body),
     iterations,
   };
 };

@@ -66,10 +66,6 @@ export const sliceOf = (source: string, node: Span): string => source.slice(node
 export const keyOf = (source: string, key: Span): string =>
   sliceOf(source, key).replaceAll(/["']/gu, "");
 
-/** The module an import refers to, without its quotes. */
-export const moduleOf = (source: string, node: Span): string =>
-  sliceOf(source, node).replaceAll(/["']/gu, "");
-
 /** Why a value cannot be edited, from its node type. */
 export const lockReason = (type: string): string =>
   LOCK_REASONS.get(type) ?? "is not a single plain value";
@@ -153,11 +149,7 @@ export interface ImportedNames {
   readonly named: ReadonlyMap<string, string>;
 }
 
-export const importedNames = (
-  source: string,
-  body: readonly Node[],
-  module: string,
-): ImportedNames => {
+export const importedNames = (body: readonly Node[], module: string): ImportedNames => {
   const namespaces: string[] = [];
   const named = new Map<string, string>();
 
@@ -166,7 +158,7 @@ export const importedNames = (
       continue;
     }
 
-    if (moduleOf(source, statement.source) !== module) {
+    if (statement.source.value !== module) {
       continue;
     }
 
@@ -185,8 +177,8 @@ export const importedNames = (
 };
 
 /** Texts that call StyleX `create` in this module, e.g. `stylex.create`. */
-export const createCallees = (source: string, body: readonly Node[]): Set<string> => {
-  const { named, namespaces } = importedNames(source, body, "@stylexjs/stylex");
+export const createCallees = (body: readonly Node[]): Set<string> => {
+  const { named, namespaces } = importedNames(body, "@stylexjs/stylex");
   const callees = new Set<string>();
 
   for (const namespace of namespaces) {
@@ -249,7 +241,7 @@ const styleObject = (value: Expression): ObjectExpression | undefined => {
 
 /** Every namespace of every `stylex.create(...)` call, in source order. */
 export const styleNamespaces = (source: string, body: readonly Node[]): StyleNamespace[] => {
-  const callees = createCallees(source, body);
+  const callees = createCallees(body);
   const found: StyleNamespace[] = [];
 
   for (const statement of body) {

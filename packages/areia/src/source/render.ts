@@ -8,7 +8,7 @@ import type { JSXElement, Node } from "oxc-parser";
 
 import { resolveImport } from "../project.ts";
 import type { ProjectFiles } from "../project.ts";
-import { childNodes, importedNames, moduleOf, sliceOf } from "./parse.ts";
+import { childNodes, importedNames, sliceOf } from "./parse.ts";
 import { declaredAs, renderedBy, topElements } from "./structure.ts";
 import { isComponentTag, readTree, tagName } from "./tree.ts";
 import type { Tree } from "./tree.ts";
@@ -82,7 +82,7 @@ const definitionOf = (
       continue;
     }
 
-    const module = moduleOf(tree.source, statement.source);
+    const module = statement.source.value;
     const target = module.startsWith(".") ? resolveImport(walk.files, file, module) : null;
     const next = target === null ? null : treeOf(walk, target);
 
@@ -148,8 +148,7 @@ const element = (
   // In the artboard's own tree every element is its own outermost node.
   const outermost = scope.own || root;
 
-  const timed =
-    TIMED.has(tag) && importedNames(scope.tree.source, scope.tree.body, "areia").named.has(tag);
+  const timed = TIMED.has(tag) && importedNames(scope.tree.body, "areia").named.has(tag);
 
   if (!isComponentTag(tag) || timed) {
     const mark = `${scope.file}:${String(node.start)}`;

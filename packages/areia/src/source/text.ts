@@ -235,7 +235,7 @@ const propName = (
 /** What `component`, exported by `from`, is called in this file. */
 const localName = (
   files: ProjectFiles,
-  { body, file, source }: Site,
+  { body, file }: Site,
   from: string,
   component: string,
 ): string | undefined => {
@@ -247,7 +247,7 @@ const localName = (
     const specifier = statement.type === "ImportDeclaration" ? statement.source.value : "";
 
     if (specifier.startsWith(".") && resolveImport(files, file, specifier) === from) {
-      const { named } = importedNames(source, body, specifier);
+      const { named } = importedNames(body, specifier);
 
       for (const [local, exported] of named) {
         if (exported === component) {
@@ -498,7 +498,7 @@ const preservesBreaks = (source: string, start: number): boolean => {
   const aliases = styleAliases(source, tree.body, new Set(namespaces.keys()));
   let whiteSpace: string | null = null;
 
-  for (const call of styleCalls(source, bareAttrs(source, tree.body), element)) {
+  for (const call of styleCalls(source, bareAttrs(tree.body), element)) {
     for (const argument of call.arguments) {
       const raw = styleArgId(source, argument, aliases);
       const entry = raw === undefined ? undefined : namespaces.get(raw);
