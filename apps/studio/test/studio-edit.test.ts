@@ -1177,6 +1177,12 @@ test("Seconds takes 7,5 and 8s, and refuses words with a reason", async () => {
   await page.keyboard.press("Tab");
   await expect.poll(header).toContain("Seconds takes a number");
   expect(await duration()).toBe(8000);
+
+  // The unit alone is not a length either.
+  await seconds.fill("s");
+  await page.keyboard.press("Tab");
+  await expect.poll(header).toContain("Seconds takes a number");
+  expect(await duration()).toBe(8000);
 }, 180_000);
 
 test("one layers row stays in the tab order when the focused one scrolls away", async () => {

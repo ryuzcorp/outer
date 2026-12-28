@@ -51,14 +51,15 @@ const positive = (value: string): number | null => {
  * the length, anything else invalid keeps the old one.
  */
 const secondsOf = (value: string): number | null => {
-  const cleaned = value.trim().replace(/s$/iu, "").trim().replace(",", ".");
-  const parsed = Number(cleaned);
-
-  if (cleaned === "") {
+  // Only a really empty value clears: the unit alone is not a length.
+  if (value.trim() === "") {
     return 0;
   }
 
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  const cleaned = value.trim().replace(/s$/iu, "").trim().replace(",", ".");
+  const parsed = Number(cleaned);
+
+  return cleaned !== "" && Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 };
 
 export const ArtboardForm = ({
