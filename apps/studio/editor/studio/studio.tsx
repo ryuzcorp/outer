@@ -1488,7 +1488,17 @@ export const Studio = () => {
     const state = studio.state();
     const element = resolve(at);
 
-    if (value === base || !element) {
+    if (value === base) {
+      return;
+    }
+
+    if (!element) {
+      lostText.set({
+        reason:
+          "That element is gone or its file has an error, so your text was not saved. Copy it to keep it.",
+        text: value,
+      });
+
       return;
     }
 
