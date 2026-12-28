@@ -533,7 +533,32 @@ interface Usage {
   readonly sheets: readonly Sheet[];
   /** Calls whose result only matters when something reads it. */
   readonly callees: ReadonlySet<string>;
+  /** Top-level names another file may still import. */
+  readonly exported: ReadonlySet<string>;
 }
+
+/** Top-level `const` names an `export` keeps: another file may import them. */
+const exportedOf = (body: readonly Node[]): Set<string> => {
+  const exported = new Set<string>();
+
+  for (const statement of body) {
+    if (statement.type !== "ExportNamedDeclaration") {
+      continue;
+    }
+
+    const { declaration } = statement;
+
+    if (declaration?.type === "VariableDeclaration") {
+      for (const { id } of declaration.declarations) {
+        if (id.type === "Identifier") {
+          exported.add(id.name);
+        }
+      }
+    }
+  }
+
+  return exported;
+};
 
 const usageOf = (tree: Tree): Usage => {
   const { body } = tree;
@@ -545,6 +570,7 @@ const usageOf = (tree: Tree): Usage => {
       ...namespaces.map((local) => `${local}.keyframes`),
       ...[...named].flatMap(([local, imported]) => (imported === "keyframes" ? [local] : [])),
     ]),
+    exported: exportedOf(body),
     references: referencesIn(tree, body),
     sheets: sheetsOf(tree),
     tree,
@@ -568,9 +594,58 @@ const unusedStyle = ({ references, sheets, tree }: Usage, candidate: string): Un
     : null;
 };
 
-/** An import, stylesheet or keyframes named `candidate` that nothing reads. */
+/** Plain data a removed list leaves behind: arrays, objects and literals. */
+const isData = (node: Node): boolean => {
+  if (node.type === "ArrayExpression" || node.type === "ObjectExpression") {
+    return true;
+  }
+
+  if (node.type === "TemplateLiteral") {
+    return node.expressions.length === 0;
+  }
+
+  return node.type === "Literal" && !(node.value instanceof RegExp);
+};
+
+/**
+ * A top-level plain data `const` named `candidate` that nothing reads and no
+ * export keeps. Anything else may run code or cross a file, so it stays.
+ */
+const unusedData = (
+  { exported, tree }: Pick<Usage, "exported" | "tree">,
+  statement: Node,
+  candidate: string,
+): Unused | null => {
+  if (
+    statement.type !== "VariableDeclaration" ||
+    statement.kind !== "const" ||
+    statement.declarations.length !== 1
+  ) {
+    return null;
+  }
+
+  const [declaration] = statement.declarations;
+
+  if (declaration?.id.type !== "Identifier" || declaration.id.name !== candidate) {
+    return null;
+  }
+
+  const { init } = declaration;
+
+  if (init === undefined || init === null || !isData(init) || exported.has(candidate)) {
+    return null;
+  }
+
+  return { cut: statementRemoval(tree.source, statement), gone: init };
+};
+
+/**
+ * An import, stylesheet, keyframes or data named `candidate` that nothing
+ * reads. Data goes only when it is top-level, plain and unexported: anything
+ * else may run code or cross a file, so it stays.
+ */
 const unusedBinding = (
-  { callees, references, sheets, tree }: Usage,
+  { callees, exported, references, sheets, tree }: Usage,
   candidate: string,
 ): Unused | null => {
   const { body, source } = tree;
@@ -604,6 +679,12 @@ const unusedBinding = (
         callees.has(sliceOf(source, declaration.init.callee))
       ) {
         return { cut: statementRemoval(source, statement), gone: declaration.init };
+      }
+
+      const data = unusedData({ exported, tree }, statement, candidate);
+
+      if (data !== null) {
+        return data;
       }
     }
   }

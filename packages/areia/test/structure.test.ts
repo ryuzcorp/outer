@@ -619,3 +619,67 @@ test("new element default colors stay visible on page, image and video artboards
     }
   }
 });
+
+test("removing a list drops its data when nothing else reads it", () => {
+  const source = `const crew = ["ann", "bo"];
+const extra = [1, 2];
+
+export default () => (
+  <main>
+    <ul>
+      {crew.map((name) => (
+        <li key={name}>{name}</li>
+      ))}
+    </ul>
+    <ol>
+      {crew.map((name) => (
+        <li key={name}>{name}</li>
+      ))}
+    </ol>
+  </main>
+);
+`;
+
+  const one = removeElement(source, at(source, "<ul>"));
+
+  expect(one.source).toContain("const crew");
+  expect(one.source).toContain("const extra");
+  expect(one.source).not.toContain("<ul>");
+
+  const both = removeElement(one.source, at(one.source, "<ol>"));
+
+  expect(both.source).not.toContain("const crew");
+  expect(both.source).not.toContain("<ol>");
+  expect(both.source).toContain("const extra");
+  expectSound(sample, "lists.tsx", source, both.source);
+});
+
+test("removing a list keeps data that is exported, local or still read", () => {
+  const source = `export const shared = ["ann", "bo"];
+
+export default () => {
+  const label = "hi";
+
+  return (
+    <main>
+      <ul>
+        {shared.map((name) => (
+          <li key={name}>{name}</li>
+        ))}
+      </ul>
+      <p>{label}</p>
+    </main>
+  );
+};
+`;
+
+  const list = removeElement(source, at(source, "<ul>"));
+
+  expect(list.source).not.toContain("<ul>");
+  expect(list.source).toContain("export const shared");
+
+  const words = removeElement(source, at(source, "<p>"));
+
+  expect(words.source).not.toContain("<p>");
+  expect(words.source).toContain('const label = "hi"');
+});
