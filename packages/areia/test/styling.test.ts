@@ -314,3 +314,24 @@ test("concurrent tagged style, insert, animate and first-sheet edits never dupli
   expectNoDuplicateStyleKeys(firstSheet);
   expect(() => compileEntries(new Map([["a.tsx", firstSheet]]), ["a.tsx"])).not.toThrow();
 });
+
+test("a blank value removes the property, and is never written", () => {
+  const source = `import * as stylex from "@stylexjs/stylex";
+
+const styles = stylex.create({
+  title: { color: "#000", fontSize: 20 },
+});
+
+export default () => <h1 {...stylex.attrs(styles.title)}>x</h1>;
+`;
+
+  for (const blank of ["", "  ", "\t"]) {
+    expect(setStyles(source, at(source, "<h1"), { color: blank })).toEqual(
+      setStyles(source, at(source, "<h1"), { color: null }),
+    );
+    expect(setStyles(source, at(source, "<h1"), { margin: blank }).source).toBe(source);
+    expect(() => writeStyle(source, "styles.title", "color", blank)).toThrow(
+      expect.objectContaining({ code: "VALUE_INVALID" }),
+    );
+  }
+});

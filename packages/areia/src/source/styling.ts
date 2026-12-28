@@ -433,6 +433,11 @@ const RULE_BREAK = /[;{}]/u;
 
 /** Why a string cannot be written as a plain CSS value, or null when it is safe. */
 export const invalidCssReason = (text: string): string | null => {
+  // StyleX cannot compile a declaration with no value.
+  if (text.trim() === "") {
+    return "it is empty";
+  }
+
   if (UNWRITABLE.test(text)) {
     return "it contains a quote, backslash or line break";
   }
@@ -483,6 +488,11 @@ const literalOf = (name: string, value: string | number | null): string | null =
     );
   }
 
+  // A blank value says no more than a missing one.
+  if (text.trim() === "") {
+    return null;
+  }
+
   const reason = invalidCssReason(text);
 
   if (reason !== null) {
@@ -493,7 +503,7 @@ const literalOf = (name: string, value: string | number | null): string | null =
 };
 
 /**
- * Set several properties of the element at `start`; null removes one. It gets
+ * Set several properties of the element at `start`; null or a blank removes one. It gets
  * a style of its own when it has none, or when its style is shared.
  */
 export const setStyles = (
