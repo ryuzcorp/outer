@@ -513,11 +513,20 @@ export const Layers = (props: LayersProps) => {
       const row = box().rows[index];
       const action = row && treeKey(event, row, index, box().rows.length);
 
-      if (row && action) {
-        event.preventDefault();
-        event.stopPropagation();
-        run(action, row);
+      if (!row || !action) {
+        return;
       }
+
+      // A held key must not go on deleting sibling after sibling.
+      if (action.do === "remove" && event.repeat) {
+        event.preventDefault();
+
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      run(action, row);
     },
     press: (event, row) => {
       const { scroll } = box();

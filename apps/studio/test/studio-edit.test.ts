@@ -1115,6 +1115,25 @@ test("undo brings the selection back, and the artboard goes only once chosen its
   await expect.poll(() => hasBoard("landing")).toBe(false);
 }, 180_000);
 
+const spanCount = async (): Promise<number> => {
+  const code = await landing();
+
+  return code.split("<span").length - 1;
+};
+
+test("a held Delete removes only one layers row", async () => {
+  await freshSample();
+  const before = await spanCount();
+  expect(before).toBeGreaterThan(1);
+
+  // The keys stand on the first span without choosing anything.
+  await row("span").focus();
+  await page.keyboard.down("Delete");
+  await page.keyboard.down("Delete");
+  await page.keyboard.up("Delete");
+  await expect.poll(spanCount).toBe(before - 1);
+}, 180_000);
+
 test("the page never threw", () => {
   expect(problems).toEqual([]);
 });
