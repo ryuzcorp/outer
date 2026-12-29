@@ -12,7 +12,7 @@ import { input } from "coatx/input";
 import { colors } from "coatx/tokens.stylex";
 import { atom } from "ilha";
 
-import type { HomeProps } from "../server/projects.ts";
+import type { HomeProps, ProjectStart } from "../server/projects.ts";
 
 const styles = stylex.create({
   page: {
@@ -44,7 +44,7 @@ const styles = stylex.create({
     color: colors.mutedForeground,
     fontSize: 14,
   },
-  newcomer: { display: "flex", gap: 8, marginBottom: 24 },
+  newcomer: { alignItems: "center", display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 24 },
   quiet: {
     backgroundColor: "transparent",
     borderStyle: "none",
@@ -166,7 +166,7 @@ const ProjectList = ({ account, initial }: { account: string; initial: readonly 
     note.set(error ?? fallback);
   };
 
-  const create = async (): Promise<void> => {
+  const create = async (start: ProjectStart): Promise<void> => {
     const name = draft().trim();
 
     if (name === "") {
@@ -174,7 +174,7 @@ const ProjectList = ({ account, initial }: { account: string; initial: readonly 
     }
 
     const response = await fetch("/studio/projects", {
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, start }),
       headers: { "Content-Type": "application/json" },
       method: "POST",
     });
@@ -272,17 +272,34 @@ const ProjectList = ({ account, initial }: { account: string; initial: readonly 
             aria-label="New project name"
             class={input()}
             onchange={(event: Event) => draft.set(valueOf(event))}
+            onkeydown={(event: KeyboardEvent) => {
+              if (event.key === "Enter") {
+                // `change` fires on blur, after this: sync the draft from
+                // the field itself, or Enter would create with last blur's name.
+                draft.set(event.target instanceof HTMLInputElement ? event.target.value : "");
+                void create("blank");
+              }
+            }}
             placeholder="A new project name"
             value={draft()}
           />
           <button
             class={button()}
             onclick={() => {
-              void create();
+              void create("blank");
             }}
             type="button"
           >
             New project
+          </button>
+          <button
+            {...stylex.attrs(styles.quiet)}
+            onclick={() => {
+              void create("example");
+            }}
+            type="button"
+          >
+            Start from the example
           </button>
         </div>
         {projects().length === 0 ? (
