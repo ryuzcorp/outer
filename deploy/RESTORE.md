@@ -24,6 +24,9 @@ re-created secrets:
 - Workstation SSH: `~/.config/outer/cf-access.env` (service token, 600) and
   the `outer-vps` host entry (`deploy/TUNNEL.md` (c)).
 - A backup of `/srv/outer/outer.env` (mode 600): every production secret.
+- The second-copy credentials: the R2 API token for the customer-data backup
+  bucket and the restic password (mode 600, e.g. in the password manager).
+  Without the password the R2 copies are unreadable — there is no reset.
 - A backup of `/srv/outer/legal/`: `terms.html`, `privacy.html`,
   `terms.pl.html`, `privacy.pl.html`, `checkout-notice.txt`. Host-only files,
   never in the repo — there is no other copy.
@@ -171,3 +174,37 @@ database. Then delete the scratch dir — the drill leaves nothing behind.
 > which owns deploy execution), so the count queries above read
 > `user|app|apikey|session` and the next quarterly drill sets the new
 > baseline.
+
+## 8. All customer data, on a new server
+
+Everything customer apps store comes back from the second copy
+(`deploy/backup/`). Install the scripts and `backup.env` as its README says,
+without the timers, and point `DST_*` at the new store if it is not the one
+in `SRC_*`. Do not start Noite yet.
+
+```bash
+T="$(mktemp -d /var/tmp/restore-XXXXXX)"
+/srv/outer-backup/restore.sh latest "$T"
+HOST="$T/var/lib/outer-backup/staging/host"
+docker volume create outer-noite_noite-data
+docker run --rm -v outer-noite_noite-data:/data -v "$HOST:/from:ro" python:3.13-alpine \
+  sh -c 'cp /from/* /data/'
+cp -a "$T/srv/." /srv/
+```
+
+Then start Noite (`deploy/NOITE-CLOUD.md`), wait for `/ready`, open one app
+and look at its data. Remove `$T`: it holds every secret in plain text.
+
+## 9. One app, on the running server
+
+Stop the app in Noite, but do not delete its project. Then:
+
+```bash
+T="$(mktemp -d /var/tmp/restore-XXXXXX)"
+/srv/outer-backup/restore.sh latest "$T" <slug>
+rm -rf "$T"
+```
+
+Start the app and look at its data. Other apps are not touched. The script
+prints where it kept the app's previous files; delete them when the app is
+right.

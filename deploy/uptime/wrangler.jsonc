@@ -21,6 +21,8 @@
     "ALERT_FROM": "uptime@outer.now"
   },
   "send_email": [{ "name": "EMAIL" }],
+  // Only read: when the last backup ran (deploy/backup).
+  "r2_buckets": [{ "binding": "BACKUP_BUCKET", "bucket_name": "outer-backups", "jurisdiction": "eu" }],
   "durable_objects": {
     "bindings": [{ "name": "MONITOR", "class_name": "Monitor" }]
   },

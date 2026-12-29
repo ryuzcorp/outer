@@ -1,0 +1,10 @@
+[Unit]
+Description=Second copy of customer data
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

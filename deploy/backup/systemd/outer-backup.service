@@ -1,0 +1,8 @@
+[Unit]
+Description=Second copy of customer data
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/outer-backup/backup.sh

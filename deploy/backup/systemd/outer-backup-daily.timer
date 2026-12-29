@@ -1,0 +1,10 @@
+[Unit]
+Description=Second copy of customer data: check and clean up
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
