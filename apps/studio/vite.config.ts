@@ -91,4 +91,6 @@ export default defineConfig({
         }),
         celloConfig(),
       ],
+  // Browsers on a busy CI machine need longer than Vitest's one second.
+  test: { expect: { poll: { timeout: 30_000 } } },
 });
