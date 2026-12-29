@@ -3,6 +3,7 @@ import { getRoom } from "void/ws/server";
 
 import type { StudioEnv } from "../../../server/auth.ts";
 import { store } from "../../../server/db.ts";
+import { mediaBucketFrom } from "../../../server/media.ts";
 import { deleteProject, renameProject } from "../../../server/projects.ts";
 
 const destroy = async (id: string): Promise<boolean> => {
@@ -37,16 +38,12 @@ export const DELETE = defineHandler((context) => {
     return Promise.resolve(Response.json({ error: "not found" }, { status: 404 }));
   }
 
-  return deleteProject(
-    context.req.raw,
-    // SAFETY: Void types the env as its own bindings object; the two vars
-    // below are plain strings, documented in the README and checked with
-    // `in` before use.
-    context.env as StudioEnv,
-    store,
-    { destroy },
-    id,
-  );
+  // SAFETY: Void types the env as its own bindings object; the vars below
+  // are plain strings, documented in the README and checked with `in`
+  // before use.
+  const env = context.env as StudioEnv;
+
+  return deleteProject(context.req.raw, env, store, { destroy }, mediaBucketFrom(context.env), id);
 });
 
 export const GET = defineHandler(() =>

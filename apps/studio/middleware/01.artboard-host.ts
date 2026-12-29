@@ -47,7 +47,13 @@ export default defineMiddleware(async (c, next) => {
   // written after the inner app runs, not returned through next().
   // eslint-disable-next-line node/callback-return -- the headers below must run after next(), so the callback value is intentionally not returned.
   await next();
-  c.header("content-security-policy", editorPolicy(host));
+
+  // A route that names its own policy (media bytes, served hostile) keeps
+  // it: the editor policy below would unsandbox them.
+  if (c.res.headers.get("content-security-policy") === null) {
+    c.header("content-security-policy", editorPolicy(host));
+  }
+
   c.header("referrer-policy", "no-referrer");
   c.header("x-content-type-options", "nosniff");
 });

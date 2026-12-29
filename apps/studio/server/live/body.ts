@@ -18,14 +18,13 @@ export class BodyError extends Error {
   }
 }
 
-/** Parse `req`'s JSON body: only `application/json` (415 otherwise), refusing bodies past `maxBytes`. */
-export const readJsonBody = async (req: Request, maxBytes: number): Promise<JsonValue> => {
-  const media = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
-
-  if (media !== "application/json") {
-    throw new BodyError(415, "the body must be JSON");
-  }
-
+/**
+ * One request body, raw bytes with a byte cap. The `Content-Length`
+ * header is checked first, then the stream itself is read in chunks, so
+ * a lying or missing header cannot smuggle an unbounded body past the
+ * cap. Empty when there is none. Past the cap throws 413.
+ */
+export const readBodyBytes = async (req: Request, maxBytes: number): Promise<Uint8Array> => {
   const declared = Number(req.headers.get("content-length") ?? "0");
 
   if (declared > maxBytes) {
@@ -33,7 +32,7 @@ export const readJsonBody = async (req: Request, maxBytes: number): Promise<Json
   }
 
   if (req.body === null) {
-    throw new BodyError(400, "the body must be JSON");
+    return new Uint8Array(0);
   }
 
   const reader = req.body.getReader();
@@ -60,7 +59,26 @@ export const readJsonBody = async (req: Request, maxBytes: number): Promise<Json
     chunks.push(value);
   }
 
-  const text = new TextDecoder().decode(chunks.length === 1 ? chunks[0] : concat(chunks, seen));
+  if (chunks.length === 0) {
+    return new Uint8Array(0);
+  }
+
+  if (chunks.length === 1) {
+    return chunks[0] ?? new Uint8Array(0);
+  }
+
+  return concat(chunks, seen);
+};
+
+/** Parse `req`'s JSON body: only `application/json` (415 otherwise), refusing bodies past `maxBytes`. */
+export const readJsonBody = async (req: Request, maxBytes: number): Promise<JsonValue> => {
+  const media = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+
+  if (media !== "application/json") {
+    throw new BodyError(415, "the body must be JSON");
+  }
+
+  const text = new TextDecoder().decode(await readBodyBytes(req, maxBytes));
 
   try {
     // `JSON.parse` only produces JSON values; the decode names that.

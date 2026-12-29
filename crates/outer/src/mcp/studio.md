@@ -15,9 +15,9 @@ All calls take positional arguments and answer JSON. Another account's or an unk
 - `projects()` answers `[{id, name, updatedAt}]`. Start here, then pass the id as `project` to the rest.
 - `createProject(name)` answers `{id, name}`. The project starts with one empty page: artboard `page` at `/`, file `pages/page.tsx`.
 - `canvas(project)` answers `{artboards: [{id, name, file, x, y, width, height, path, duration}], connections, open}`. `open` is the live editor tabs: who has what selected right now.
-- `files(project)` answers `string[]`: the project's file paths.
-- `read(project, file)` answers the file's text.
-- `write(project, file, text)` creates a file and answers `{file}`. It refuses an existing file — use `edit` for those.
+- `files(project)` answers `string[]`: the project's file paths, including `media/` pictures and sounds.
+- `read(project, file)` answers the file's text. A media file answers `{file, hash, size, type, import, use}` instead of its raw line: what the bytes are and how to import them.
+- `write(project, file, text)` creates a file and answers `{file}`. It refuses an existing file — use `edit` for those — and it refuses media paths: a person adds pictures and sounds in the editor.
 - `edit(project, file, old, new)` replaces `old` with `new` and answers `{file}`. `old` must occur exactly once; empty `old` appends at the end. A mismatch refuses and quotes the closest current text, so retry with more context. An edit that stops parsing is refused and the project stays as it was — unless the file already fails to parse, in which case the edit goes through, so a broken file can be repaired step by step.
 - `update(project, ops)` changes the canvas layout without touching source and answers `{artboards: number}`. Ops apply atomically: the first bad op refuses the whole batch. Shapes: `{op: "add", id, file, width, height, x?, y?, name?, path?, duration?}` (create the file first with `write`; it must default-export an Ilha component), `{op: "move", id, x, y}`, `{op: "resize", id, width, height}`, `{op: "rename", id, name}`, `{op: "set", id, path?, duration?}` (change the page address or the video length; `null` clears it, and a page has no length, so setting one clears the other), `{op: "remove", id}` (removing an artboard loses its layout and connections; its file stays).
 - `screenshot(project)` answers `{missing: string[]}` and attaches the PNGs to the tool result as image blocks. Screenshots are for checking your work after edits, not for reading source: `read` is exact, pixels are not. Needs an editor tab open on the project; when none is open the call says so instead of failing.
@@ -33,6 +33,8 @@ const ps = await studio.projects();
 const c = await studio.canvas(ps[0].id);
 return c.artboards.length;
 ```
+
+Pictures and sounds arrive through the editor, never through code: the person uploads the bytes, the document keeps one line naming them by hash under a name carrying the hash's first 8 hex digits, and you import that file (`import photo from "./media/photo-3f2a9c1b.png"`, then `<img src={photo} />`; sounds ride the areia `Audio` component).
 
 Bigger: create a project, write a second page, add its artboard, then screenshot to check it.
 

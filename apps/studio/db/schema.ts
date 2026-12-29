@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text } from "void/schema-d1";
+import { index, integer, primaryKey, sqliteTable, text } from "void/schema-d1";
 
 /**
  * Studio projects, and the sessions table the token cookie replaced.
@@ -28,4 +28,27 @@ export const projects = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
   },
   (table) => [index("projects_account_id_idx").on(table.accountId)],
+);
+
+/**
+ * Media bytes by content hash, one row per project and hash. The row is
+ * the quota count and the GET `Content-Type`; the bytes live in the MEDIA
+ * R2 binding under `<projectId>/<hash>`. Rows land before their object so
+ * a crash between the two over-counts instead of leaking uncounted bytes,
+ * and a repeated PUT heals the missing object.
+ */
+export const media = sqliteTable(
+  "media",
+  {
+    accountId: text("account_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    hash: text("hash").notNull(),
+    projectId: text("project_id").notNull(),
+    size: integer("size").notNull(),
+    type: text("type").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.projectId, table.hash] }),
+    index("media_account_id_idx").on(table.accountId),
+  ],
 );

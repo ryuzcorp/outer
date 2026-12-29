@@ -30,6 +30,7 @@ const celloConfig = (): Plugin => ({
         main,
         migrations,
         name,
+        r2_buckets,
         vars,
       } = JSON.parse(await readFile(path.join(dist, "ssr/wrangler.json"), "utf-8"));
 
@@ -39,8 +40,11 @@ const celloConfig = (): Plugin => ({
         compatibility_flags,
         // Cello binds D1 by `database_name` (falling back from a missing
         // `database_id`) and reads `*.sql` from each entry's
-        // `migrations_dir`; `cello d1 migrations apply` runs them.
+        // `migrations_dir`; `cello d1 migrations apply` runs them. R2
+        // bindings land in the deployment's own bucket under their
+        // `bucket_name`.
         ...(d1_databases === undefined ? null : { d1_databases }),
+        ...(r2_buckets === undefined ? null : { r2_buckets }),
         durable_objects,
         main: `ssr/${main}`,
         migrations,

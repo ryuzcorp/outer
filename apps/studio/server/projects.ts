@@ -16,6 +16,8 @@ import { studioOrigin, unconfigured } from "./origin.ts";
 import { currentAccount } from "./signin.ts";
 import { BodyError, readJsonBody } from "./live/body.ts";
 import { MAX_PROJECT_BODY_BYTES } from "./live/limits.ts";
+import type { MediaBucket } from "./media.ts";
+import { wipeProjectMedia } from "./media.ts";
 
 /** What a new project starts from: blank (one empty page), or the example. */
 export type ProjectStart = "blank" | "example";
@@ -330,15 +332,17 @@ export const renameProject = async (
 
 /**
  * `DELETE /studio/projects/<id>`: remove the row first, then the room's
- * storage and its sockets. When the row is already gone but room storage
- * remains — an interrupted deletion — deleting again finishes the cleanup
- * instead of 404ing. Only a name with neither answers 404.
+ * storage and its sockets, then the project's media rows and objects.
+ * When the row is already gone but room or media storage remains — an
+ * interrupted deletion — deleting again finishes the cleanup instead of
+ * 404ing. Only a name with neither answers 404.
  */
 export const deleteProject = async (
   req: Request,
   env: StudioEnv,
   store: StudioStore,
   rooms: ProjectWipe,
+  bucket: MediaBucket,
   id: string,
 ): Promise<Response> => {
   const origin = studioOrigin(env, req);
@@ -363,33 +367,34 @@ export const deleteProject = async (
 
   const removed = await store.deleteProject(id, account.accountId);
 
-  if (!removed) {
-    // The row is another account's: answer unknown without touching its
-    // room. Only a missing row may mean an interrupted deletion, whose
-    // cleanup deleting again completes.
-    if ((await store.projectById(id)) !== null) {
-      return notFound();
-    }
+  // The row is another account's: answer unknown without touching its
+  // room. Only a missing row may mean an interrupted deletion, whose
+  // cleanup deleting again completes.
+  if (!removed && (await store.projectById(id)) !== null) {
+    return notFound();
+  }
 
-    let destroyed = false;
+  // Media rows and objects finish the same way: only this account's
+  // rows ever delete here, and the prefix listing only ever names this
+  // project's orphans, so another account's bytes are never touched.
+  // Either kind of residue finished counts as finished.
+  let destroyed = false;
+  let wiped = false;
 
-    try {
-      destroyed = await rooms.destroy(id);
-    } catch {
-      return Response.json({ error: "the live room is not reachable" }, { status: 503 });
-    }
-
-    if (!destroyed) {
-      return notFound();
-    }
-
-    return Response.json({ id });
+  try {
+    destroyed = await rooms.destroy(id);
+  } catch {
+    return Response.json({ error: "the live room is not reachable" }, { status: 503 });
   }
 
   try {
-    await rooms.destroy(id);
+    wiped = await wipeProjectMedia(store, bucket, id, account.accountId);
   } catch {
-    return Response.json({ error: "the live room is not reachable" }, { status: 503 });
+    return Response.json({ error: "the media store is not reachable" }, { status: 503 });
+  }
+
+  if (!removed && !destroyed && !wiped) {
+    return notFound();
   }
 
   return Response.json({ id });

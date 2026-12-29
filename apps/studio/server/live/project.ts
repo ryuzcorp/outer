@@ -27,7 +27,9 @@ import {
   importManifest,
   isCode,
   isEmptyDoc,
+  mediaTypeOf,
   parseManifest,
+  parseMedia,
   readFiles,
   readText,
   setArtboard,
@@ -636,10 +638,10 @@ export class LiveProject {
     // Browser updates are never judged on syntax: two valid edits can
     // merge into broken code, and resending the same update after every
     // reconnect must not lock the person out. Only structure and limits.
-    const changed = [...observed.changedPaths];
-
     // Validation itself never leaks a mutation: an unexpected throw refuses
     // like any other problem, after the undo below.
+    const changed = [...observed.changedPaths];
+
     let problem: string | null;
 
     try {
@@ -1726,6 +1728,12 @@ export class LiveProject {
           return `${path} holds more than plain text`;
         }
       }
+
+      // The name carries the hash: a media path holds exactly the line its
+      // name matches, so another picture is always another path.
+      if (mediaTypeOf(path) !== null && parseMedia(path, value.toString()) === null) {
+        return `${path} does not name its picture or sound`;
+      }
     }
 
     return null;
@@ -2423,6 +2431,12 @@ export class LiveProject {
 
     if (pathProblem !== null) {
       return pathProblem;
+    }
+
+    // The name carries the hash: a media path holds exactly the line its
+    // name matches, and the room's final gate agrees.
+    if (mediaTypeOf(file) !== null) {
+      return parseMedia(file, text) === null ? `${file} does not name its picture or sound` : null;
     }
 
     if (Object.keys(files).length + (files[file] === undefined ? 1 : 0) > MAX_FILES) {

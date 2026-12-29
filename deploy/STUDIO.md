@@ -2,7 +2,7 @@
 
 `studio.outer.now` is `apps/studio` on one Cello node, in a compose project of its own (`deploy/studio.compose.yaml`, `/srv/outer-studio` on the host). It shares nothing with Outer or Noite. The tunnel sends `studio.outer.now` and the artboard hosts `s01--artboard.outer.now` to `s32--artboard.outer.now` to `127.0.0.1:8092`.
 
-All state (projects, sessions, every version of the worker) is in one R2 bucket. The local volume is a working copy: a new host with the same two env files serves the same projects.
+All state (projects, sessions, every version of the worker) is in one R2 bucket. The local volume is a working copy: a new host with the same two env files serves the same projects. Picture and sound bytes ride the same bucket under the `studio-media/` prefix, through the worker's `MEDIA` binding — no second bucket to create.
 
 ## Release
 

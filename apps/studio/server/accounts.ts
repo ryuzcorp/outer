@@ -22,6 +22,16 @@ export interface Authorized {
   readonly idHash: string;
 }
 
+/** One row of the `media` table: bytes named by content hash, owned by an account. */
+export interface MediaRow {
+  readonly accountId: string;
+  readonly createdAt: number;
+  readonly hash: string;
+  readonly projectId: string;
+  readonly size: number;
+  readonly type: string;
+}
+
 /** What the routes and the room need from D1. */
 export interface StudioStore {
   readonly deleteProject: (id: string, accountId: string) => Promise<boolean>;
@@ -39,6 +49,31 @@ export interface StudioStore {
     name: string,
     updatedAt: number,
   ) => Promise<ProjectRecord | null>;
+  /** The media row for one project and hash, or null. */
+  readonly mediaByKey: (projectId: string, hash: string) => Promise<MediaRow | null>;
+  /**
+   * Insert the media row only when the account's bytes plus this one stay
+   * within the quota, in one statement so parallel uploads cannot pass the
+   * quota together. True when the row landed; false when over quota or
+   * the row is already there.
+   */
+  readonly insertMediaCapped: (row: MediaRow, quotaBytes: number) => Promise<boolean>;
+  /**
+   * Delete one project's rows of one account, answering what was there so
+   * the caller can drop their objects too.
+   */
+  readonly deleteProjectMedia: (projectId: string, accountId: string) => Promise<MediaRow[]>;
+  /**
+   * This account's rows older than `before`, oldest first, at most
+   * `limit`: the candidates one quota cleanup may consider. Bounded work
+   * per request.
+   */
+  readonly staleMedia: (accountId: string, before: number, limit: number) => Promise<MediaRow[]>;
+  /**
+   * Delete exactly these rows when this account still holds them, answering
+   * what was deleted so the caller drops only counted objects.
+   */
+  readonly deleteMediaRows: (rows: readonly MediaRow[]) => Promise<MediaRow[]>;
 }
 
 /** At most this many projects per account. */

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 
 import { isProjectId } from "../server/accounts.ts";
 import type { StudioEnv } from "../server/auth.ts";
+import type { MediaBucket } from "../server/media.ts";
 import { tokenCookie } from "../server/auth.ts";
 import { authorizeRoom } from "../server/room-auth.ts";
 import {
@@ -329,6 +330,14 @@ test("deleting removes the row then the room, and again finishes the job", async
 
   const created = await createdOf(made);
 
+  // Media is always bound: an empty stub bucket, nothing stored under it.
+  const bucket: MediaBucket = {
+    delete: () => Promise.resolve(),
+    get: () => Promise.resolve(null),
+    list: () => Promise.resolve({ objects: [], truncated: false }),
+    put: () => Promise.resolve(),
+  };
+
   const remove = (cookie: string, id: string): Promise<Response> =>
     deleteProject(
       new Request(`http://studio.test/studio/projects/${id}`, {
@@ -338,6 +347,7 @@ test("deleting removes the row then the room, and again finishes the job", async
       env,
       store,
       rooms,
+      bucket,
       id,
     );
 

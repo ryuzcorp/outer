@@ -8,6 +8,12 @@
         "migrations_dir": "db/migrations"
       }
     ],
+    "r2_buckets": [
+      {
+        "binding": "MEDIA",
+        "bucket_name": "studio-media"
+      }
+    ],
     "name": "outer-studio"
   },
   "resolved": {
@@ -16,6 +22,12 @@
         "binding": "DB",
         "database_name": "studio",
         "migrations_dir": "db/migrations"
+      }
+    ],
+    "r2_buckets": [
+      {
+        "binding": "MEDIA",
+        "bucket_name": "studio-media"
       }
     ],
     "name": "outer-studio",
@@ -34,5 +46,5 @@
       }
     ]
   },
-  "text": "{\n  \"d1_databases\": [\n    {\n      \"binding\": \"DB\",\n      \"database_name\": \"studio\",\n      \"migrations_dir\": \"db/migrations\"\n    }\n  ],\n  \"name\": \"outer-studio\",\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"StudioLiveProjectWs\",\n        \"class_name\": \"StudioLiveProjectWs\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-ws-v1\",\n      \"new_sqlite_classes\": [\n        \"StudioLiveProjectWs\"\n      ]\n    }\n  ]\n}\n"
+  "text": "{\n  \"d1_databases\": [\n    {\n      \"binding\": \"DB\",\n      \"database_name\": \"studio\",\n      \"migrations_dir\": \"db/migrations\"\n    }\n  ],\n  \"r2_buckets\": [\n    {\n      \"binding\": \"MEDIA\",\n      \"bucket_name\": \"studio-media\"\n    }\n  ],\n  \"name\": \"outer-studio\",\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"StudioLiveProjectWs\",\n        \"class_name\": \"StudioLiveProjectWs\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-ws-v1\",\n      \"new_sqlite_classes\": [\n        \"StudioLiveProjectWs\"\n      ]\n    }\n  ]\n}\n"
 }

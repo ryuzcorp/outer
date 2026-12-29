@@ -4,11 +4,11 @@
  * interface in accounts.ts, which the unit tests fake — so no unit test
  * imports worker-only modules.
  */
-import { and, db, eq, sql } from "void/db";
+import { and, db, eq, or, sql } from "void/db";
 import type { DrizzleD1Database } from "void/db";
 import { createDb } from "void/db";
 
-import { projects } from "../db/schema.ts";
+import { media, projects } from "../db/schema.ts";
 import type * as schema from "../db/schema.ts";
 import { MAX_PROJECTS } from "./accounts.ts";
 import type { ProjectRecord, StudioStore } from "./accounts.ts";
@@ -50,6 +50,59 @@ const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
       .returning();
 
     return renamed[0] ?? null;
+  },
+  mediaByKey: async (projectId, hash) => {
+    const rows = await database
+      .select()
+      .from(media)
+      .where(and(eq(media.projectId, projectId), eq(media.hash, hash)))
+      .limit(1);
+
+    return rows[0] ?? null;
+  },
+  insertMediaCapped: async (row, quotaBytes) => {
+    // One statement, so parallel uploads cannot pass the quota together:
+    // the row lands only when this account's bytes plus this one stay
+    // within the quota. A present row lands nowhere, which the caller
+    // reads as over quota or already there and tells apart by re-reading.
+    const result = await database.run(
+      sql`INSERT INTO media (project_id, hash, account_id, type, size, created_at) SELECT ${row.projectId}, ${row.hash}, ${row.accountId}, ${row.type}, ${row.size}, ${row.createdAt} WHERE (SELECT COALESCE(SUM(size), 0) FROM media WHERE account_id = ${row.accountId}) + ${row.size} <= ${quotaBytes} ON CONFLICT (project_id, hash) DO NOTHING`,
+    );
+
+    return (result.meta?.changes ?? 0) > 0;
+  },
+  deleteProjectMedia: (projectId, accountId) =>
+    database
+      .delete(media)
+      .where(and(eq(media.projectId, projectId), eq(media.accountId, accountId)))
+      .returning(),
+  staleMedia: (accountId, before, limit) =>
+    database
+      .select()
+      .from(media)
+      .where(and(eq(media.accountId, accountId), sql`${media.createdAt} < ${before}`))
+      .orderBy(media.createdAt)
+      .limit(limit),
+  deleteMediaRows: (rows) => {
+    if (rows.length === 0) {
+      return Promise.resolve([]);
+    }
+
+    // One statement: the row set is small and fixed, and every clause
+    // re-checks ownership, so a row that changed hands mid-sweep keeps
+    // its bytes instead of losing them.
+    const matches = rows.map((row) =>
+      and(
+        eq(media.projectId, row.projectId),
+        eq(media.hash, row.hash),
+        eq(media.accountId, row.accountId),
+      ),
+    );
+
+    return database
+      .delete(media)
+      .where(or(...matches))
+      .returning();
   },
 });
 

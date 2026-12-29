@@ -1,4 +1,4 @@
-import { parseManifest } from "areia/live";
+import { mediaTypeOf, parseManifest, parseMedia } from "areia/live";
 import type { Artboard, ArtboardConnection, CanvasOp, JsonValue, Selection } from "areia/live";
 import { Schema } from "effect";
 
@@ -317,6 +317,16 @@ const runFiles = async (net: AgentNet, [project]: readonly [string]): Promise<Ag
   return { value: Object.keys(state.files).toSorted() };
 };
 
+/**
+ * The binding a media file imports under: its stem when that names valid
+ * JavaScript, `media` otherwise.
+ */
+const mediaBinding = (file: string): string => {
+  const stem = file.split("/").pop()?.split(".").slice(0, -1).join(".") ?? "";
+
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(stem) ? stem : "media";
+};
+
 const runRead = async (
   net: AgentNet,
   [project, file]: readonly [string, string],
@@ -328,14 +338,55 @@ const runRead = async (
     return { error: `unknown file ${file}` };
   }
 
+  // A media file's line names bytes, not text: answer what the bytes are
+  // and how to import them instead of the raw line, so the agent shows a
+  // picture or plays a sound rather than quoting a hash. Pictures import
+  // the file and render an `img`; sounds ride the areia Audio component.
+  if (mediaTypeOf(file) !== null) {
+    const ref = parseMedia(file, source);
+
+    if (ref === null) {
+      return { value: source };
+    }
+
+    const binding = mediaBinding(file);
+    const image = ref.type.startsWith("image/");
+
+    return {
+      value: {
+        file,
+        hash: ref.hash,
+        import: image
+          ? `import ${binding} from "./${file}";`
+          : `import ${binding} from "./${file}";\nimport { Audio } from "areia";`,
+        size: ref.size,
+        type: ref.type,
+        use: image ? `<img src={${binding}} />` : `<Audio src={${binding}} />`,
+      },
+    };
+  }
+
   return { value: source };
 };
+
+/**
+ * Pictures and sounds arrive through the editor's upload, never through
+ * agent writes: the bytes behind a media line are content-named, so an
+ * agent cannot conjure them by typing a line.
+ */
+const mediaRefusal = (file: string, verb: string): AgentAnswer => ({
+  error: `a person adds pictures and sounds in the editor; agents cannot ${verb} ${file} — ask them to add it there.`,
+});
 
 const runWrite = async (
   net: AgentNet,
   [project, file, text]: readonly [string, string, string],
   key: string,
 ): Promise<AgentAnswer> => {
+  if (mediaTypeOf(file) !== null) {
+    return mediaRefusal(file, "write");
+  }
+
   const adopted = await net.createFile(project, { file, key, text });
 
   if ("refused" in adopted) {
@@ -361,6 +412,10 @@ const runEdit = async (
   [project, file, old, next]: readonly [string, string, string, string],
   key: string,
 ): Promise<AgentAnswer> => {
+  if (mediaTypeOf(file) !== null) {
+    return mediaRefusal(file, "edit");
+  }
+
   const state = await net.state(project);
   const current = state.files[file];
 
