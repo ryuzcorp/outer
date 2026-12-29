@@ -342,6 +342,30 @@ test("a lying length 413s before the body is read, and so does a flood", async (
   expect(store.media.size).toBe(0);
 });
 
+test("a project deleted while its upload comes in keeps nothing", async () => {
+  const store = fakeStore();
+  const bucket = fakeBucket();
+  await own(store);
+
+  const bytes = png(100);
+  const { insertMediaCapped } = store;
+
+  const racing: FakeStore = {
+    ...store,
+    insertMediaCapped: async (row, quota) => {
+      await store.deleteProject(PROJECT, "acct-1");
+
+      return insertMediaCapped(row, quota);
+    },
+  };
+
+  const answer = await put(racing, bucket, signed(), PROJECT, sha256(bytes), bytes);
+
+  expect(answer.status).toBe(404);
+  expect(store.media.size).toBe(0);
+  expect(bucket.objects.size).toBe(0);
+});
+
 test("only the allowed types land, by their bytes", async () => {
   const store = fakeStore();
   const bucket = fakeBucket();

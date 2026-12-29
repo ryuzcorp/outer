@@ -96,7 +96,7 @@ export const popupPage = (message: string, cookies: string[]): Response => {
     {
       headers: {
         "Cache-Control": "no-store",
-        "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'`,
+        "Content-Security-Policy": `default-src 'none'; frame-ancestors 'none'; script-src 'nonce-${nonce}'`,
         "Content-Type": "text/html; charset=utf-8",
       },
     },

@@ -126,11 +126,8 @@ export const isMediaHash = (hash: string): boolean => /^[0-9a-f]{64}$/u.test(has
 export const mediaKey = (projectId: string, hash: string): string => `${projectId}/${hash}`;
 
 /** The SHA-256 of bytes that arrived, as 64 lowercase hex digits. */
-const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
-  // A stream chunk may be a view into a pool, so copy to an exact buffer:
-  // the digest must hash these bytes and only these.
-  const copy = Uint8Array.from(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+const sha256Hex = async (bytes: Uint8Array<ArrayBuffer>): Promise<string> => {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
 
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 };
@@ -294,7 +291,7 @@ export const putMedia = async (
 
   // The request's content type is ignored: `sniffMedia` decides the type
   // from the bytes.
-  let bytes: Uint8Array;
+  let bytes: Uint8Array<ArrayBuffer>;
 
   try {
     bytes = await readBodyBytes(req, MAX_MEDIA_BYTES);
@@ -360,6 +357,13 @@ const storeBytes = async (
       status = 201;
     } else {
       status = 200;
+    }
+
+    // The project may have been deleted while the bytes came in.
+    if ((await store.projectById(projectId)) === null) {
+      await store.deleteMediaRows([row]);
+
+      return notFound();
     }
 
     await bucket.put(mediaKey(projectId, hash), bytes, { httpMetadata: { contentType: type } });

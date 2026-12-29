@@ -24,7 +24,10 @@ export class BodyError extends Error {
  * a lying or missing header cannot smuggle an unbounded body past the
  * cap. Empty when there is none. Past the cap throws 413.
  */
-export const readBodyBytes = async (req: Request, maxBytes: number): Promise<Uint8Array> => {
+export const readBodyBytes = async (
+  req: Request,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> => {
   const declared = Number(req.headers.get("content-length") ?? "0");
 
   if (declared > maxBytes) {
@@ -59,15 +62,15 @@ export const readBodyBytes = async (req: Request, maxBytes: number): Promise<Uin
     chunks.push(value);
   }
 
-  if (chunks.length === 0) {
-    return new Uint8Array(0);
+  const bytes = new Uint8Array(seen);
+  let at = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
   }
 
-  if (chunks.length === 1) {
-    return chunks[0] ?? new Uint8Array(0);
-  }
-
-  return concat(chunks, seen);
+  return bytes;
 };
 
 /** Parse `req`'s JSON body: only `application/json` (415 otherwise), refusing bodies past `maxBytes`. */
@@ -86,17 +89,4 @@ export const readJsonBody = async (req: Request, maxBytes: number): Promise<Json
   } catch {
     throw new BodyError(400, "the body must be JSON");
   }
-};
-
-/** Join buffered chunks into one array without growing it twice. */
-const concat = (chunks: readonly Uint8Array[], seen: number): Uint8Array => {
-  const out = new Uint8Array(seen);
-  let at = 0;
-
-  for (const chunk of chunks) {
-    out.set(chunk, at);
-    at += chunk.length;
-  }
-
-  return out;
 };
