@@ -36,7 +36,7 @@ use anyhow::Context as _;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::apps::{self, App};
-use crate::platform::{NoitePlatform, PlatformKind, ProjectRef};
+use crate::platform::{NoitePlatform, PlatformKind, ProjectRef, Reader};
 
 use super::settings::{DomainClaim, NoiteSettings};
 
@@ -684,24 +684,36 @@ async fn apply_app(
     demote: i64,
     now_ms: i64,
 ) -> anyhow::Result<Apply> {
-    // 1. Ownership label first: a transfer never remains visible under the
-    // stale owner, even if a later step fails and the sweep retries.
+    // 1. Ownership labels first: a transfer never remains visible under the
+    // stale owner, even if a later step fails and the sweep retries. The
+    // converged steady state writes nothing: the current labels are read
+    // first (service grant, no mint) and the PATCH is skipped when they
+    // already match, so a quiet round performs no Noite write at all.
     let project_id = app.noite_project_id.clone().unwrap_or_default();
-    noite
-        .set_labels(
-            &project_id,
-            HashMap::from([
-                ("outer.owner".to_string(), app.owner_id.clone()),
-                ("outer.app".to_string(), app.id.clone()),
-            ]),
-        )
+    let current_labels = noite
+        .project_labels(&project_id)
         .await
-        .context("updating hosted labels")?;
+        .context("reading hosted labels")?;
+    if current_labels.get("outer.owner").map(String::as_str) != Some(app.owner_id.as_str())
+        || current_labels.get("outer.app").map(String::as_str) != Some(app.id.as_str())
+    {
+        noite
+            .set_labels(
+                &project_id,
+                HashMap::from([
+                    ("outer.owner".to_string(), app.owner_id.clone()),
+                    ("outer.app".to_string(), app.id.clone()),
+                ]),
+            )
+            .await
+            .context("updating hosted labels")?;
+    }
 
-    // 2. Effective state from the one precedence.
+    // 2. Effective state from the one precedence. Only a drifted state
+    // writes.
     let desired = crate::apps::serving::noite_state(app).to_string();
     let current = settings
-        .get_state("admin:reconcile")
+        .get_state(Reader::Service)
         .await
         .context("reading hosted state")?;
     if current.state != desired {
@@ -713,7 +725,7 @@ async fn apply_app(
 
     // 3. Plan limits and indexing.
     settings
-        .apply_plan_limits(plan, app.visibility, app.always_on)
+        .apply_plan_limits(plan, app.visibility, app.always_on, Reader::Service)
         .await
         .context("reconciling hosted limits")?;
 
@@ -721,7 +733,7 @@ async fn apply_app(
     // on Noite (older pin) writes nothing; a refusal fails the pass so
     // the sweep retries instead of acking a drifted switch.
     settings
-        .reconcile_browser_telemetry(app.browser_telemetry, "admin:reconcile")
+        .reconcile_browser_telemetry(app.browser_telemetry, Reader::Service)
         .await
         .context("reconciling hosted browser telemetry")?;
 
@@ -1371,10 +1383,21 @@ mod reconcile_tests {
     }
 
     async fn stub() -> (String, Calls) {
+        // Mismatched labels by default, so the existing apply tests still
+        // exercise the PATCH.
+        stub_with_labels(HashMap::from([
+            ("outer.owner".to_string(), "u0".to_string()),
+            ("outer.app".to_string(), "h0".to_string()),
+        ]))
+        .await
+    }
+
+    async fn stub_with_labels(labels: HashMap<String, String>) -> (String, Calls) {
         let calls = Calls::default();
         let seen = calls.clone();
         let app = Router::new().fallback(any(move |req: Request| {
             let seen = seen.clone();
+            let labels = labels.clone();
             async move {
                 let method = req.method().to_string();
                 let path = req.uri().path().to_string();
@@ -1385,6 +1408,8 @@ mod reconcile_tests {
                 seen.push(&method, &path, &body);
                 let payload = if path == "/api/v1/grants" {
                     serde_json::json!({"bearer": "grant"})
+                } else if path == "/api/v1/projects/hosted-h1" && method == "GET" {
+                    serde_json::json!({"id":"hosted-h1","slug":"shop","labels": labels})
                 } else if path.ends_with("/state") && method == "PUT" {
                     let state: String = serde_json::from_str(&body)
                         .ok()
@@ -1494,6 +1519,33 @@ mod reconcile_tests {
             .await
             .unwrap(),
             HostedVerdict::Denied(DenyReason::NotLive)
+        );
+    }
+
+    #[tokio::test]
+    async fn converged_round_writes_nothing_and_mints_nothing() {
+        let (_dir, pool) = pool().await;
+        seed(&pool).await;
+        // The stub already carries this app's owner and id: the labels
+        // PATCH, the only unconditional Noite write, must be skipped.
+        let (base, calls) = stub_with_labels(HashMap::from([
+            ("outer.owner".to_string(), "u1".to_string()),
+            ("outer.app".to_string(), "h1".to_string()),
+        ]))
+        .await;
+        let noite = NoitePlatform::for_tests(&base);
+        mark_pool(&pool, "h1", false, 2).await.unwrap();
+        assert!(matches!(
+            reconcile_app(&pool, &noite, "h1", 3).await.unwrap(),
+            Outcome::Applied
+        ));
+        assert!(
+            !calls.has("PATCH", "/labels"),
+            "matching labels skip the write"
+        );
+        assert!(
+            !calls.has("POST", "/api/v1/grants"),
+            "background convergence reads ride the service grant"
         );
     }
 

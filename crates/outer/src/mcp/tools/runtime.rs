@@ -331,7 +331,7 @@ pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, T
             &backend,
             input.status.as_deref(),
             input.source.as_deref(),
-            super::MCP_READ_LABEL
+            crate::platform::Reader::Action(super::MCP_READ_LABEL)
         ),
         backend
             .0

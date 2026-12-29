@@ -1091,7 +1091,13 @@ async fn api_errors(
     }
     let result = match crate::platform::data::backend(mcp, &app) {
         Ok(Some(backend)) => {
-            crate::platform::observe::overview(&backend, status, source, "console:errors").await
+            crate::platform::observe::overview(
+                &backend,
+                status,
+                source,
+                crate::platform::Reader::Action("console:errors"),
+            )
+            .await
         }
         Ok(None) => Err(crate::platform::PlatformError::Internal(anyhow::anyhow!(
             "no hosted backend for app {}",

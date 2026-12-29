@@ -873,21 +873,25 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
     // Hosted apps group their errors on Noite: the local `error_issue`
     // table is native legacy, always empty for them, so report the same
     // open total the console Errors view and `app_errors` show.
-    let errors_open: i64 = match crate::platform::data::backend(ctx.state, &app)
-        .map_err(super::platform_err)?
-    {
-        Some(backend) => crate::platform::observe::overview(&backend, None, None, "mcp:open_app")
+    let errors_open: i64 =
+        match crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)? {
+            Some(backend) => crate::platform::observe::overview(
+                &backend,
+                None,
+                None,
+                crate::platform::Reader::Action("mcp:open_app"),
+            )
             .await
             .map_err(super::platform_err)?
             .open_count(),
-        None => sqlx::query_scalar(
-            "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND status = 'open'",
-        )
-        .bind(&app.id)
-        .fetch_one(&ctx.state.pool)
-        .await
-        .map_err(internal)?,
-    };
+            None => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND status = 'open'",
+            )
+            .bind(&app.id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .map_err(internal)?,
+        };
 
     let caller = authed(ctx)?;
     let plan = super::plan_of(&ctx.state.pool, &caller.account_id).await?;

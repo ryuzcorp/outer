@@ -10,11 +10,11 @@
 //!   reads mint a short-lived project grant (`project:read` /
 //!   `project:deploy`) with the action label, so a bug on one path cannot
 //!   reach another app;
-//! - **the long-lived instance bearer** only for the approved service
-//!   operations whose scope is not mintable: domain add/verify/remove
-//!   (`instance:domains`), limit writes (`instance:limits`), the
-//!   browser-telemetry switch (`instance:limits`, same bucket) and project
-//!   state (`instance:state`).
+//! - **the long-lived instance bearer** for the approved service
+//!   operations whose scope is not mintable (domain add/verify/remove,
+//!   limit writes, the browser-telemetry switch, project state) and for
+//!   the background convergence reads (policy reconcile, error-spike
+//!   sweep). Which bearer a read spends is the [`Reader`] argument.
 //!
 //! That split is Noite's (`api/farol_ops.rs` gates limit writes and domain
 //! ingress on instance scopes, env writes on `project:deploy`), not a
@@ -90,7 +90,7 @@ use crate::apps::{App, Visibility};
 use crate::mcp::McpState;
 
 use super::noite::{trim_transport, GatedRequestBuilder, NoitePlatform};
-use super::{Platform, PlatformError, ProjectRef};
+use super::{Platform, PlatformError, ProjectRef, Reader};
 
 /// The TXT label Noite's direct-Caddy verifier reads
 /// (`service/domains.rs`: `_noite-challenge.<hostname>`). Used only when
@@ -493,6 +493,20 @@ impl NoiteSettings {
             .bearer)
     }
 
+    /// The one place a [`Reader`] becomes a bearer: [`Reader::Service`]
+    /// spends the instance bearer the loop already holds, [`Reader::Action`]
+    /// mints (or reuses the cached) project grant with its audit label.
+    async fn bearer_for(
+        &self,
+        scopes: &[&str],
+        reader: Reader<'_>,
+    ) -> Result<String, PlatformError> {
+        match reader {
+            Reader::Service => Ok(self.service().to_string()),
+            Reader::Action(label) => self.minted_bearer(scopes, label).await,
+        }
+    }
+
     /// Mint one one-time look token for `look_at_app`: a short-lived
     /// `project:read` grant (label `mcp:look_at_app`, so the audit trail
     /// names the tool) authenticates `POST .../look-tokens`, and the raw
@@ -816,12 +830,14 @@ impl NoiteSettings {
         Ok(rows.into_iter().map(DomainWire::into_claim).collect())
     }
 
-    /// `GET .../limits` needs `project:read`, which the service instance
-    /// grant does not carry (gap noted in §4.2 scopes), so this mints the
-    /// read grant; the write below uses `instance:limits`.
-    pub async fn get_limits(&self, label: &str) -> Result<Limits, PlatformError> {
+    /// `GET .../limits` needs `project:read`, which the service bearer
+    /// carries only as `instance:projects` (gap noted in §4.2 scopes):
+    /// [`Reader::Action`] mints the read grant, [`Reader::Service`] spends
+    /// the instance bearer Noite's `require_project_read` accepts. The
+    /// write below uses `instance:limits` either way.
+    pub async fn get_limits(&self, reader: Reader<'_>) -> Result<Limits, PlatformError> {
         let id = self.id()?;
-        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        let bearer = self.bearer_for(&["project:read"], reader).await?;
         self.get_json(&format!("/api/v1/projects/{id}/limits"), &bearer)
             .await
     }
@@ -858,7 +874,7 @@ impl NoiteSettings {
     ) -> Result<Limits, PlatformError> {
         let id = self.id()?;
         let _guard = project_guard(id).await?;
-        let mut next = self.get_limits(label).await?;
+        let mut next = self.get_limits(Reader::Action(label)).await?;
         if let Some(policy) = patch.index_policy {
             next.index_policy = Some(policy);
         }
@@ -868,20 +884,22 @@ impl NoiteSettings {
         self.put_limits_unlocked(&next).await
     }
 
-    /// Reconcile the product's plan/visibility/keep-warm decision as the
-    /// initial limits after create. Reads first and writes only when a
-    /// plan-owned field differs, so a retried provision (and a create that
-    /// already carried the policy on a newer Noite pin) leaves Noite alone.
+    /// Reconcile the product's plan/visibility/keep-warm decision.
+    /// Provisioning and the policy loop both read through
+    /// [`Reader::Service`]; provisioning and reconcile converge the same
+    /// way, and a retried provision (or a create that already carried the
+    /// policy on a newer Noite pin) leaves Noite alone.
     pub async fn apply_plan_limits(
         &self,
         plan: &str,
         visibility: Visibility,
         always_on: bool,
+        reader: Reader<'_>,
     ) -> Result<Limits, PlatformError> {
         let id = self.id()?;
         let _guard = project_guard(id).await?;
         let desired = plan_limits(plan, visibility, always_on);
-        let current = self.get_limits("admin:provision").await?;
+        let current = self.get_limits(reader).await?;
         if plan_owned_fields_match(&current, &desired) {
             return Ok(current);
         }
@@ -934,11 +952,11 @@ impl NoiteSettings {
     }
 
     /// `GET .../state` is a project read (`project:read`), unlike the
-    /// `instance:state` write: the service instance grant cannot read it,
-    /// so this mints the action grant.
-    pub async fn get_state(&self, label: &str) -> Result<ProjectState, PlatformError> {
+    /// `instance:state` write. [`Reader::Service`] spends the instance
+    /// bearer Noite's `require_project_read` accepts.
+    pub async fn get_state(&self, reader: Reader<'_>) -> Result<ProjectState, PlatformError> {
         let id = self.id()?;
-        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        let bearer = self.bearer_for(&["project:read"], reader).await?;
         self.get_json(&format!("/api/v1/projects/{id}/state"), &bearer)
             .await
     }
@@ -963,10 +981,13 @@ impl NoiteSettings {
     /// it (`browserTelemetry`, absent row = ON server-side). Decoded as an
     /// option on purpose: an older Noite that does not project the field
     /// answers `None` (unknown), never a default — treating absent as
-    /// either value could flip the switch the wrong way. The read mints a
-    pub async fn get_browser_telemetry(&self, label: &str) -> Result<Option<bool>, PlatformError> {
+    /// either value could flip the switch the wrong way.
+    pub async fn get_browser_telemetry(
+        &self,
+        reader: Reader<'_>,
+    ) -> Result<Option<bool>, PlatformError> {
         let id = self.id()?;
-        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        let bearer = self.bearer_for(&["project:read"], reader).await?;
         let wire: ProjectSettingsWire = self
             .get_json(&format!("/api/v1/projects/{id}/settings"), &bearer)
             .await?;
@@ -1011,9 +1032,9 @@ impl NoiteSettings {
     pub async fn reconcile_browser_telemetry(
         &self,
         desired: bool,
-        label: &str,
+        reader: Reader<'_>,
     ) -> Result<Option<bool>, PlatformError> {
-        match self.get_browser_telemetry(label).await? {
+        match self.get_browser_telemetry(reader).await? {
             None => Ok(None),
             Some(current) if current == desired => Ok(Some(current)),
             Some(_) => self.set_browser_telemetry(desired).await.map(Some),
@@ -1627,6 +1648,48 @@ mod tests {
         assert_eq!(sent["name"], "API_KEY");
     }
 
+    #[tokio::test]
+    async fn background_reads_ride_the_service_bearer_and_mint_nothing() {
+        let (addr, seen, server) = spawn_stub(vec![
+            route(
+                "GET",
+                "/api/v1/projects/p-1/state",
+                r#"{"projectId":"p-1","state":"active","updatedAt":"2026-12-09T10:00:00Z","updatedBy":"outer"}"#,
+            ),
+            route("GET", "/api/v1/projects/p-1/limits", r#"{}"#),
+            route(
+                "GET",
+                "/api/v1/projects/p-1/settings",
+                r#"{"browserTelemetry":true}"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        let state = hosted.get_state(Reader::Service).await.unwrap();
+        assert_eq!(state.state, "active");
+        assert_eq!(
+            hosted.get_limits(Reader::Service).await.unwrap(),
+            Limits::default()
+        );
+        assert_eq!(
+            hosted.get_browser_telemetry(Reader::Service).await.unwrap(),
+            Some(true)
+        );
+        server.abort();
+
+        let recorded = seen.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|r| r.path == "/api/v1/grants"),
+            "service reads mint no grant: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|r| r.auth == "Bearer outer-test-bearer"),
+            "every background read rides the instance bearer: {recorded:?}"
+        );
+    }
+
     /// The look mint is a `project:read` grant (label `mcp:look_at_app`)
     /// spent on `POST .../look-tokens` with no TTL field, so Noite's
     /// default one-time token applies; the raw token comes back and the
@@ -1954,14 +2017,11 @@ mod tests {
         let desired = r#"{"indexPolicy":"noindex","monthlyCap":0,"logRetentionDays":1,"backupsKeep":3,"sleepAfterS":900}"#;
         // Already reconciled (a retry after a successful PUT, or a newer
         // Noite create that carried the policy): no write at all.
-        let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/api/v1/grants", MINT),
-            route("GET", "/api/v1/projects/p-1/limits", desired),
-        ])
-        .await;
+        let (addr, seen, server) =
+            spawn_stub(vec![route("GET", "/api/v1/projects/p-1/limits", desired)]).await;
         let hosted = settings_at(addr);
         hosted
-            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .apply_plan_limits("free", Visibility::Unlisted, false, Reader::Service)
             .await
             .unwrap();
         server.abort();
@@ -1977,14 +2037,13 @@ mod tests {
         // overrides the plan does not own.
         let current = r#"{"appRpm":100,"indexPolicy":"index","monthlyCap":1000,"logRetentionDays":3,"backupsKeep":7,"sleepAfterS":1800}"#;
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/api/v1/grants", MINT),
             route("GET", "/api/v1/projects/p-1/limits", current),
             route("PUT", "/api/v1/projects/p-1/limits", desired),
         ])
         .await;
         let hosted = settings_at(addr);
         hosted
-            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .apply_plan_limits("free", Visibility::Unlisted, false, Reader::Service)
             .await
             .unwrap();
         server.abort();
@@ -2392,7 +2451,7 @@ mod tests {
         let hosted = settings_at(addr);
         assert_eq!(
             hosted
-                .get_browser_telemetry("admin:reconcile")
+                .get_browser_telemetry(Reader::Action("admin:reconcile"))
                 .await
                 .unwrap(),
             None,
@@ -2418,7 +2477,7 @@ mod tests {
         let hosted = settings_at(addr);
         assert_eq!(
             hosted
-                .get_browser_telemetry("admin:reconcile")
+                .get_browser_telemetry(Reader::Action("admin:reconcile"))
                 .await
                 .unwrap(),
             Some(false)
@@ -2439,7 +2498,7 @@ mod tests {
         let hosted = settings_at(addr);
         assert_eq!(
             hosted
-                .reconcile_browser_telemetry(true, "admin:reconcile")
+                .reconcile_browser_telemetry(true, Reader::Action("admin:reconcile"))
                 .await
                 .unwrap(),
             None
@@ -2468,7 +2527,7 @@ mod tests {
         let hosted = settings_at(addr);
         assert_eq!(
             hosted
-                .reconcile_browser_telemetry(true, "admin:reconcile")
+                .reconcile_browser_telemetry(true, Reader::Action("admin:reconcile"))
                 .await
                 .unwrap(),
             Some(true)
@@ -2495,7 +2554,7 @@ mod tests {
         let hosted = settings_at(addr);
         assert_eq!(
             hosted
-                .reconcile_browser_telemetry(true, "admin:reconcile")
+                .reconcile_browser_telemetry(true, Reader::Action("admin:reconcile"))
                 .await
                 .unwrap(),
             Some(true)

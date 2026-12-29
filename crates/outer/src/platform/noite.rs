@@ -36,6 +36,23 @@ const LABEL_MAX_BYTES: usize = 64;
 /// (`Arc::strong_count == 1`) are pruned.
 const KEY_LOCK_LIMIT: usize = 512;
 
+/// Who a Noite project read is for. Background loops (policy reconcile,
+/// error-spike sweep) read through the service grant's `instance:projects`
+/// — Noite gates every one of these reads on `require_project_read`, which
+/// that scope satisfies — so they mint no per-app grant and write no extra
+/// grant-audit row. One user action reads through its own labeled
+/// `project:read` grant instead, so a bug on one path cannot reach another
+/// app and the audit trail names the action. Each read addresses its own
+/// project id in the URL either way.
+#[derive(Debug, Clone, Copy)]
+pub enum Reader<'a> {
+    /// A background loop: the long-lived instance bearer.
+    Service,
+    /// One user action: mint (or reuse the cached) `project:read` grant
+    /// with this audit label.
+    Action(&'a str),
+}
+
 /// What scopes a minted grant may carry is Noite's call (`/api/v1` refuses the
 /// rest); the client only forwards the caller's list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1357,6 +1374,30 @@ impl NoitePlatform {
     pub fn with_object_endpoint(mut self, endpoint: &str) -> Self {
         self.object_endpoint = Some(reqwest::Url::parse(endpoint).expect("test endpoint"));
         self
+    }
+
+    /// The project's current labels through the service grant's
+    /// `instance:projects` — the same read [`Self::serving_sha`] uses, so
+    /// no project grant is minted. The policy loop compares before writing,
+    /// so converged rounds skip the `PATCH` (and Noite's snapshot) entirely.
+    pub async fn project_labels(
+        &self,
+        project_id: &str,
+    ) -> Result<HashMap<String, String>, PlatformError> {
+        let url = format!("{}/api/v1/projects/{project_id}", self.api_base);
+        let res = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.service_bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = self.check(res).await?;
+        let project: NoiteProject = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(project.labels)
     }
 
     /// Upsert `set` on the project's labels (service principal). Used to

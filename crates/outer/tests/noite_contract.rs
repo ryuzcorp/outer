@@ -16,7 +16,7 @@
 //! `cargo test` suite never dials Noite.
 
 use outer::config::NoiteConfig;
-use outer::platform::{CreateProject, NoitePlatform, Platform, PlatformError, ProjectRef};
+use outer::platform::{CreateProject, NoitePlatform, Platform, PlatformError, ProjectRef, Reader};
 use std::path::PathBuf;
 
 /// The client when the contract environment is present, else `None` (the
@@ -1546,15 +1546,15 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
         // Initial policy: a full reconcile that renders the plan's values. A
         // second call is a read-only no-op (idempotent retry path).
         hosted
-            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .apply_plan_limits("free", Visibility::Unlisted, false, Reader::Service)
             .await
             .expect("apply_plan_limits failed");
         hosted
-            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .apply_plan_limits("free", Visibility::Unlisted, false, Reader::Service)
             .await
             .expect("the reconcile retry failed");
         let limits = hosted
-            .get_limits("mcp:open_app")
+            .get_limits(Reader::Action("mcp:open_app"))
             .await
             .expect("get_limits failed");
         assert_eq!(
@@ -1577,7 +1577,7 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
             .await
             .expect("keep-warm update failed");
         let limits = hosted
-            .get_limits("mcp:open_app")
+            .get_limits(Reader::Action("mcp:open_app"))
             .await
             .expect("get_limits after patch failed");
         assert_eq!(limits.index_policy.as_deref(), Some("index"));
@@ -1659,7 +1659,7 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
         assert_eq!(held.state, "held");
         assert_eq!(
             hosted
-                .get_state("mcp:open_app")
+                .get_state(Reader::Action("mcp:open_app"))
                 .await
                 .expect("get_state failed")
                 .state,

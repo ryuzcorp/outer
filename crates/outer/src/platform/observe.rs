@@ -1,6 +1,6 @@
 //! Console and MCP operations on the app's production telemetry.
 
-use super::{data, NoitePlatform, Platform, PlatformError};
+use super::{data, NoitePlatform, Platform, PlatformError, Reader};
 use crate::{apps::App, mcp::McpState};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -230,15 +230,23 @@ impl Overview {
 async fn read_path<T: serde::de::DeserializeOwned>(
     (client, project): &data::NoiteBackend,
     path: &str,
-    label: &str,
+    reader: Reader<'_>,
     what: &str,
 ) -> Result<T, PlatformError> {
     let id = NoitePlatform::hosted_id(project)?;
-    let grant = client.mint_grant(project, &["project:read"], label).await?;
+    let bearer = match reader {
+        Reader::Service => client.service_bearer.clone(),
+        Reader::Action(label) => {
+            client
+                .mint_grant(project, &["project:read"], label)
+                .await?
+                .bearer
+        }
+    };
     let response = client
         .http()
         .get(format!("{}/api/v1/projects/{id}/{path}", client.api_base()))
-        .bearer_auth(&grant.bearer)
+        .bearer_auth(&bearer)
         .send()
         .await
         .map_err(|error| PlatformError::Transport(error.without_url().to_string()))?;
@@ -249,16 +257,16 @@ async fn read_path<T: serde::de::DeserializeOwned>(
 async fn read<T: serde::de::DeserializeOwned>(
     backend: &data::NoiteBackend,
     suffix: &str,
-    label: &str,
+    reader: Reader<'_>,
 ) -> Result<T, PlatformError> {
-    read_path(backend, &format!("errors{suffix}"), label, "error history").await
+    read_path(backend, &format!("errors{suffix}"), reader, "error history").await
 }
 
 pub(crate) async fn overview(
     backend: &data::NoiteBackend,
     status: Option<&str>,
     source: Option<&str>,
-    label: &str,
+    reader: Reader<'_>,
 ) -> Result<Overview, PlatformError> {
     let suffix = {
         let mut query = url::form_urlencoded::Serializer::for_suffix(String::from("?"), 1);
@@ -268,7 +276,7 @@ pub(crate) async fn overview(
         }
         query.finish()
     };
-    let mut page: Overview = read(backend, &suffix, label).await?;
+    let mut page: Overview = read(backend, &suffix, reader).await?;
     page.issues.truncate(crate::platform::observe::MAX_ISSUES);
     Ok(page)
 }
@@ -365,7 +373,12 @@ pub(crate) async fn detail(
             retry_after_secs: None,
         });
     }
-    let detail: Detail = read(backend, &format!("/{fingerprint}"), "console:error_detail").await?;
+    let detail: Detail = read(
+        backend,
+        &format!("/{fingerprint}"),
+        Reader::Action("console:error_detail"),
+    )
+    .await?;
     Ok(detail.console())
 }
 
@@ -440,7 +453,7 @@ pub(crate) async fn log_entries(
     let entries: Vec<HostedLogEntry> = read_path(
         backend,
         &format!("logs/entries{suffix}"),
-        label,
+        Reader::Action(label),
         "log entries",
     )
     .await?;
@@ -578,7 +591,7 @@ pub(crate) async fn metrics_summary(
     let summary: HostedSummary = read_path(
         backend,
         &format!("metrics/summary?hours={hours}"),
-        label,
+        Reader::Action(label),
         "metrics summary",
     )
     .await?;
