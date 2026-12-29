@@ -13,6 +13,7 @@ import { formatMedia } from "../src/live/media.ts";
 import type { ProjectFiles } from "../src/project.ts";
 import {
   insertMedia,
+  mediaKind,
   mediaName,
   mediaSpecifier,
   readAlt,
@@ -200,13 +201,40 @@ test("replacing keeps the old import while another picture reads it", () => {
   expect(replaced.source).toContain('import heroPhoto from "../media/hero-photo.png";');
 });
 
-test("replacing anything but a picture is refused", () => {
+test("replacing anything but a picture or a sound is refused", () => {
   const before = sampleText(FILE);
   const target = find(readLayers(before), "h2").start;
 
   expect(() => replaceMedia(before, FILE, target, "media/hero-photo.png")).toThrow(
-    "Select a picture to replace its file.",
+    "Select a picture or a sound to replace its file.",
   );
+});
+
+test("a renamed Audio import still reads as a sound", () => {
+  const before = sampleText(FILE);
+  const target = find(readLayers(before), "p").start;
+
+  const edit = insertMedia(before, FILE, "sound", "media/theme-song.mp3", target, "after", {
+    tag: "t",
+  });
+
+  const renamed = edit.source
+    .replace('import { Audio as Audio_t } from "areia";', 'import { Audio as Clip } from "areia";')
+    .replaceAll("Audio_t", "Clip");
+
+  const { start } = find(readLayers(renamed), "Clip");
+
+  expect(mediaKind(renamed, start)).toBe("sound");
+  expect(mediaSpecifier(renamed, start)).toBe("../media/theme-song.mp3");
+  expect(mediaName(renamed, start)).toBe("theme-song.mp3");
+  expect(readAudioProps(renamed, start)).toEqual(new Map());
+
+  const replaced = replaceMedia(renamed, FILE, start, "media/hero-photo.png", { tag: "t" });
+
+  expect(replaced.source).toContain('import heroPhoto_t from "../media/hero-photo.png";');
+  expect(replaced.source).toContain("<Clip src={heroPhoto_t}");
+  expect(replaced.source).not.toContain("theme-song");
+  expect(mediaKind(replaced.source, find(readLayers(replaced.source), "Clip").start)).toBe("sound");
 });
 
 test("the inspector reads the file name and the description", () => {

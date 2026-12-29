@@ -1,6 +1,7 @@
 /** One line of the layers tree. */
 
 import * as stylex from "@stylexjs/stylex";
+import { displayMediaName, mediaKind } from "areia/source";
 import type { Layer } from "areia/source";
 import type { Artboard } from "areia/stage";
 import { input } from "coatx/input";
@@ -16,6 +17,7 @@ import {
   Link,
   Lock,
   Minus,
+  Music,
   RectangleHorizontal,
   Repeat,
   Square,
@@ -91,6 +93,10 @@ const TAG_ICONS = new Map<string, IconNode>([
 ]);
 
 const layerIcon = (layer: Layer): IconNode => {
+  if (layer.tag === "Audio") {
+    return Music;
+  }
+
   if (layer.component) {
     return Component;
   }
@@ -129,13 +135,17 @@ export interface RowViewProps {
   readonly actions: RowActions;
 }
 
-/** An element's own words, else what kind of thing it is. */
+/** A picture or sound shows its file; an element its own words, else its kind. */
 const titleOf = (row: Row, code: string): string => {
   if (row.kind === "artboard") {
     return row.board.name;
   }
 
   const { layer } = row;
+
+  if (layer.tag === "img" || layer.tag === "Audio" || mediaKind(code, layer.start) !== null) {
+    return displayMediaName(code, layer.start) ?? layer.label;
+  }
 
   return layer.label === layer.tag ? kindName(layer, code) : layer.label;
 };

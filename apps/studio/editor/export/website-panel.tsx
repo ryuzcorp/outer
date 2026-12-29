@@ -74,10 +74,13 @@ const sentences = async <A,>(work: () => Promise<A>): Promise<A> => {
 
 export const WebsitePanel = ({
   artboards,
+  blocked,
   files,
   onBusy,
 }: {
   readonly artboards: readonly Artboard[];
+  /** Why the website cannot be exported right now; the panel says so. */
+  readonly blocked: string | null;
   readonly files: ProjectFiles;
   readonly onBusy: (busy: boolean) => void;
 }) => {
@@ -126,6 +129,14 @@ export const WebsitePanel = ({
     return (
       <p {...stylex.attrs(styles.note)} data-export-website="">
         {plan.problem}
+      </p>
+    );
+  }
+
+  if (blocked !== null) {
+    return (
+      <p {...stylex.attrs(styles.note)} data-export-website="" role="status">
+        {blocked}
       </p>
     );
   }
@@ -199,9 +210,17 @@ export const WebsitePanel = ({
     });
   };
 
-  const zipAction: Action = { label: "Download ZIP", onStart: zip };
-  let primary = zipAction;
-  let secondary: Action | null = null;
+  // Each button keeps its place while the connection is checked, so an
+  // answer never swaps the button under a press.
+  let primary: Action = {
+    disabled: connection.state !== "in" || slug === "",
+    label: "Publish",
+    onStart: () => {
+      if (connection.state === "in") {
+        send(connection.account);
+      }
+    },
+  };
 
   if (connection.state === "out") {
     primary = {
@@ -210,11 +229,6 @@ export const WebsitePanel = ({
         connect().then(heard, refused);
       },
     };
-    secondary = zipAction;
-  } else if (connection.state === "in") {
-    const { account } = connection;
-    primary = { disabled: slug === "", label: "Publish", onStart: () => send(account) };
-    secondary = zipAction;
   }
 
   return (
@@ -304,7 +318,7 @@ export const WebsitePanel = ({
         }
         job={job.state()}
         primary={primary}
-        secondary={secondary}
+        secondary={{ label: "Download ZIP", onStart: zip }}
       />
     </div>
   );

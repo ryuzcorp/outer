@@ -13,6 +13,7 @@ import {
   Columns3,
   Ellipsis,
   Heading,
+  Image,
   Link,
   Minus,
   Plus,
@@ -66,20 +67,25 @@ const MORE: readonly (readonly [ElementKind, string, IconNode])[] = [
   ["line", "Line", Minus],
 ];
 
+const SOUND = ["sound", "Sound"] as const;
+
 const ARTBOARDS: readonly (readonly [ArtboardKind, string])[] = [
   ["page", "Page, 1440 × 1024"],
   ["image", "Image, 1080 × 1080"],
   ["video", "Video, 1920 × 1080, 5 s"],
 ];
 
+export type MediaKind = "picture" | "sound";
+
 export interface ToolbarProps {
   /** Null while there is no artboard to insert into. */
   readonly disabled: boolean;
   readonly onInsert: (kind: ElementKind) => void;
   readonly onArtboard: (kind: ArtboardKind) => void;
+  readonly onMedia: (kind: MediaKind) => void;
 }
 
-export const InsertToolbar = ({ disabled, onInsert, onArtboard }: ToolbarProps) => (
+export const InsertToolbar = ({ disabled, onInsert, onArtboard, onMedia }: ToolbarProps) => (
   <div
     {...stylex.attrs(styles.bar)}
     aria-label="Insert"
@@ -102,6 +108,19 @@ export const InsertToolbar = ({ disabled, onInsert, onArtboard }: ToolbarProps) 
         <TooltipContent class={tooltipContent()}>{label}</TooltipContent>
       </Tooltip>
     ))}
+    <Tooltip>
+      <TooltipTrigger
+        aria-label="Insert picture"
+        class={iconButton}
+        data-upload="picture"
+        disabled={disabled}
+        onclick={() => onMedia("picture")}
+        type="button"
+      >
+        <Icon icon={Image} />
+      </TooltipTrigger>
+      <TooltipContent class={tooltipContent()}>Picture</TooltipContent>
+    </Tooltip>
     <Menu>
       <MenuTrigger aria-label="More elements" class={iconButton} disabled={disabled}>
         <Icon icon={Ellipsis} />
@@ -112,6 +131,9 @@ export const InsertToolbar = ({ disabled, onInsert, onArtboard }: ToolbarProps) 
             {label}
           </MenuItem>
         ))}
+        <MenuItem class={menuItem()} key={SOUND[0]} onSelect={() => onMedia("sound")}>
+          {SOUND[1]}
+        </MenuItem>
       </MenuContent>
     </Menu>
     <div {...stylex.attrs(styles.divider)} aria-hidden="true" />

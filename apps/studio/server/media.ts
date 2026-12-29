@@ -12,7 +12,7 @@
  * `insertMediaCapped` statement, so parallel uploads cannot pass the quota
  * together.
  */
-import { MAX_MEDIA_BYTES, mediaTypeOf, parseMedia, sniffMedia } from "areia/live";
+import { MAX_MEDIA_BYTES, mediaTypeOf, parseMedia, sha256Hex, sniffMedia } from "areia/live";
 import type { MediaType } from "areia/live";
 
 import { isProjectId } from "./accounts.ts";
@@ -124,13 +124,6 @@ export const isMediaHash = (hash: string): boolean => /^[0-9a-f]{64}$/u.test(has
 
 /** Where one project's bytes live: `<projectId>/<sha256>`. */
 export const mediaKey = (projectId: string, hash: string): string => `${projectId}/${hash}`;
-
-/** The SHA-256 of bytes that arrived, as 64 lowercase hex digits. */
-const sha256Hex = async (bytes: Uint8Array<ArrayBuffer>): Promise<string> => {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-};
 
 /** The hashes one project's document names through its media lines. */
 const namedHashes = (files: Record<string, string>): Set<string> => {

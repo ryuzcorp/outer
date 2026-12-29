@@ -118,3 +118,14 @@ export const sniffMedia = (bytes: Uint8Array): MediaType | null => {
 
   return SIGNATURES.find(([signature]) => signature.test(start))?.[1] ?? null;
 };
+
+/** The SHA-256 of bytes, as 64 lowercase hex digits. */
+export const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
+  // A stream chunk may be a view into a pool, so copy to an exact buffer:
+  // the digest must hash these bytes and only these.
+  const copy = Uint8Array.from(bytes);
+  // SAFETY: copied above, so the buffer is never shared or detached.
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer as ArrayBuffer);
+
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+};

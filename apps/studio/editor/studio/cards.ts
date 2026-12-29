@@ -19,6 +19,7 @@ import type { Artboard, FrameBox, FrameStyle } from "areia/stage";
 import type { AtomHandle } from "ilha";
 
 import type { Anchor } from "../selection.ts";
+import type { EntryAssets } from "./store.ts";
 import type { Edge, Gesture, Marks } from "./arrange.ts";
 import type { FrameHost } from "./frames.ts";
 
@@ -87,10 +88,12 @@ export interface CardAtoms {
   readonly text: AtomHandle<TextDraft | null>;
 }
 
-/** Compiled output plus file assets, read at load time, never subscribed. */
+/** Compiled output plus per-artboard assets, read at load time, never subscribed. */
 export interface ProjectRef {
   current: {
-    readonly assets: ReadonlyMap<string, string>;
+    readonly assetsFor: (entry: string) => EntryAssets;
+    readonly exportBlock: (entry: string) => string | null;
+    readonly exportBlockAll: () => string | null;
     readonly compiled: CompiledProject | null;
   };
 }
@@ -128,6 +131,8 @@ export interface StudioActions {
   readonly retry: (id: string) => void;
   readonly host: (id: string, host: FrameHost | null) => void;
   readonly hover: (id: string | null) => void;
+  /** Files from the computer land on the artboard. */
+  readonly dropFiles: (id: string, files: readonly File[]) => void;
   readonly fail: (id: string, message: string) => void;
   readonly retire: (id: string) => void;
   readonly undo: () => boolean;

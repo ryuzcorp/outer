@@ -4,7 +4,7 @@
  */
 import { resolveImport } from "areia/project";
 import type { ProjectFiles } from "areia/project";
-import { readTimed, readTracks } from "areia/source";
+import { displayMediaName, readTimed, readTracks } from "areia/source";
 import type { TimedElement, TimedSource, Timing, Track } from "areia/source";
 
 export const FRAME_RATE = 30;
@@ -241,7 +241,27 @@ const overridden = (uses: readonly Use[]): boolean =>
     element.overrides.some((name) => name === "animationDelay" || name === "animationDuration"),
   );
 
+/** What the row is called: a sound goes by its file, never its import alias. */
+const rowName = (
+  files: ProjectFiles,
+  track: Track,
+  uses: readonly Use[],
+  words: string,
+): string => {
+  if (track.kind !== "audio") {
+    return words;
+  }
+
+  const [first] = uses;
+  const code = first === undefined ? undefined : files.get(first.file);
+  const text = code === undefined || code instanceof Uint8Array ? null : code;
+  const media = first !== undefined && text !== null ? displayMediaName(text, first.start) : null;
+
+  return media ?? track.label;
+};
+
 const rowOfTrack = (
+  files: ProjectFiles,
   file: string,
   { iterations }: TimedSource,
   track: Track,
@@ -270,7 +290,7 @@ const rowOfTrack = (
     locked:
       track.locked ??
       (animation && overridden(uses) ? "the element sets its own timing" : undefined),
-    name: track.kind === "audio" ? track.label : words,
+    name: rowName(files, track, uses, words),
     offset: first?.offset ?? 0,
     start: track.start,
   };
@@ -295,7 +315,7 @@ export const readRows = (files: ProjectFiles, entry: string): Rows => {
       // An imported file's parts this artboard never renders are not on its
       // clock. A style nothing is seen to use still lists.
       if (file === entry || uses.length === 0 || shown.length > 0) {
-        rows.push(rowOfTrack(file, timed, track, shown.length > 0 ? shown : uses));
+        rows.push(rowOfTrack(files, file, timed, track, shown.length > 0 ? shown : uses));
       }
     }
   }
@@ -304,10 +324,13 @@ export const readRows = (files: ProjectFiles, entry: string): Rows => {
 
   return {
     names: new Map(
-      rendered.map(({ element, file }) => [
-        `${file}:${element.start}`,
-        element.text || element.tag,
-      ]),
+      rendered.map(({ element, file }) => {
+        const code = files.get(file);
+        const text = code === undefined || code instanceof Uint8Array ? null : code;
+        const media = text === null ? null : displayMediaName(text, element.start);
+
+        return [`${file}:${element.start}`, media ?? (element.text || element.tag)];
+      }),
     ),
     root: root ? { file: root.file, start: root.start } : null,
     rows,

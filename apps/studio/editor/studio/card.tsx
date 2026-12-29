@@ -335,6 +335,13 @@ const Live = (props: LiveProps) => {
 
           if (compiled) {
             const { host } = state;
+            // Its pictures still load, or it brings more than its frame
+            // holds: stay on the waiting card until the arrival reloads.
+            const framed = props.project.current.assetsFor(artboard.file);
+
+            if (framed.over !== null || !framed.complete) {
+              return;
+            }
 
             // The only load starter: the host loop converges on the newest
             // want, so a racing edit can never lose its reload. Failures
@@ -342,7 +349,7 @@ const Live = (props: LiveProps) => {
             host
               .want({
                 artboard,
-                assets: props.project.current.assets,
+                assets: framed.assets,
                 compiled,
                 // Pool frames photograph: they never host an editor, so
                 // they never hide an element.
@@ -715,6 +722,8 @@ export const ArtboardCard = (props: CardProps) => {
   const liveA = atom(seed.live, { snapshot: false });
   const selectedA = atom(seed.selected, { snapshot: false });
   const hoveredA = atom(seed.hovered, { snapshot: false });
+  // Files from the computer hover here: the dashed line says they land here.
+  const dropA = atom(false, { snapshot: false });
   const presenceA = atom(seed.presence, { snapshot: false });
   const timeA = atom(seed.time, { snapshot: false });
   const textA = atom<TextDraft | null>(seed.text, { snapshot: false });
@@ -760,6 +769,7 @@ export const ArtboardCard = (props: CardProps) => {
   const draft = textA();
   const zoom = props.zoom();
   const viewOnly = props.viewOnly();
+  const dropping = dropA();
 
   // The canvas layer owns the zoom transform, so the card lays out in world
   // units. Chrome (label, handles, outline) counter-scales to stay constant
@@ -772,6 +782,24 @@ export const ArtboardCard = (props: CardProps) => {
     <div
       {...stylex.attrs(styles.outer)}
       data-artboard={artboard.id}
+      ondragleave={() => dropA.set(false)}
+      ondragend={() => dropA.set(false)}
+      ondragover={(event: DragEvent) => {
+        if (!viewOnly && [...(event.dataTransfer?.types ?? [])].includes("Files")) {
+          event.preventDefault();
+          event.stopPropagation();
+          dropA.set(true);
+        }
+      }}
+      ondrop={(event: DragEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        dropA.set(false);
+
+        if (!viewOnly && event.dataTransfer) {
+          actions.dropFiles(artboard.id, [...event.dataTransfer.files]);
+        }
+      }}
       onpointerenter={() => actions.hover(artboard.id)}
       onpointerleave={() => actions.hover(null)}
       style={{
@@ -781,6 +809,20 @@ export const ArtboardCard = (props: CardProps) => {
         width: `${String(artboard.width)}px`,
       }}
     >
+      {dropping && !viewOnly ? (
+        <div
+          {...stylex.attrs(styles.outline)}
+          data-drop=""
+          style={{
+            borderStyle: "dashed",
+            borderWidth: `${String(2 * counter)}px`,
+            height: `${String(labelWorld + artboard.height + 12 * counter)}px`,
+            left: `${String(-6 * counter)}px`,
+            top: `${String(-6 * counter)}px`,
+            width: `${String(artboard.width + 12 * counter)}px`,
+          }}
+        />
+      ) : null}
       <div
         data-handle=""
         onpointerdown={(event: PointerEvent) => {

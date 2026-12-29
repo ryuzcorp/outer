@@ -14,6 +14,7 @@ export {
   AUDIO_PROPS,
   displayMediaName,
   insertMedia,
+  mediaKind,
   mediaName,
   mediaSpecifier,
   readAlt,

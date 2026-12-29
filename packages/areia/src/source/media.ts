@@ -23,6 +23,95 @@ export type MediaKind = "image" | "sound";
 
 const AUDIO_MODULE = "areia";
 
+/** An `<img>` or the areia `Audio` component, whatever the import calls it. */
+const mediaElement = (
+  tree: Tree,
+  start: number,
+): { readonly element: JSXElement; readonly kind: MediaKind } | null => {
+  const element = tree.elements.get(start);
+
+  if (element === undefined) {
+    return null;
+  }
+
+  const name = tagName(tree, element);
+
+  if (name === "img") {
+    return { element, kind: "image" };
+  }
+
+  for (const statement of tree.body) {
+    if (statement.type !== "ImportDeclaration" || statement.source.value !== AUDIO_MODULE) {
+      continue;
+    }
+
+    for (const specifier of statement.specifiers) {
+      if (
+        specifier.type === "ImportSpecifier" &&
+        specifier.imported.type === "Identifier" &&
+        specifier.imported.name === "Audio" &&
+        specifier.local.name === name
+      ) {
+        return { element, kind: "sound" };
+      }
+    }
+  }
+
+  return null;
+};
+
+/** What the element at `start` reads: a picture, a sound, or neither. */
+export const mediaKind = (source: string, start: number): MediaKind | null => {
+  let tree: Tree;
+
+  try {
+    tree = readTree(source);
+  } catch {
+    return null;
+  }
+
+  return mediaElement(tree, start)?.kind ?? null;
+};
+
+/** The element's attribute called `name`, or undefined. */
+const attrOf = (element: JSXElement, name: string): JSXAttribute | undefined =>
+  element.openingElement.attributes.find(
+    (attribute): attribute is JSXAttribute =>
+      attribute.type === "JSXAttribute" && jsxName(attribute) === name,
+  );
+
+/**
+ * The splice setting `name` to `{text}`, adding the attribute when the
+ * element lacks it. Only the adding splice marks: replacing keeps the
+ * person's selection where it was.
+ */
+const setAttribute = (element: JSXElement, name: string, text: string): Splice => {
+  const found = attrOf(element, name);
+
+  if (found?.value === undefined || found?.value === null) {
+    const at = found?.end ?? element.openingElement.name.end;
+    const insert = ` ${name}={${text}}`;
+
+    return { end: at, mark: insert.length, start: at, text: insert };
+  }
+
+  const replace = `{${text}}`;
+
+  return { end: found.value.end, mark: replace.length, start: found.value.start, text: replace };
+};
+
+/** A new import line after the last one, or first when there are none. */
+const addImport = (tree: Tree, line: string): Splice[] => {
+  const newline = newlineOf(tree.source);
+  const last = tree.body.findLast((statement) => statement.type === "ImportDeclaration");
+
+  return [
+    last
+      ? { end: last.end, start: last.end, text: newline + line }
+      : { end: 0, start: 0, text: line + newline + newline },
+  ];
+};
+
 const refuse = (reason: string | undefined): void => {
   if (reason !== undefined) {
     throw new AreiaError("EDIT_LOCKED", reason);
@@ -110,18 +199,9 @@ const mediaImport = (
 
   const taken = takenNames(tree);
   const name = taggedKey(baseName(path) || fallback, [...taken], tag);
-  const newline = newlineOf(tree.source);
-  const last = tree.body.findLast((statement) => statement.type === "ImportDeclaration");
   const line = `import ${name} from ${JSON.stringify(relative(file, path))};`;
 
-  return {
-    name,
-    splices: [
-      last
-        ? { end: last.end, start: last.end, text: newline + line }
-        : { end: 0, start: 0, text: line + newline + newline },
-    ],
-  };
+  return { name, splices: addImport(tree, line) };
 };
 
 /**
@@ -157,19 +237,10 @@ const audioImport = (tree: Tree, tag?: string): MediaImport => {
 
   const taken = takenNames(tree);
   const name = taggedKey("Audio", [...taken], tag);
-  const newline = newlineOf(tree.source);
-  const last = tree.body.findLast((statement) => statement.type === "ImportDeclaration");
   const alias = name === "Audio" ? "Audio" : `Audio as ${name}`;
   const line = `import { ${alias} } from ${JSON.stringify(AUDIO_MODULE)};`;
 
-  return {
-    name,
-    splices: [
-      last
-        ? { end: last.end, start: last.end, text: newline + line }
-        : { end: 0, start: 0, text: line + newline + newline },
-    ],
-  };
+  return { name, splices: addImport(tree, line) };
 };
 
 const IMAGE_STYLE: readonly (readonly [string, string])[] = [
@@ -224,18 +295,10 @@ export const insertMedia = (
   return { edits: editsOf(source, splices), source: spliced.source, start: spliced.marked };
 };
 
-/** An element's `src` attribute, or undefined when it names none. */
-const srcOf = (element: JSXElement): JSXAttribute | undefined =>
-  element.openingElement.attributes.find(
-    (attribute): attribute is JSXAttribute =>
-      attribute.type === "JSXAttribute" && jsxName(attribute) === "src",
-  );
-
 /**
- * Point an existing `<img>` at the project file at `path`: the import (the
- * file's own when it reads the same file, else a new one) and the `src`
- * with it. A locked picture is refused; anything but an `<img>` is not a
- * picture to replace.
+ * Point an existing picture or sound at the project file at `path`: the
+ * import (the file's own when it reads the same file, else a new one) and
+ * the `src` with it. A locked element is refused.
  */
 export const replaceMedia = (
   source: string,
@@ -247,48 +310,28 @@ export const replaceMedia = (
   const tree = readTree(source);
   const element = elementAt(tree, start);
 
-  if (tagName(tree, element) !== "img") {
-    throw new AreiaError("EDIT_LOCKED", "Select a picture to replace its file.");
+  if (mediaElement(tree, element.start) === null) {
+    throw new AreiaError("EDIT_LOCKED", "Select a picture or a sound to replace its file.");
   }
 
   refuse(lockOf(tree, element));
 
   const media = mediaImport(tree, file, path, "image", options?.tag);
-  const found = srcOf(element);
+  const found = attrOf(element, "src");
   const splices = [...media.splices];
-  const at = found?.end ?? element.openingElement.name.end;
 
-  const oldExpression =
+  const oldName =
     found?.value?.type === "JSXExpressionContainer" && found.value.expression.type === "Identifier"
       ? found.value.expression
       : null;
 
-  if (found?.value === undefined || found?.value === null) {
-    const text = ` src={${media.name}}`;
-    splices.push({ end: at, mark: text.length, start: at, text });
-  } else if (oldExpression === null) {
-    const text = `{${media.name}}`;
-    splices.push({ end: found.value.end, mark: text.length, start: found.value.start, text });
-  } else {
-    splices.push({
-      end: oldExpression.end,
-      start: oldExpression.start,
-      text: media.name,
-    });
-  }
+  splices.push(setAttribute(element, "src", media.name));
 
-  // The old import served only this picture: with no references left its
+  // The old import served only this element: with no references left its
   // line leaves too, so the file it named can follow when nothing else
   // reads it.
-  if (oldExpression !== null && oldExpression.name !== media.name) {
-    dropUnusedImport(
-      tree,
-      source,
-      oldExpression.name,
-      oldExpression.start,
-      oldExpression.end,
-      splices,
-    );
+  if (oldName !== null && oldName.name !== media.name) {
+    dropUnusedImport(tree, source, oldName.name, oldName.start, oldName.end, splices);
   }
 
   const spliced = splice(source, splices);
@@ -356,28 +399,19 @@ export const mediaSpecifier = (source: string, start: number): string | null => 
     return null;
   }
 
-  const element = tree.elements.get(start);
+  const found = mediaElement(tree, start);
 
-  if (element === undefined) {
+  if (found === null) {
     return null;
   }
 
-  const tag = tagName(tree, element);
+  const src = attrOf(found.element, "src");
 
-  if (tag !== "img" && tag !== "Audio") {
-    return null;
+  if (src?.value?.type === "Literal" && isStringLiteral(tree.source, src.value)) {
+    return String(src.value.value);
   }
 
-  const found = srcOf(element);
-
-  if (found?.value?.type === "Literal" && isStringLiteral(tree.source, found.value)) {
-    return String(found.value.value);
-  }
-
-  if (
-    found?.value?.type === "JSXExpressionContainer" &&
-    found.value.expression.type === "Identifier"
-  ) {
+  if (src?.value?.type === "JSXExpressionContainer" && src.value.expression.type === "Identifier") {
     for (const statement of tree.body) {
       if (statement.type !== "ImportDeclaration") {
         continue;
@@ -386,7 +420,7 @@ export const mediaSpecifier = (source: string, start: number): string | null => 
       for (const specifier of statement.specifiers) {
         if (
           (specifier.type === "ImportDefaultSpecifier" || specifier.type === "ImportSpecifier") &&
-          specifier.local.name === found.value.expression.name
+          specifier.local.name === src.value.expression.name
         ) {
           return statement.source.value;
         }
@@ -427,27 +461,24 @@ export const readAlt = (source: string, start: number): string | null => {
     return null;
   }
 
-  const element = tree.elements.get(start);
+  const found = mediaElement(tree, start);
 
-  if (element === undefined || tagName(tree, element) !== "img") {
+  if (found?.kind !== "image") {
     return null;
   }
 
-  const found = element.openingElement.attributes.find(
-    (attribute): attribute is JSXAttribute =>
-      attribute.type === "JSXAttribute" && jsxName(attribute) === "alt",
-  );
+  const alt = attrOf(found.element, "alt");
 
-  if (found?.value?.type === "Literal" && isStringLiteral(tree.source, found.value)) {
-    return String(found.value.value);
+  if (alt?.value?.type === "Literal" && isStringLiteral(tree.source, alt.value)) {
+    return String(alt.value.value);
   }
 
   if (
-    found?.value?.type === "JSXExpressionContainer" &&
-    found.value.expression.type === "Literal" &&
-    isStringLiteral(tree.source, found.value.expression)
+    alt?.value?.type === "JSXExpressionContainer" &&
+    alt.value.expression.type === "Literal" &&
+    isStringLiteral(tree.source, alt.value.expression)
   ) {
-    return String(found.value.expression.value);
+    return String(alt.value.expression.value);
   }
 
   return null;
@@ -467,32 +498,7 @@ export const writeAlt = (source: string, start: number, value: string): Structur
 
   refuse(lockOf(tree, element));
 
-  const found = element.openingElement.attributes.find(
-    (attribute): attribute is JSXAttribute =>
-      attribute.type === "JSXAttribute" && jsxName(attribute) === "alt",
-  );
-
-  const at = found?.end ?? element.openingElement.name.end;
-
-  const splices: Splice[] =
-    found?.value === undefined || found?.value === null
-      ? [
-          {
-            end: at,
-            mark: ` alt={${JSON.stringify(value)}}`.length,
-            start: at,
-            text: ` alt={${JSON.stringify(value)}}`,
-          },
-        ]
-      : [
-          {
-            end: found.value.end,
-            mark: `{${JSON.stringify(value)}}`.length,
-            start: found.value.start,
-            text: `{${JSON.stringify(value)}}`,
-          },
-        ];
-
+  const splices: Splice[] = [setAttribute(element, "alt", JSON.stringify(value))];
   const spliced = splice(source, splices);
 
   return { edits: editsOf(source, splices), source: spliced.source, start: spliced.marked };
@@ -516,12 +522,13 @@ export const readAudioProps = (source: string, start: number): Map<string, numbe
     return null;
   }
 
-  const element = tree.elements.get(start);
+  const found = mediaElement(tree, start);
 
-  if (element === undefined || tagName(tree, element) !== "Audio") {
+  if (found?.kind !== "sound") {
     return null;
   }
 
+  const { element } = found;
   const props = new Map<string, number>();
 
   for (const attribute of element.openingElement.attributes) {
@@ -558,16 +565,13 @@ export const writeAudioProp = (
   const tree = readTree(source);
   const element = elementAt(tree, start);
 
-  if (tagName(tree, element) !== "Audio") {
+  if (mediaElement(tree, element.start)?.kind !== "sound") {
     throw new AreiaError("EDIT_LOCKED", "Select a sound to change its playback.");
   }
 
   refuse(lockOf(tree, element));
 
-  const found = element.openingElement.attributes.find(
-    (attribute): attribute is JSXAttribute =>
-      attribute.type === "JSXAttribute" && jsxName(attribute) === prop,
-  );
+  const found = attrOf(element, prop);
 
   let splices: Splice[];
 
@@ -578,13 +582,8 @@ export const writeAudioProp = (
 
     const space = /\s*$/u.exec(source.slice(0, found.start))?.[0].length ?? 0;
     splices = [{ end: found.end, start: found.start - space, text: "" }];
-  } else if (found?.value === undefined || found?.value === null) {
-    const at = found?.end ?? element.openingElement.name.end;
-    const text = ` ${prop}={${JSON.stringify(value)}}`;
-    splices = [{ end: at, mark: text.length, start: at, text }];
   } else {
-    const text = `{${JSON.stringify(value)}}`;
-    splices = [{ end: found.value.end, mark: text.length, start: found.value.start, text }];
+    splices = [setAttribute(element, prop, JSON.stringify(value))];
   }
 
   const spliced = splice(source, splices);

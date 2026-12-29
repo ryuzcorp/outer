@@ -15,10 +15,15 @@ import {
   pasteElement,
   removeElement,
   setStyles,
+  writeAlt,
+  writeAudioProp,
   writeStyle,
 } from "areia/source";
+import { chooseFiles, replaceUpload, uploadFiles } from "./uploads.ts";
+import type { UploadTarget } from "./uploads.ts";
 import type {
   ArtboardKind,
+  AudioProp,
   Clipping,
   ElementKind,
   Layer,
@@ -34,7 +39,7 @@ import type { Anchor, SelectedElement } from "../selection.ts";
 import type { ArtboardActions } from "./artboard-form.tsx";
 import { locateLayer, pixels, styleValues } from "./model.ts";
 import type { SourceModel } from "./model.ts";
-import type { Studio } from "./store.ts";
+import type { FileStep, Studio } from "./store.ts";
 import type { StyleChange } from "./style-groups.tsx";
 
 export interface CommandContext {
@@ -46,6 +51,8 @@ export interface CommandContext {
   readonly element: () => SelectedElement | null;
   /** Send text edits and reload what they touched. */
   readonly apply: (edits: readonly TextEdit[]) => void;
+  /** The same for a step that also adds or drops files; answers why not. */
+  readonly applyStep: (step: FileStep) => string | null;
   /** Select the element now at `start`, or nothing. */
   readonly select: (file: string, start: number | null) => void;
   readonly selectBoard: (id: string | null) => void;
@@ -67,6 +74,16 @@ export interface Commands {
     readonly add: (kind: ArtboardKind) => void;
   };
   readonly insert: (kind: ElementKind) => void;
+  /** Ask for pictures or sounds and upload them onto the board or selected one. */
+  readonly upload: (kind: "picture" | "sound", boardId?: string) => void;
+  /** Upload `files` onto the board, or the selected one when null. */
+  readonly uploadTo: (boardId: string | null, files: readonly File[]) => void;
+  /** Replace the selected picture's or sound's file with the person's file. */
+  readonly replaceSelected: (file: File) => void;
+  /** Set the selected picture's description. */
+  readonly setAlt: (value: string) => void;
+  /** Set one of the selected sound's own numbers. */
+  readonly setAudioProp: (prop: AudioProp, value: number) => void;
   /** Where the moved element starts now; null when it did not move. */
   readonly move: (start: number, to: number, place: Place) => number | null;
   /**
@@ -153,10 +170,29 @@ export const createCommands = (context: CommandContext): Commands => {
   };
 
   /** Candidate places to insert or paste: inside a container, after selection, else end of board. */
-  const placements = (file: string): { start: number; place: Place }[] => {
-    const tree = layers();
-    const code = sourceOf(file);
-    const own = ownElement();
+  const placements = (file: string): { start: number; place: Place }[] =>
+    spotsFor(context.board(), sourceOf(file), true);
+
+  /**
+   * Candidate places in `source`, an edit of the board's file still open:
+   * with `selection`, inside a container, after the selection, else the
+   * end of the board; without it, the end of the board alone.
+   */
+  const spotsFor = (
+    board: { file: string } | null,
+    source: string,
+    selection: boolean,
+  ): { start: number; place: Place }[] => {
+    if (!board) {
+      return [];
+    }
+
+    // The tree is the target board's own: a selection standing on another
+    // board must not place into this one, even at a matching offset.
+    const selected = context.board();
+    const tree = model.layersOf(new Map(studio.state().files).set(board.file, source), board.file);
+
+    const own = selection && selected?.file === board.file ? ownElement() : null;
     const found = own === null ? null : locateLayer(tree, own);
     const spots: { start: number; place: Place }[] = [];
 
@@ -167,7 +203,7 @@ export const createCommands = (context: CommandContext): Commands => {
     };
 
     if (found) {
-      if (isContainer(found.layer, code)) {
+      if (isContainer(found.layer, source)) {
         add(found.layer.start, "inside");
       }
 
@@ -447,6 +483,71 @@ export const createCommands = (context: CommandContext): Commands => {
     return problem === null;
   };
 
+  /** Upload `files` onto `board`, or the selected one when null. */
+  const uploadTo = (boardId: string | null, files: readonly File[]): void => {
+    const board = boardId
+      ? (studio.state().manifest.artboards.find((entry) => entry.id === boardId) ?? null)
+      : context.board();
+
+    if (!board) {
+      studio.note("Select an artboard to add it to.");
+
+      return;
+    }
+
+    let first = true;
+
+    const target: UploadTarget = {
+      apply: context.applyStep,
+      board: () => board,
+      select: (file, start) => context.select(file, start),
+      spots: (source) => {
+        const spots = spotsFor(board, source, first);
+        first = false;
+
+        return spots;
+      },
+      studio,
+      tag: () => options()?.tag,
+    };
+
+    void uploadFiles(target, files);
+  };
+
+  /** Ask for pictures or sounds and upload them onto the board. */
+  const upload = (kind: "picture" | "sound", boardId?: string): void => {
+    const accept = kind === "picture" ? "image/*" : "audio/*";
+
+    void chooseFiles(accept, true).then((files) => {
+      if (files.length > 0) {
+        uploadTo(boardId ?? null, files);
+      }
+    });
+  };
+
+  /** Replace the selected picture's or sound's file with the person's file. */
+  const replaceSelected = (file: File): void => {
+    const board = context.board();
+    const element = context.element();
+
+    if (!board || !element) {
+      studio.note("Select a picture or a sound to replace its file.");
+
+      return;
+    }
+
+    const target: UploadTarget = {
+      apply: context.applyStep,
+      board: () => board,
+      select: (found, start) => context.select(found, start),
+      spots: (source) => spotsFor(board, source, false),
+      studio,
+      tag: () => options()?.tag,
+    };
+
+    void replaceUpload(target, element.source.start, file);
+  };
+
   const addArtboard = (board: Artboard, source: string): void => {
     studio.beginDrag();
 
@@ -467,7 +568,32 @@ export const createCommands = (context: CommandContext): Commands => {
   const boardOf = (id: string): Artboard | undefined =>
     studio.state().manifest.artboards.find((entry) => entry.id === id);
 
+  const setAlt = (value: string): void => {
+    const element = context.element();
+
+    if (!element) {
+      return;
+    }
+
+    edit(element.file, (source) => writeAlt(source, element.source.start, value));
+  };
+
+  const setAudioProp = (prop: AudioProp, value: number): void => {
+    const element = context.element();
+
+    if (!element) {
+      return;
+    }
+
+    edit(element.file, (source) => writeAudioProp(source, element.source.start, prop, value));
+  };
+
   return {
+    replaceSelected,
+    setAlt,
+    setAudioProp,
+    upload,
+    uploadTo,
     artboard: {
       add: (kind: ArtboardKind): void => {
         const { files, manifest } = studio.state();

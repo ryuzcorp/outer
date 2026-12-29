@@ -21,7 +21,7 @@ import type {
 } from "areia/live";
 import { diffToEdits } from "areia/live";
 import type { ProjectFiles } from "areia/project";
-import { findText, writeText } from "areia/source";
+import { findText, mediaKind, writeText } from "areia/source";
 import type { SourceElement } from "areia/source";
 import { liveIds } from "areia/stage";
 import type { Artboard } from "areia/stage";
@@ -62,8 +62,39 @@ import { useScreen } from "./screen.ts";
 import { ShortcutHelp, onShortcut, releaseTimeline } from "./shortcuts.tsx";
 import { ArtboardShotError } from "./shot-error.ts";
 import { StageChrome } from "./stage-chrome.tsx";
+import { chooseFiles } from "./uploads.ts";
+import { StageStatus } from "./upload-status.tsx";
 import { SnapshotQueue } from "./snapshot-queue.ts";
 import { useStudio } from "./store.ts";
+import type { EntryAssets, FileStep } from "./store.ts";
+
+/** Paste pictures from the computer onto the selected artboard. */
+const pasteFiles = (
+  event: ClipboardEvent,
+  viewOnly: boolean,
+  upload: (files: File[]) => void,
+): void => {
+  // A phone only pans, zooms and plays, and typing into text stays text.
+  if (viewOnly) {
+    return;
+  }
+
+  if (
+    event.target instanceof HTMLElement &&
+    event.target.closest("input, textarea, [contenteditable], [data-text-overlay]")
+  ) {
+    return;
+  }
+
+  const files = [...(event.clipboardData?.files ?? [])];
+
+  if (files.length === 0) {
+    return;
+  }
+
+  event.preventDefault();
+  upload(files);
+};
 
 /** The document classes behind the dark theme. Referenced here so the
  * theme CSS ships with the editor bundle, whatever the shell bakes in. */
@@ -422,7 +453,9 @@ interface StudioBox {
   readonly dragSend: { last: number; timer: number; pending: (() => void) | null };
   readonly project: {
     current: {
-      assets: ReadonlyMap<string, string>;
+      assetsFor: (entry: string) => EntryAssets;
+      exportBlock: (entry: string) => string | null;
+      exportBlockAll: () => string | null;
       compiled: CompiledProject | null;
     };
   };
@@ -453,6 +486,8 @@ export const Studio = () => {
   );
 
   const selectedId = atom<string | null>(null);
+  /** Files from the computer hover over bare canvas, beside every artboard. */
+  const draggingFiles = atom(false, { snapshot: false });
   const hoveredRaw = atom<string | null>(null);
   const dwell = atom<string | null>(null);
   const selection = atom<Selection | null>(null);
@@ -516,8 +551,10 @@ export const Studio = () => {
       shotQueue: Promise.resolve(),
       project: {
         current: {
-          assets: new Map<string, string>(),
+          assetsFor: () => ({ assets: new Map(), complete: true, over: null }),
           compiled: null,
+          exportBlock: () => null,
+          exportBlockAll: () => null,
         },
       },
     }),
@@ -689,6 +726,16 @@ export const Studio = () => {
       return;
     }
 
+    // While its pictures load, or past what its frame holds, the board
+    // keeps its last picture: the arrival reloads it once they are there.
+    const framed = studio.assetsFor(board.file, state.shown);
+
+    if (framed.over !== null || !framed.complete) {
+      return;
+    }
+
+    const { assets } = framed;
+
     // An open editor stays open across the reload: the new build hides
     // the same element again, so the typed text never doubles.
     const draft = cards().values.get(id)?.text ?? null;
@@ -711,7 +758,7 @@ export const Studio = () => {
     host
       .want({
         artboard: board,
-        assets: studio.assets(state.shown),
+        assets,
         compiled: state.compiled,
         conceal: draft && mark !== null ? { copy: draft.copy, mark } : null,
         time: timeOf(id),
@@ -928,11 +975,48 @@ export const Studio = () => {
   // studio knows the priority order to send next.
   box().snapshots.onFree = pump;
 
+  /**
+   * The board's frame assets, or null while this shoot must wait: its
+   * pictures still load, it brings more than its frame holds, or an edit
+   * landed while it waited its turn (shooting the old build now only burns
+   * queue time; the repump below retries with the newer build).
+   */
+  const shootReady = (board: Artboard, epoch: number): ReadonlyMap<string, string> | null => {
+    if (box().epoch !== epoch) {
+      return null;
+    }
+
+    const framed = studio.assetsFor(board.file, studio.state().shown);
+
+    return framed.over === null && framed.complete ? framed.assets : null;
+  };
+
+  /**
+   * A transparent capture raced the boot: refuse it and retry at the
+   * pool's pace, failing the artboard after five blanks in a row.
+   */
+  const refuseBlank = async (board: Artboard, bitmap: ImageBitmap): Promise<void> => {
+    bitmap.close();
+    const tried = (box().blankAttempts.get(board.id) ?? 0) + 1;
+    box().blankAttempts.set(board.id, tried);
+
+    if (tried > 5) {
+      box().blankAttempts.delete(board.id);
+      throw new ArtboardShotError("This artboard came out blank. Reload it to try again.");
+    }
+
+    const gate = Promise.withResolvers<undefined>();
+    window.setTimeout(() => gate.resolve(undefined), 400);
+    await gate.promise;
+  };
+
   /** One picture through the pool, then the next free frame's pick. */
   const shootOne = async (board: Artboard, scale: number, epoch: number): Promise<void> => {
     const state = studio.state();
+    const assets = shootReady(board, epoch);
 
-    if (!state.compiled) {
+    if (!state.compiled || assets === null) {
+      // The arrival reshoots once the pictures are there.
       box().snapping.delete(board.id);
 
       return;
@@ -941,18 +1025,11 @@ export const Studio = () => {
     // No idle wait, even far off-screen: a shot costs milliseconds on the
     // editor thread (the frame photographs in its own process), and the
     // pump sends visible boards first, so far ones only fill free frames.
-    if (box().epoch !== epoch) {
-      // An edit landed while this shoot waited its turn: shooting the old
-      // build now only burns queue time (its bitmap is discarded below), so
-      // skip it. The finally below repumps this board with the newer build.
-      return;
-    }
-
     try {
       const bitmap = await box().snapshots.shoot(
         {
           artboard: board,
-          assets: studio.assets(state.shown),
+          assets,
           compiled: state.compiled,
           // Pool frames photograph: they never host an editor.
           conceal: null,
@@ -962,21 +1039,8 @@ export const Studio = () => {
       );
 
       if (isBlank(bitmap)) {
-        // The capture raced the boot and came out transparent: refuse it
-        // and retry at the pool's pace. The finally below repumps this
-        // same board while it stays unshot.
-        bitmap.close();
-        const tried = (box().blankAttempts.get(board.id) ?? 0) + 1;
-        box().blankAttempts.set(board.id, tried);
-
-        if (tried > 5) {
-          box().blankAttempts.delete(board.id);
-          throw new ArtboardShotError("This artboard came out blank. Reload it to try again.");
-        }
-
-        const gate = Promise.withResolvers<undefined>();
-        window.setTimeout(() => gate.resolve(undefined), 400);
-        await gate.promise;
+        // The finally below repumps this same board while it stays unshot.
+        await refuseBlank(board, bitmap);
 
         return;
       }
@@ -1004,8 +1068,10 @@ export const Studio = () => {
         });
         box().stale.delete(board.id);
 
-        if (box().needRev.get(board.id) === epoch) {
-          // The duty is fulfilled: the picture carries the needed generation.
+        // The picture carries its generation: every need up to it is
+        // fulfilled. Exact equality stalls when a newer shot lands for an
+        // older need, and the board never reshoots.
+        if ((box().needRev.get(board.id) ?? Infinity) <= epoch) {
           box().needRev.delete(board.id);
         }
       } else {
@@ -1583,10 +1649,15 @@ export const Studio = () => {
     try {
       const before = String(state.files.get(change.file));
       const files = new Map(state.shown).set(change.file, change.write(before));
+      const framed = studio.assetsFor(board.file, files);
+
+      if (framed.over !== null || !framed.complete) {
+        return;
+      }
 
       showPreview(host, {
         artboard: board,
-        assets: studio.assets(files),
+        assets: framed.assets,
         entries: state.manifest.artboards.map((entry) => entry.file),
         files,
         time: timeOf(board.id),
@@ -1604,6 +1675,25 @@ export const Studio = () => {
       studio.canvas([{ duration, id, op: "set" }]);
       studio.beginDrag();
     }
+  };
+
+  /** Reload and reshoot the artboards that read one of `files`. */
+  const reload = (files: readonly string[]): void => {
+    const ids = studio.touchedBy(files);
+
+    touchLive(ids);
+    void changed(ids, liveSet());
+  };
+
+  /** New files, edits and unused files in one step, shown at once. */
+  const applyStep = (step: FileStep): string | null => {
+    const problem = studio.applyFileStep(step);
+
+    if (problem === null) {
+      reload(step.edits.map((edit) => edit.file));
+    }
+
+    return problem;
   };
 
   /** Send text edits through the document and reshoot what they touched. */
@@ -1652,10 +1742,7 @@ export const Studio = () => {
       bringBack();
     }
 
-    const ids = studio.touchedBy(filesChanged(before, studio.state().files));
-
-    touchLive(ids);
-    void changed(ids, liveSet());
+    reload(filesChanged(before, studio.state().files));
 
     return true;
   };
@@ -1668,10 +1755,7 @@ export const Studio = () => {
     }
 
     checkDrafts();
-    const ids = studio.touchedBy(filesChanged(before, studio.state().files));
-
-    touchLive(ids);
-    void changed(ids, liveSet());
+    reload(filesChanged(before, studio.state().files));
 
     return true;
   };
@@ -1684,10 +1768,7 @@ export const Studio = () => {
     }
 
     checkDrafts();
-    const ids = studio.touchedBy(filesChanged(before, studio.state().files));
-
-    touchLive(ids);
-    void changed(ids, liveSet());
+    reload(filesChanged(before, studio.state().files));
 
     return true;
   };
@@ -1841,6 +1922,7 @@ export const Studio = () => {
     const state = box();
     state.commands ??= createCommands({
       apply: applyText,
+      applyStep,
       board: boardNow,
       boardChosen: () => box().chosen === "artboard",
       chooseBoard,
@@ -1900,6 +1982,7 @@ export const Studio = () => {
       endDrag: flushDrag,
       host: onHost,
       hover: onHover,
+      dropFiles: (id, files) => commands().uploadTo(id, files),
       fail: (id, message) => {
         writeCard(cards(), id, { dead: message });
         studio.note(message);
@@ -1987,13 +2070,20 @@ export const Studio = () => {
       return null;
     }
 
+    // Its pictures still load, or it brings more than its frame holds.
+    const framed = studio.assetsFor(board.file, state.shown);
+
+    if (framed.over !== null || !framed.complete) {
+      return null;
+    }
+
     const late = Promise.withResolvers<null>();
     deadline.addEventListener("abort", () => late.resolve(null), { once: true });
 
     const taken = box().snapshots.shoot(
       {
         artboard: board,
-        assets: studio.assets(state.shown),
+        assets: framed.assets,
         compiled: state.compiled,
         conceal: null,
         time: timeOf(board.id),
@@ -2185,6 +2275,14 @@ export const Studio = () => {
 
     window.addEventListener("pointerdown", releaseTimeline, { capture: true, signal });
 
+    window.addEventListener(
+      "paste",
+      (event: ClipboardEvent) => {
+        pasteFiles(event, viewOnly(), (files) => commands().uploadTo(null, files));
+      },
+      { signal },
+    );
+
     // Pictures are shot for one pixel ratio: moving the window across
     // monitors with different ratios leaves them soft until something
     // repumps. The query re-arms itself, since a second hop may not flip
@@ -2306,8 +2404,10 @@ export const Studio = () => {
   syncGuests(studio.presence(), cards());
 
   box().project.current = {
-    assets: studio.assets(state.shown),
+    assetsFor: (entry) => studio.assetsFor(entry, state.shown),
     compiled: state.compiled,
+    exportBlock: (entry) => studio.exportBlock(entry),
+    exportBlockAll: () => studio.exportBlockAll(),
   };
 
   const selected = state.manifest.artboards.find((entry) => entry.id === selectedId()) ?? null;
@@ -2391,7 +2491,7 @@ export const Studio = () => {
             key="export"
             artboards={state.manifest.artboards}
             build={box().project}
-            files={state.shown}
+            files={studio.exportFiles()}
             selected={selectedId()}
             time={timeOf}
           />
@@ -2463,7 +2563,23 @@ export const Studio = () => {
           />
         ) : null}
         <div {...stylex.attrs(styles.column)} key="column" style={{ flexGrow: 1 }}>
-          <div {...stylex.attrs(styles.stage)} key="stage">
+          <div
+            {...stylex.attrs(styles.stage)}
+            key="stage"
+            ondragleave={() => draggingFiles.set(false)}
+            ondragover={(event: DragEvent) => {
+              // Artboards stop their own drags, so only bare canvas arrives
+              // here: the note says to drop it on an artboard instead.
+              if ([...(event.dataTransfer?.types ?? [])].includes("Files")) {
+                event.preventDefault();
+                draggingFiles.set(true);
+              }
+            }}
+            ondrop={(event: DragEvent) => {
+              event.preventDefault();
+              draggingFiles.set(false);
+            }}
+          >
             <InfiniteCanvas
               key="canvas"
               actions={actions}
@@ -2483,9 +2599,11 @@ export const Studio = () => {
                 layersOpen={panels.layers}
                 onArtboard={(kind) => commands().artboard.add(kind)}
                 onInsert={(kind) => commands().insert(kind)}
+                onMedia={(kind) => commands().upload(kind)}
                 onShowLayers={() => screen.openLayers(true)}
               />
             )}
+            <StageStatus backed={backed} dragging={draggingFiles()} uploads={state.uploads} />
           </div>
           {selected && !backed ? (
             <Timeline
@@ -2512,6 +2630,25 @@ export const Studio = () => {
               identity: identityOf(selection()),
               files: state.shown,
               layout,
+              mediaUrl: (path) => studio.mediaDataUrl(path),
+              onAlt: (value) => commands().setAlt(value),
+              onAudioProp: (prop, value) => commands().setAudioProp(prop, value),
+              onReplace: () => {
+                const boardCode = picked ? String(state.shown.get(picked.file) ?? "") : "";
+
+                const accept =
+                  picked && mediaKind(boardCode, picked.source.start) === "sound"
+                    ? "audio/*"
+                    : "image/*";
+
+                void chooseFiles(accept, false).then((chosen) => {
+                  const [first] = chosen;
+
+                  if (first) {
+                    commands().replaceSelected(first);
+                  }
+                });
+              },
               onStyle: (id, property, value) => commands().style(id, property, value),
               onStyles: (change) => commands().styles(change),
               onText: (value, base) => {

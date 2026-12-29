@@ -4,10 +4,21 @@
  */
 
 import * as stylex from "@stylexjs/stylex";
+import { resolveImport } from "areia/project";
 import type { ProjectFiles } from "areia/project";
-import { findText, readStyle } from "areia/source";
-import type { StyleValue } from "areia/source";
+import {
+  AUDIO_PROPS,
+  displayMediaName,
+  findText,
+  mediaKind,
+  mediaSpecifier,
+  readAlt,
+  readAudioProps,
+  readStyle,
+} from "areia/source";
+import type { AudioProp, StyleValue } from "areia/source";
 import type { Artboard } from "areia/stage";
+import { button } from "coatx/button";
 import { textarea } from "coatx/textarea";
 import { colors } from "coatx/tokens.stylex";
 
@@ -24,12 +35,24 @@ const HEX = /^#[\da-f]{6}$/iu;
 /** Capitalised and member tags are components. */
 const COMPONENT = /^[A-Z]|\./u;
 
+const previewButton = button({ size: "sm", variant: "outline" });
+
 const styles = stylex.create({
   all: {
     borderTopColor: colors.border,
     borderTopStyle: "solid",
     borderTopWidth: 1,
     paddingTop: 8,
+  },
+  file: { alignItems: "center", display: "flex", gap: 8 },
+  preview: {
+    borderColor: colors.border,
+    borderRadius: 8,
+    borderStyle: "solid",
+    borderWidth: 1,
+    display: "block",
+    maxHeight: 120,
+    maxWidth: "100%",
   },
   empty: { color: colors.mutedForeground, lineHeight: 1.5, margin: 0 },
   heading: { fontSize: 13, fontWeight: 600, margin: 0 },
@@ -94,7 +117,104 @@ export interface InspectorProps {
   /** Words being typed into the Text field; null once it is left. */
   readonly onTyping: (draft: { readonly value: string; readonly base: string } | null) => void;
   readonly artboard: ArtboardActions;
+  /** One media file as a data URL from the tab's checked bytes, or null. */
+  readonly mediaUrl: (path: string) => string | null;
+  /** Replace the selected picture's or sound's file with the person's file. */
+  readonly onReplace: () => void;
+  /** The selected picture's description changed. */
+  readonly onAlt: (value: string) => void;
+  /** One of the selected sound's own numbers changed. */
+  readonly onAudioProp: (prop: AudioProp, value: number) => void;
 }
+
+/** A picture's preview, file and description, or a sound's file and numbers. */
+const MediaFields = ({
+  code,
+  element,
+  file,
+  files,
+  identity,
+  mediaUrl,
+  onAlt,
+  onAudioProp,
+  onReplace,
+}: {
+  readonly code: string;
+  readonly element: SelectedElement;
+  readonly file: string;
+  readonly files: ProjectFiles;
+  readonly identity: string;
+  readonly mediaUrl: (path: string) => string | null;
+  readonly onAlt: (value: string) => void;
+  readonly onAudioProp: (prop: AudioProp, value: number) => void;
+  readonly onReplace: () => void;
+}) => {
+  const { start } = element.source;
+  const kind = mediaKind(code, start);
+
+  if (kind === null) {
+    return null;
+  }
+
+  const specifier = mediaSpecifier(code, start);
+  const path = specifier === null ? null : resolveImport(files, file, specifier);
+  const name = displayMediaName(code, start) ?? specifier ?? "file";
+  const url = path === null ? null : mediaUrl(path);
+  const alt = kind === "image" ? (readAlt(code, start) ?? "") : null;
+  const audio = kind === "sound" ? (readAudioProps(code, start) ?? new Map()) : null;
+
+  const number = (prop: AudioProp, value: number): void => {
+    if (Number.isFinite(value)) {
+      onAudioProp(prop, value);
+    }
+  };
+
+  return (
+    <div>
+      {kind === "image" && url !== null ? (
+        <img {...stylex.attrs(styles.preview)} alt="" src={url} />
+      ) : null}
+      <div {...stylex.attrs(styles.file)}>
+        <p {...stylex.attrs(styles.hint)} title={path ?? specifier ?? ""}>
+          {name}
+        </p>
+        <button class={previewButton} onclick={onReplace} type="button">
+          Replace…
+        </button>
+      </div>
+      {alt === null ? null : (
+        <Field
+          key={`${identity}:alt`}
+          label="Description"
+          locked={undefined}
+          name="alt"
+          onChange={onAlt}
+          value={alt}
+        />
+      )}
+      {audio === null
+        ? null
+        : [...AUDIO_PROPS].map((prop) => {
+            const value = audio.get(prop);
+
+            return value === undefined ? null : (
+              <Field
+                key={`${identity}:${prop}`}
+                label={prop}
+                locked={undefined}
+                name={prop}
+                onChange={(text) => {
+                  if (text !== "") {
+                    number(prop, Number(text));
+                  }
+                }}
+                value={String(value)}
+              />
+            );
+          })}
+    </div>
+  );
+};
 
 export const Inspector = (props: InspectorProps) => {
   const { element, files } = props;
@@ -119,15 +239,34 @@ export const Inspector = (props: InspectorProps) => {
     sheets.flatMap((sheet) => sheet.values.map((value) => [value.property, value] as const)),
   );
 
+  // A picture or sound is named for its file, never its import alias.
+  const media = mediaKind(code, source.start);
+
+  let title = COMPONENT.test(source.tag) ? source.tag : kindName(source, code);
+
+  if (media !== null) {
+    title = displayMediaName(code, source.start) ?? kindName(source, code);
+  }
+
   return (
     <aside {...stylex.attrs(styles.root)} aria-label="Inspector">
       <div>
         <h2 {...stylex.attrs(styles.heading)}>
-          {COMPONENT.test(source.tag) ? source.tag : kindName(source, code)}{" "}
-          <code {...stylex.attrs(styles.hint)}>&lt;{source.tag}&gt;</code>
+          {title} <code {...stylex.attrs(styles.hint)}>&lt;{source.tag}&gt;</code>
         </h2>
         <p {...stylex.attrs(styles.hint)}>{file}</p>
       </div>
+      <MediaFields
+        code={code}
+        element={element}
+        file={file}
+        files={files}
+        identity={props.identity}
+        mediaUrl={props.mediaUrl}
+        onAlt={props.onAlt}
+        onAudioProp={props.onAudioProp}
+        onReplace={props.onReplace}
+      />
       {text ? (
         <label>
           <span {...stylex.attrs(styles.label)}>Text</span>
@@ -159,7 +298,7 @@ export const Inspector = (props: InspectorProps) => {
           )}
         </label>
       ) : null}
-      {COMPONENT.test(source.tag) ? (
+      {COMPONENT.test(source.tag) && media === null ? (
         <p {...stylex.attrs(styles.empty)}>
           This is a component. Double-click it on the canvas to edit inside it.
         </p>

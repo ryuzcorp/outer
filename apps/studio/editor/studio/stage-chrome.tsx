@@ -2,6 +2,7 @@
 
 import * as stylex from "@stylexjs/stylex";
 import type { ArtboardKind, ElementKind } from "areia/source";
+import type { MediaKind } from "../insert/toolbar.tsx";
 import { button } from "coatx/button";
 import { PanelLeftOpen } from "lucide";
 
@@ -20,6 +21,7 @@ export interface StageChromeProps {
   readonly disabled: boolean;
   readonly onInsert: (kind: ElementKind) => void;
   readonly onArtboard: (kind: ArtboardKind) => void;
+  readonly onMedia: (kind: MediaKind) => void;
 }
 
 export const StageChrome = (props: StageChromeProps) => (
@@ -41,6 +43,7 @@ export const StageChrome = (props: StageChromeProps) => (
       disabled={props.disabled}
       onArtboard={props.onArtboard}
       onInsert={props.onInsert}
+      onMedia={props.onMedia}
     />
   </>
 );

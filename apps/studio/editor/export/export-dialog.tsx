@@ -17,6 +17,7 @@ import { atom } from "ilha";
 import { Download, X } from "lucide";
 
 import { Icon } from "../icon.tsx";
+import type { ExportSource } from "./frame.ts";
 import { PicturePanel } from "./picture-panel.tsx";
 import { styles } from "./styles.ts";
 import { VideoPanel } from "./video-panel.tsx";
@@ -25,12 +26,18 @@ import { WebsitePanel } from "./website-panel.tsx";
 export interface ExportButtonProps {
   readonly artboards: readonly Artboard[];
   readonly selected: string | null;
-  /** The files the canvas shows. */
+  /** The files the canvas shows, media lines standing for their bytes. */
   readonly files: ProjectFiles;
   /** The newest build the canvas shows. */
   readonly build: {
     readonly current: {
-      readonly assets: ReadonlyMap<string, string>;
+      readonly assetsFor: (entry: string) => {
+        readonly assets: ReadonlyMap<string, string>;
+        readonly complete: boolean;
+        readonly over: string | null;
+      };
+      readonly exportBlock: (entry: string) => string | null;
+      readonly exportBlockAll: () => string | null;
       readonly compiled: CompiledProject | null;
     };
   };
@@ -48,6 +55,33 @@ const TABS: readonly { readonly value: Tab; readonly label: string }[] = [
 
 const DELETED = "The export stopped because the artboard was deleted.";
 
+/** What the dialog draws: the board's build, or why it cannot be drawn. */
+interface DialogSource {
+  readonly blocked: string | null;
+  readonly source: ExportSource | null;
+}
+
+const exportSource = (build: ExportButtonProps["build"], board: Artboard | null): DialogSource => {
+  const { compiled } = build.current;
+  // The board's pictures still load, failed, or outgrow its frame: the
+  // dialog says why instead of drawing without them.
+  const blocked = board === null ? null : build.current.exportBlock(board.file);
+  const framed = board === null || compiled === null ? null : build.current.assetsFor(board.file);
+
+  if (
+    board === null ||
+    compiled === null ||
+    framed === null ||
+    framed.over !== null ||
+    !framed.complete ||
+    blocked !== null
+  ) {
+    return { blocked, source: null };
+  }
+
+  return { blocked, source: { artboard: board, assets: framed.assets, compiled } };
+};
+
 /** The dialog's body: what the project can become. */
 const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonProps) => {
   const board = artboards.find((entry) => entry.id === selected) ?? null;
@@ -61,8 +95,7 @@ const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonPro
     { snapshot: false },
   )();
 
-  const { assets, compiled } = build.current;
-  const source = board === null || compiled === null ? null : { artboard: board, assets, compiled };
+  const { blocked, source } = exportSource(build, board);
   const current = tab();
 
   if (tracker.exporting !== null && !artboards.some((entry) => entry.id === tracker.exporting)) {
@@ -135,11 +168,19 @@ const ExportBody = ({ artboards, build, files, selected, time }: ExportButtonPro
         </p>
       ) : null}
       {current !== "website" && source === null && !tracker.deleted ? (
-        <p {...stylex.attrs(styles.note)}>Select an artboard to export it.</p>
+        <p {...stylex.attrs(styles.note)} role="status">
+          {blocked ?? "Select an artboard to export it."}
+        </p>
       ) : null}
       <TabsPanel value="website">
         {current === "website" ? (
-          <WebsitePanel key="website" artboards={artboards} files={files} onBusy={onBusy} />
+          <WebsitePanel
+            key="website"
+            artboards={artboards}
+            blocked={build.current.exportBlockAll()}
+            files={files}
+            onBusy={onBusy}
+          />
         ) : null}
       </TabsPanel>
     </Tabs>

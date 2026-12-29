@@ -83,6 +83,7 @@ export {
   mediaPath,
   mediaTypeOf,
   parseMedia,
+  sha256Hex,
   sniffMedia,
 } from "./media.ts";
 

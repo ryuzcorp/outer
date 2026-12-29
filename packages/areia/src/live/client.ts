@@ -587,31 +587,26 @@ export class StudioClient {
   }
 
   /**
-   * New files, removed files and text edits as the person's own change, in
-   * one undo step. A media line is never rewritten through here, only
-   * added whole or removed whole; the room still refuses what it dislikes.
-   * Answers why not, or null. Nothing applies on a refusal.
+   * New files and text edits as the person's own change, in one undo
+   * step, dropping the named files the step leaves unused. A media line
+   * is never rewritten through here, only added whole or removed whole;
+   * the room still refuses what it dislikes. Answers why not, or null.
+   * Nothing applies on a refusal.
    */
   applyFileStep({
     create,
+    dropUnused,
     edits,
-    remove,
   }: {
     readonly create: readonly { readonly file: string; readonly text: string }[];
+    readonly dropUnused: readonly string[];
     readonly edits: readonly TextEdit[];
-    readonly remove: readonly string[];
   }): string | null {
     for (const { file } of create) {
       const problem = this.newFileProblem(file);
 
       if (problem !== null) {
         return problem;
-      }
-    }
-
-    for (const file of remove) {
-      if (!filesOf(this.doc).has(file)) {
-        return `no file ${file} in the project`;
       }
     }
 
@@ -622,10 +617,6 @@ export class StudioClient {
     let problem: string | null = null;
 
     this.doc.transact(() => {
-      for (const file of remove) {
-        filesOf(this.doc).delete(file);
-      }
-
       for (const { file, text } of create) {
         if (problem === null) {
           problem = this.insertFile(file, text);
@@ -635,21 +626,21 @@ export class StudioClient {
       if (problem === null && edits.length > 0) {
         applyTextEdits(this.doc, this.whole(edits), this.origin);
       }
-    }, this.origin);
 
-    // The step's own edits may repoint the last importer away: judge the
-    // removals by the files as the step leaves them, not as they were.
-    if (problem === null) {
-      for (const file of remove) {
-        const user = this.userOf(file);
+      if (problem === null) {
+        for (const file of dropUnused) {
+          const user = this.userOf(file);
 
-        if (user !== null) {
-          problem = `${file} is still used by ${user}`;
+          if (user === null) {
+            filesOf(this.doc).delete(file);
+          } else {
+            problem = `${file} is still used by ${user}`;
 
-          break;
+            break;
+          }
         }
       }
-    }
+    }, this.origin);
 
     if (problem === null) {
       this.localUndo.stopCapturing();

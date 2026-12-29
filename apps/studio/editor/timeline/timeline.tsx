@@ -5,7 +5,7 @@
  */
 import * as stylex from "@stylexjs/stylex";
 import type { ProjectFiles } from "areia/project";
-import { animate, writeTiming } from "areia/source";
+import { animate, mediaKind, writeTiming } from "areia/source";
 import type { AnimationPreset, Timing } from "areia/source";
 import type { Artboard } from "areia/stage";
 import { button } from "coatx/button";
@@ -37,6 +37,51 @@ import { Length, Status, Toolbar } from "./toolbar.tsx";
 
 const MIN_HEIGHT = 140;
 const CHANGED = "This bar changed while you were editing it. Try again.";
+
+/** The selected bar's numbers, and the animation presets for what can move. */
+const Side = ({
+  current,
+  onHoldRow,
+  onPick,
+  onTiming,
+  sound,
+  target,
+}: {
+  readonly current: Row | undefined;
+  readonly onHoldRow: (row: Row) => void;
+  readonly onPick: (preset: AnimationPreset | null) => void;
+  readonly onTiming: (row: Row, timing: Timing) => boolean;
+  readonly sound: boolean;
+  readonly target: Target;
+}) => (
+  <div {...stylex.attrs(styles.side)}>
+    {current ? (
+      <RowFields
+        onOpen={() => onHoldRow(current)}
+        onTiming={(timing) => onTiming(current, timing)}
+        row={current}
+      />
+    ) : null}
+    {!sound && target.element ? (
+      <Presets name={target.name} onPick={onPick} removable={target.removable} />
+    ) : null}
+  </div>
+);
+
+/** Whether the timeline's target reads a sound, which has no animation presets. */
+const targetIsSound = (files: ProjectFiles, element: ElementRef | null): boolean => {
+  if (element === null) {
+    return false;
+  }
+
+  const code = files.get(element.file);
+
+  return (
+    code !== undefined &&
+    !(code instanceof Uint8Array) &&
+    mediaKind(code, element.start) === "sound"
+  );
+};
 
 /** One change of one file's source. */
 export interface SourceChange {
@@ -476,6 +521,7 @@ interface StillProps {
   readonly onChoose: () => void;
   readonly onDuration: (ms: number) => void;
   readonly onPick: (preset: AnimationPreset | null) => void;
+  readonly sound: boolean;
   readonly target: Target;
 }
 
@@ -484,16 +530,18 @@ const Still = (props: StillProps) => (
   <section {...stylex.attrs(styles.root)} aria-label="Timeline" data-timeline="">
     <div {...stylex.attrs(styles.empty)}>
       Nothing on this artboard moves yet.
-      <button
-        aria-expanded={props.choosing ? "true" : "false"}
-        class={animateButton}
-        disabled={!props.target.element}
-        onclick={props.onChoose}
-        type="button"
-      >
-        Animate
-      </button>
-      {props.choosing ? (
+      {props.sound ? null : (
+        <button
+          aria-expanded={props.choosing ? "true" : "false"}
+          class={animateButton}
+          disabled={!props.target.element}
+          onclick={props.onChoose}
+          type="button"
+        >
+          Animate
+        </button>
+      )}
+      {props.choosing && !props.sound ? (
         <Presets name={props.target.name} onPick={props.onPick} removable={false} />
       ) : null}
       {props.duration === undefined ? null : (
@@ -557,6 +605,8 @@ export const Timeline = (props: TimelineProps) => {
     rowAt(layout.rows, choice?.file, choice?.at()),
     selected,
   );
+
+  const targetSound = targetIsSound(files, target.element);
 
   const pick = (row: Row): void => {
     picked.set({ at: props.onHold(row.file, row.start), file: row.file });
@@ -753,6 +803,7 @@ export const Timeline = (props: TimelineProps) => {
         onChoose={() => choosing.set(!choosing())}
         onDuration={props.onDuration}
         onPick={applyPreset}
+        sound={targetSound}
         target={target}
       />
     );
@@ -800,20 +851,16 @@ export const Timeline = (props: TimelineProps) => {
             surface={surface}
             zoom={layout.zoom}
           />
-          <div {...stylex.attrs(styles.side)}>
-            {current ? (
-              <RowFields
-                onOpen={() => {
-                  box.opened = holdRow(props.onHold, current);
-                }}
-                onTiming={(timing) => retime(current, timing)}
-                row={current}
-              />
-            ) : null}
-            {target.element ? (
-              <Presets name={target.name} onPick={applyPreset} removable={target.removable} />
-            ) : null}
-          </div>
+          <Side
+            current={current}
+            onHoldRow={(row) => {
+              box.opened = holdRow(props.onHold, row);
+            }}
+            onPick={applyPreset}
+            onTiming={retime}
+            sound={targetSound}
+            target={target}
+          />
         </div>
       ) : null}
     </section>
