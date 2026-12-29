@@ -16,7 +16,9 @@
 //!     local process could take the port, so these mean Noite is not
 //!     running), any status, body, mismatch, netns, uid, policy, bind or
 //!     connector identity failure. Absence of evidence is not evidence;
-//!     evidence beats age.
+//!     evidence beats age. The price: when Noite dies and another local
+//!     process takes its port and stalls the probe on purpose, routes stay
+//!     open until the last proof is [`PROOF_MAX_AGE`] old, never longer.
 //!   - Every probe stamps its proof with the instant BEFORE the request is
 //!     sent, so a slow success can never look younger than what it saw
 //!     (staleness arithmetic lives on [`PROOF_MAX_AGE`]).
