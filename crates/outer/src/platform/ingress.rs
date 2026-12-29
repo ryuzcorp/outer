@@ -9,9 +9,17 @@
 //!   - `/ready` is dialled on the loopback `/api/v1` base only, on a bounded
 //!     interval (never per visitor), with a short timeout, no redirects and
 //!     a bounded body.
-//!   - A successful answer is cached for at most [`PROOF_MAX_AGE`]; every
-//!     failed probe clears it immediately, so the window cannot outlive the
-//!     guard it attests.
+//!   - Only a probe with no answer in time keeps the cached proof: a send
+//!     or body timeout, or a connector handshake timeout. Anything else is
+//!     a bad answer and clears the proof at once, even on the heels of a
+//!     silence: a refused or reset connection, a cut-off body (another
+//!     local process could take the port, so these mean Noite is not
+//!     running), any status, body, mismatch, netns, uid, policy, bind or
+//!     connector identity failure. Absence of evidence is not evidence;
+//!     evidence beats age.
+//!   - Every probe stamps its proof with the instant BEFORE the request is
+//!     sent, so a slow success can never look younger than what it saw
+//!     (staleness arithmetic lives on [`PROOF_MAX_AGE`]).
 //!   - The reported bind must equal the configured edge origin, the trusted
 //!     uid (`trusted_uids` when present, else `trusted_uid`) must admit this
 //!     process's configured non-root euid, the reported
@@ -20,17 +28,24 @@
 //!     be `owner-match` with `mode=external` on the `cloud` Noite profile.
 //!   - No proof, an unreadable proof or a stale proof denies; apps never
 //!     consult this module without `OUTER_NOITE_EDGE`.
+//!   - One log line marks the outage (answers missing, or the proof
+//!     cleared) and one marks the recovery, never one per interval.
 
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-/// How often the background prober refreshes the proof.
-pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
-/// The longest a proof may be trusted after it was read. The probe runs
-/// three times inside this window, so one slow/timed-out refresh still
-/// leaves a live proof while two failures invalidate it.
+/// How often the background prober refreshes the proof. Two silent probes
+/// in a row must still serve and the third must close: silent at 4 and 8,
+/// the third is sent at 12 and answers by 14 at the latest, so with a 2 s
+/// timeout and a 15 s [`PROOF_MAX_AGE`] there is no instant at which the
+/// pre-silence proof is already stale while the third answer is still on
+/// its way.
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(4);
+/// The longest a proof may be trusted after its probe was sent. Raised
+/// only by lengthening the interval math, never to paper over a slow
+/// endpoint.
 pub const PROOF_MAX_AGE: Duration = Duration::from_secs(15);
 /// Per-probe HTTP bound: readiness must never hold a hosted request or boot.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -124,6 +139,20 @@ impl EdgeIngress {
     }
 }
 
+/// What one `/ready` probe found wrong: [`ProbeError::NoAnswer`] keeps the
+/// cached proof (no answer in time), [`ProbeError::BadAnswer`] clears it at
+/// once (anything else).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProbeError {
+    /// No answer in time: the send or body timed out, or the connector
+    /// handshake timed out.
+    #[error("{0}")]
+    NoAnswer(String),
+    /// Anything else is evidence that Noite is not running or not itself.
+    #[error("{0}")]
+    BadAnswer(String),
+}
+
 /// One live `/ready` proof, kept only while fresh.
 #[derive(Clone, Debug)]
 pub struct IngressProof {
@@ -181,11 +210,14 @@ impl EdgeIngress {
         })
     }
 
-    /// Probe `/ready` once. On success the proof is stored; on any failure
-    /// (transport, status, body, any mismatch) the cached proof is cleared
-    /// before the reason is returned.
-    pub async fn probe(&self) -> Result<IngressProof, String> {
-        match self.fetch().await {
+    /// Probe `/ready` once. On success the proof is stored, stamped with
+    /// the instant before the request was sent. A probe with no answer
+    /// keeps the cached proof; a probe with a bad answer clears it at
+    /// once. One line is logged when answers go missing (or the proof is
+    /// cleared) and one when they return, never one per interval.
+    pub async fn probe(&self) -> Result<IngressProof, ProbeError> {
+        let sent_at = Instant::now();
+        match self.fetch(sent_at).await {
             Ok(proof) => {
                 *self.proof.write().unwrap() = Some(proof.clone());
                 let restored = self.last_error.lock().unwrap().take().is_some();
@@ -194,15 +226,32 @@ impl EdgeIngress {
                 }
                 Ok(proof)
             }
-            Err(reason) => {
+            Err(err @ ProbeError::NoAnswer(_)) => {
+                // No answer is not evidence: the proof stays and keeps its
+                // own expiry. Only the outage's first line is a warn; while
+                // answers stay missing further probes are debug.
+                let mut last = self.last_error.lock().unwrap();
+                if last.is_none() {
+                    tracing::warn!(reason = %err, "Noite /ready answers missing; keeping the last proof");
+                } else if last.as_deref() != Some(&err.to_string()) {
+                    tracing::debug!(reason = %err, "Noite /ready still unanswered");
+                }
+                *last = Some(err.to_string());
+                Err(err)
+            }
+            Err(err @ ProbeError::BadAnswer(_)) => {
+                // A bad answer is evidence: clear at once, even on the
+                // heels of a silence. The first line (or the escalation
+                // from a silence that was still serving) is a warn.
                 let had = self.proof.write().unwrap().take().is_some();
                 let mut last = self.last_error.lock().unwrap();
-                let changed = last.as_deref() != Some(reason.as_str());
-                if had || changed {
-                    tracing::warn!(reason = %reason, "hosted ingress proof unavailable; hosted routes fail closed");
+                if last.is_none() || had {
+                    tracing::warn!(reason = %err, "hosted ingress proof unavailable; hosted routes fail closed");
+                } else if last.as_deref() != Some(&err.to_string()) {
+                    tracing::debug!(reason = %err, "Noite /ready still refused");
                 }
-                *last = Some(reason.clone());
-                Err(reason)
+                *last = Some(err.to_string());
+                Err(err)
             }
         }
     }
@@ -247,7 +296,9 @@ impl EdgeIngress {
                         "hosted ingress proof refreshed"
                     ),
                     Err(reason) => {
-                        tracing::warn!(reason = %reason, "Noite external ingress not proven")
+                        // The probe itself logs the outage's first line and
+                        // the recovery; every tick here is only debug.
+                        tracing::debug!(reason = %reason, "Noite external ingress not proven")
                     }
                 }
                 ticker.tick().await;
@@ -255,17 +306,20 @@ impl EdgeIngress {
         })
     }
 
-    async fn fetch(&self) -> Result<IngressProof, String> {
+    async fn fetch(&self, sent_at: Instant) -> Result<IngressProof, ProbeError> {
         self.check_authority()?;
-        self.fetch_ready().await
+        self.fetch_ready(sent_at).await
     }
 
     /// The uid/root rules only. The socket handshake lives in
     /// [`Self::fetch_ready`] so tests can exercise an endpoint mismatch
-    /// without pretending this process is root.
-    fn check_authority(&self) -> Result<(), String> {
+    /// without pretending this process is root. Every rule here is
+    /// evidence about the gate itself, so every failure is a bad answer.
+    fn check_authority(&self) -> Result<(), ProbeError> {
         if self.config.trusted_uid == 0 {
-            return Err("configured ingress trusted uid is root".to_string());
+            return Err(ProbeError::BadAnswer(
+                "configured ingress trusted uid is root".to_string(),
+            ));
         }
         #[cfg(unix)]
         {
@@ -277,23 +331,23 @@ impl EdgeIngress {
                     // could never complete a forward, so keep hosted routes
                     // closed rather than vouch for a hop it cannot use.
                     if euid != 0 {
-                        return Err(format!(
+                        return Err(ProbeError::BadAnswer(format!(
                             "OUTER_NOITE_EDGE_SOCKET requires the root Outer authority, not uid {euid}"
-                        ));
+                        )));
                     }
                     if socket.peer_uid != self.config.trusted_uid {
-                        return Err(format!(
+                        return Err(ProbeError::BadAnswer(format!(
                             "edge connector peer uid {} does not match the configured {}",
                             socket.peer_uid, self.config.trusted_uid
-                        ));
+                        )));
                     }
                 }
                 None => {
                     if euid != self.config.trusted_uid {
-                        return Err(format!(
+                        return Err(ProbeError::BadAnswer(format!(
                             "this process runs as uid {euid}, not the configured ingress uid {}",
                             self.config.trusted_uid
-                        ));
+                        )));
                     }
                 }
             }
@@ -304,121 +358,170 @@ impl EdgeIngress {
     /// A fresh connector bind handshake (when a socket is configured) plus the
     /// loopback `/ready` fetch. The handshake proves the connector's own
     /// configured endpoint and its live peer before any proof is cached.
-    async fn fetch_ready(&self) -> Result<IngressProof, String> {
+    async fn fetch_ready(&self, sent_at: Instant) -> Result<IngressProof, ProbeError> {
         if let Some(socket) = &self.config.socket {
             // Fresh dial and upstream connect on every probe: the kernel peer
             // credential, private parent, 0600 socket and endpoint
-            // reachability are re-checked, never cached.
-            tokio::time::timeout(CONNECTOR_PROBE_TIMEOUT, socket.probe())
-                .await
-                .map_err(|_| "hosted-edge connector probe timed out".to_string())?
-                .map_err(|err| format!("hosted-edge connector probe failed: {err}"))?;
+            // reachability are re-checked, never cached. A handshake that
+            // times out says nothing about the edge (absence of evidence);
+            // one that answers wrongly is evidence against it.
+            match tokio::time::timeout(CONNECTOR_PROBE_TIMEOUT, socket.probe()).await {
+                Err(_) => {
+                    return Err(ProbeError::NoAnswer(
+                        "hosted-edge connector probe timed out".to_string(),
+                    ));
+                }
+                Ok(Err(err)) => {
+                    return Err(ProbeError::BadAnswer(format!(
+                        "hosted-edge connector probe failed: {err}"
+                    )));
+                }
+                Ok(Ok(())) => {}
+            }
         }
-        let res = self
-            .client
-            .get(&self.config.ready_url)
-            .send()
-            .await
-            .map_err(|err| format!("Noite /ready unreachable: {err}"))?;
+        let res = self.client.get(&self.config.ready_url).send().await;
+        let res = match res {
+            Ok(res) => res,
+            // Only a timeout is silence; a refused or reset connection
+            // means Noite is not running, which is evidence.
+            Err(err) if err.is_timeout() => {
+                return Err(ProbeError::NoAnswer(format!(
+                    "Noite /ready unreachable: {err}"
+                )));
+            }
+            Err(err) => {
+                return Err(ProbeError::BadAnswer(format!(
+                    "Noite /ready unreachable: {err}"
+                )));
+            }
+        };
         let status = res.status();
         if !status.is_success() {
-            return Err(format!("Noite /ready answered {status}"));
+            return Err(ProbeError::BadAnswer(format!(
+                "Noite /ready answered {status}"
+            )));
         }
         if let Some(len) = res.content_length() {
             if len > MAX_READY_BODY as u64 {
-                return Err(format!("Noite /ready body is {len} bytes"));
+                return Err(ProbeError::BadAnswer(format!(
+                    "Noite /ready body is {len} bytes"
+                )));
             }
         }
         // Stream with a hard cap: a chunked body without Content-Length must
-        // not buffer past the bound either.
+        // not buffer past the bound either. Only a stalled body (a read
+        // timeout) is silence; a cut-off body or one that arrives too big
+        // is a bad answer.
         use futures::StreamExt;
         let mut bytes = Vec::new();
         let mut stream = res.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|err| format!("Noite /ready body unreadable: {err}"))?;
+            let chunk = chunk.map_err(|err| {
+                if err.is_timeout() {
+                    ProbeError::NoAnswer(format!("Noite /ready body unreadable: {err}"))
+                } else {
+                    ProbeError::BadAnswer(format!("Noite /ready body unreadable: {err}"))
+                }
+            })?;
             if bytes.len() + chunk.len() > MAX_READY_BODY {
-                return Err(format!("Noite /ready body exceeds {MAX_READY_BODY} bytes"));
+                return Err(ProbeError::BadAnswer(format!(
+                    "Noite /ready body exceeds {MAX_READY_BODY} bytes"
+                )));
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body: ReadyBody = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("Noite /ready is not the expected JSON: {err}"))?;
+        let body: ReadyBody = serde_json::from_slice(&bytes).map_err(|err| {
+            ProbeError::BadAnswer(format!("Noite /ready is not the expected JSON: {err}"))
+        })?;
         if !body.ok {
-            return Err(format!(
+            return Err(ProbeError::BadAnswer(format!(
                 "Noite reports not ready: {}",
                 serde_json::to_string(&body.failing).unwrap_or_default()
-            ));
+            )));
         }
         if body.tenancy != "cloud" {
-            return Err(format!(
+            return Err(ProbeError::BadAnswer(format!(
                 "Noite tenancy is {:?}, not the cloud profile",
                 body.tenancy
-            ));
+            )));
         }
-        let ingress = body
-            .edge_ingress
-            .ok_or("Noite /ready carries no edge_ingress proof (external ingress is off)")?;
+        let ingress = body.edge_ingress.ok_or_else(|| {
+            ProbeError::BadAnswer(
+                "Noite /ready carries no edge_ingress proof (external ingress is off)".to_string(),
+            )
+        })?;
         if ingress.mode != "external" {
-            return Err(format!(
+            return Err(ProbeError::BadAnswer(format!(
                 "Noite edge_ingress mode is {:?}, not external",
                 ingress.mode
-            ));
+            )));
         }
         if ingress.policy != "owner-match" {
-            return Err(format!(
+            return Err(ProbeError::BadAnswer(format!(
                 "Noite edge_ingress policy is {:?}, not owner-match",
                 ingress.policy
-            ));
+            )));
         }
-        let bind = canonical_authority(&ingress.bind)
-            .ok_or_else(|| format!("Noite edge_ingress bind {:?} is unreadable", ingress.bind))?;
+        let bind = canonical_authority(&ingress.bind).ok_or_else(|| {
+            ProbeError::BadAnswer(format!(
+                "Noite edge_ingress bind {:?} is unreadable",
+                ingress.bind
+            ))
+        })?;
         if bind != self.config.expected_bind {
-            return Err(format!(
+            return Err(ProbeError::BadAnswer(format!(
                 "Noite edge bind {bind:?} does not match the configured {:?}",
                 self.config.expected_bind
-            ));
+            )));
         }
         let uid = match &ingress.trusted_uids {
             Some(trusted_uids) => {
                 if !trusted_uids.contains(&self.config.trusted_uid) {
-                    return Err(format!(
+                    return Err(ProbeError::BadAnswer(format!(
                         "Noite edge trusted_uids {trusted_uids:?} does not contain the configured {}",
                         self.config.trusted_uid
-                    ));
+                    )));
                 }
                 self.config.trusted_uid
             }
             None => {
-                let uid = ingress
-                    .trusted_uid
-                    .ok_or("Noite edge_ingress carries no trusted_uid")?;
+                let uid = ingress.trusted_uid.ok_or_else(|| {
+                    ProbeError::BadAnswer("Noite edge_ingress carries no trusted_uid".to_string())
+                })?;
                 if uid != self.config.trusted_uid {
-                    return Err(format!(
+                    return Err(ProbeError::BadAnswer(format!(
                         "Noite edge trusted_uid {uid} does not match the configured {}",
                         self.config.trusted_uid
-                    ));
+                    )));
                 }
                 uid
             }
         };
         let netns = ingress.netns.trim();
         if netns.is_empty() || netns == "unknown" {
-            return Err("Noite edge_ingress carries no network namespace".to_string());
+            return Err(ProbeError::BadAnswer(
+                "Noite edge_ingress carries no network namespace".to_string(),
+            ));
         }
         let own = netns_inode();
         if own == "unknown" {
-            return Err("this process's network namespace is unreadable".to_string());
+            return Err(ProbeError::BadAnswer(
+                "this process's network namespace is unreadable".to_string(),
+            ));
         }
         if netns != own {
-            return Err(format!(
+            return Err(ProbeError::BadAnswer(format!(
                 "Noite edge runs in netns {netns}, this authority in {own}: not one loopback hop"
-            ));
+            )));
         }
         Ok(IngressProof {
             bind,
             trusted_uid: uid,
             netns: netns.to_string(),
-            checked_at: Instant::now(),
+            // Stamped at send, not at parse: a slow success ages from when
+            // Noite was asked, so it can never rejuvenate the proof past
+            // what it saw.
+            checked_at: sent_at,
         })
     }
 }
@@ -602,15 +705,34 @@ mod tests {
             .is_err());
     }
 
+    /// What the stub answers: at once, after a delay (to exercise the probe
+    /// timeout and the send-stamped proof age), or mid-body — a first chunk
+    /// then a stall (a read timeout: silence), all through one response
+    /// shape so every arm stays comparable.
+    #[derive(Clone)]
+    enum StubReply {
+        AtOnce(u16, String),
+        After(Duration, u16, String),
+        StallMidBody,
+    }
+
     struct Stub {
-        state: Arc<RwLock<(u16, String)>>,
+        state: Arc<RwLock<StubReply>>,
         url: String,
         _task: tokio::task::JoinHandle<()>,
     }
 
     impl Stub {
         fn set(&self, status: u16, body: String) {
-            *self.state.write().unwrap() = (status, body);
+            *self.state.write().unwrap() = StubReply::AtOnce(status, body);
+        }
+
+        fn set_delayed(&self, delay: Duration, status: u16, body: String) {
+            *self.state.write().unwrap() = StubReply::After(delay, status, body);
+        }
+
+        fn set_stall_mid_body(&self) {
+            *self.state.write().unwrap() = StubReply::StallMidBody;
         }
     }
 
@@ -621,14 +743,33 @@ mod tests {
     }
 
     async fn stub() -> Stub {
-        let state = Arc::new(RwLock::new((200u16, String::new())));
+        let state = Arc::new(RwLock::new(StubReply::AtOnce(200u16, String::new())));
         let shared = state.clone();
         let app = axum::Router::new().route(
             "/ready",
             axum::routing::get(move || {
                 let shared = shared.clone();
                 async move {
-                    let (status, body) = shared.read().unwrap().clone();
+                    use futures::StreamExt as _;
+                    let reply = shared.read().unwrap().clone();
+                    if let StubReply::After(delay, _, _) = reply {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let (status, body) = match reply {
+                        StubReply::AtOnce(status, body) => (status, axum::body::Body::from(body)),
+                        StubReply::After(_, status, body) => (status, axum::body::Body::from(body)),
+                        StubReply::StallMidBody => {
+                            // Headers plus one chunk go out, then nothing:
+                            // the client's read times out mid-body.
+                            let first = futures::stream::once(async {
+                                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                                    b"{\"ok\": true,",
+                                ))
+                            });
+                            let stalled = first.chain(futures::stream::pending());
+                            (200, axum::body::Body::from_stream(stalled))
+                        }
+                    };
                     (
                         axum::http::StatusCode::from_u16(status).unwrap(),
                         [("content-type", "application/json")],
@@ -647,6 +788,39 @@ mod tests {
             url: format!("http://{addr}/ready"),
             _task: task,
         }
+    }
+
+    /// A one-shot server that answers with a truncated body and closes:
+    /// headers promise more bytes than ever arrive (a cut-off body, i.e.
+    /// evidence that Noite is not running).
+    async fn truncated_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ready", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut buf = vec![0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{\"ok\": true,",
+                )
+                .await;
+            // Close with the body cut off: only 12 of the promised 100
+            // bytes ever arrive.
+        });
+        url
     }
 
     fn cfg(url: &str) -> EdgeIngressConfig {
@@ -742,10 +916,14 @@ mod tests {
         for (status, body, needle) in cases {
             server.set(status, body);
             let err = ingress.probe().await.expect_err(needle);
-            assert!(err.contains(needle), "{needle}: {err}");
+            assert!(
+                matches!(err, ProbeError::BadAnswer(_)),
+                "{needle}: a wrong answer must be evidence, not silence"
+            );
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
             assert!(
                 ingress.is_ready().is_err(),
-                "a failed probe must clear the cached proof ({needle})"
+                "a bad answer must clear the cached proof ({needle})"
             );
             // Re-seed so the next case starts from a ready state.
             server.set(200, ready_json(|_| {}));
@@ -803,7 +981,8 @@ mod tests {
             .probe()
             .await
             .expect_err("list missing the connector");
-        assert!(err.contains("trusted_uids"), "{err}");
+        assert!(matches!(err, ProbeError::BadAnswer(_)), "{err}");
+        assert!(err.to_string().contains("trusted_uids"), "{err}");
         assert!(ingress.is_ready().is_err());
 
         // An empty list admits nobody.
@@ -814,7 +993,8 @@ mod tests {
             }),
         );
         let err = ingress.probe().await.expect_err("empty trusted_uids");
-        assert!(err.contains("trusted_uids"), "{err}");
+        assert!(matches!(err, ProbeError::BadAnswer(_)), "{err}");
+        assert!(err.to_string().contains("trusted_uids"), "{err}");
         assert!(ingress.is_ready().is_err());
 
         // List absent: the singular uid must still match exactly (also
@@ -826,7 +1006,8 @@ mod tests {
             }),
         );
         let err = ingress.probe().await.expect_err("singular mismatch");
-        assert!(err.contains("trusted_uid"), "{err}");
+        assert!(matches!(err, ProbeError::BadAnswer(_)), "{err}");
+        assert!(err.to_string().contains("trusted_uid"), "{err}");
         assert!(ingress.is_ready().is_err());
     }
 
@@ -846,19 +1027,218 @@ mod tests {
             }),
         });
         let err = ingress.probe().await.unwrap_err();
-        assert!(err.contains("root Outer authority"), "{err}");
+        assert!(matches!(err, ProbeError::BadAnswer(_)), "{err}");
+        assert!(err.to_string().contains("root Outer authority"), "{err}");
         assert!(ingress.is_ready().is_err());
     }
 
+    #[test]
+    fn two_silences_then_a_third_success_never_closes() {
+        // The 4 s / 2 s / 15 s arithmetic as instants, without waiting:
+        // silences at +4 and +8 still serve on the +0 proof, and the third
+        // probe, sent at +12, answers by +14 — so no instant in between
+        // ever fails, and the refreshed proof then lives its own 15 s.
+        let ingress = EdgeIngress::new(
+            EdgeIngressConfig::from_noite(
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8091",
+                1000,
+                None,
+            )
+            .unwrap(),
+        );
+        let t0 = Instant::now();
+        *ingress.proof.write().unwrap() = Some(proof_at(t0));
+        for secs in [0, 4, 8, 12, 14] {
+            assert!(
+                ingress.is_ready_at(t0 + Duration::from_secs(secs)).is_ok(),
+                "the pre-silence proof still serves at +{secs}s"
+            );
+        }
+        // The third answer lands at +14, stamped at its +12 send.
+        *ingress.proof.write().unwrap() = Some(proof_at(t0 + Duration::from_secs(12)));
+        assert!(ingress.is_ready_at(t0 + Duration::from_secs(14)).is_ok());
+        assert!(ingress.is_ready_at(t0 + Duration::from_secs(27)).is_ok());
+        assert!(ingress
+            .is_ready_at(t0 + Duration::from_millis(27_001))
+            .is_err());
+    }
+
     #[tokio::test]
-    async fn unreachable_ready_clears_the_cached_proof() {
+    async fn refused_connection_is_evidence_and_clears_at_once() {
+        // A port with no listener: Noite is not running, so the refusal
+        // clears the proof instead of keeping it.
+        let closed_url = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            format!("http://{addr}/ready")
+        };
+        let ingress = EdgeIngress::new(cfg(&closed_url));
+        // Seed a fresh proof the way a successful probe would.
+        ingress.attest_for_tests();
+        let err = ingress.probe().await.expect_err("refused");
+        assert!(matches!(err, ProbeError::BadAnswer(_)), "{err}");
+        assert!(err.to_string().contains("unreachable"), "{err}");
+        assert!(
+            ingress.is_ready().is_err(),
+            "a refused connection clears the cached proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn cut_off_body_is_evidence_and_clears_at_once() {
+        // Headers promise 100 bytes but the connection closes after 12:
+        // Noite is not running, so the cut-off body clears the proof.
+        let ingress = EdgeIngress::new(cfg(&truncated_server().await));
+        ingress.attest_for_tests();
+        let err = ingress.probe().await.expect_err("cut off");
+        assert!(matches!(err, ProbeError::BadAnswer(_)), "{err}");
+        assert!(
+            ingress.is_ready().is_err(),
+            "a cut-off body clears the cached proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_mid_body_is_silence_and_keeps_the_proof() {
+        // Headers plus one chunk arrive, then nothing: the read times out
+        // mid-body, which is no answer in time, so the proof stays.
+        let server = stub().await;
+        server.set_stall_mid_body();
+        let ingress = EdgeIngress::new(cfg(&server.url));
+        ingress.attest_for_tests();
+        let err = ingress.probe().await.expect_err("stalled");
+        assert!(matches!(err, ProbeError::NoAnswer(_)), "{err}");
+        assert!(
+            ingress.is_ready().is_ok(),
+            "a mid-body stall keeps the fresh proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_true_timeout_is_a_missing_answer_not_evidence() {
         let server = stub().await;
         let ingress = EdgeIngress::new(cfg(&server.url));
         server.set(200, ready_json(|_| {}));
         ingress.probe().await.expect("seed");
-        // Close the listener: the next probe is a transport failure.
-        drop(server);
-        assert!(ingress.probe().await.is_err());
-        assert!(ingress.is_ready().is_err());
+        // The server takes longer than PROBE_TIMEOUT to answer: the probe
+        // times out, but the proof stays.
+        server.set_delayed(
+            PROBE_TIMEOUT + Duration::from_millis(500),
+            200,
+            ready_json(|_| {}),
+        );
+        let before = Instant::now();
+        let err = ingress.probe().await.expect_err("slow answer");
+        assert!(
+            matches!(err, ProbeError::NoAnswer(_)),
+            "a timeout is silence: {err}"
+        );
+        assert!(
+            before.elapsed() < PROBE_TIMEOUT + Duration::from_secs(2),
+            "the probe gave up at the timeout instead of waiting out the server"
+        );
+        assert!(
+            ingress.is_ready().is_ok(),
+            "a timed-out probe keeps the fresh proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_answers_clear_at_once_even_right_after_a_silence() {
+        let server = stub().await;
+        let ingress = EdgeIngress::new(cfg(&server.url));
+        server.set(200, ready_json(|_| {}));
+        ingress.probe().await.expect("seed");
+        // First a silence: the proof stays.
+        server.set_delayed(
+            PROBE_TIMEOUT + Duration::from_millis(500),
+            200,
+            ready_json(|_| {}),
+        );
+        let err = ingress.probe().await.expect_err("silence");
+        assert!(matches!(err, ProbeError::NoAnswer(_)), "{err}");
+        assert!(ingress.is_ready().is_ok());
+
+        // Then evidence, without any fresh success between: every one of
+        // these clears immediately.
+        for (status, body, needle) in [
+            (503u16, ready_json(|b| b["ok"] = false.into()), "503"),
+            (200u16, ready_json(|b| b["ok"] = false.into()), "not ready"),
+            (
+                200u16,
+                ready_json(|b| b["edge_ingress"]["bind"] = "127.0.0.1:9999".into()),
+                "does not match",
+            ),
+            (
+                200u16,
+                ready_json(|b| b["edge_ingress"]["netns"] = "999".into()),
+                "netns",
+            ),
+        ] {
+            server.set(status, body);
+            let err = ingress.probe().await.expect_err(needle);
+            assert!(matches!(err, ProbeError::BadAnswer(_)), "{needle}: {err}");
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+            assert!(
+                ingress.is_ready().is_err(),
+                "a bad answer clears at once, even right after a silence ({needle})"
+            );
+            // Re-seed so the next case starts from a ready state, then go
+            // silent again so every clear lands on the heels of a silence.
+            server.set(200, ready_json(|_| {}));
+            ingress.probe().await.expect("re-seed");
+            server.set_delayed(
+                PROBE_TIMEOUT + Duration::from_millis(500),
+                200,
+                ready_json(|_| {}),
+            );
+            let err = ingress.probe().await.expect_err("silence");
+            assert!(matches!(err, ProbeError::NoAnswer(_)), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_after_silence_serves_again() {
+        let server = stub().await;
+        let ingress = EdgeIngress::new(cfg(&server.url));
+        server.set(200, ready_json(|_| {}));
+        ingress.probe().await.expect("seed");
+        server.set_delayed(
+            PROBE_TIMEOUT + Duration::from_millis(500),
+            200,
+            ready_json(|_| {}),
+        );
+        let err = ingress.probe().await.expect_err("silence");
+        assert!(matches!(err, ProbeError::NoAnswer(_)), "{err}");
+        assert!(ingress.is_ready().is_ok());
+        server.set(200, ready_json(|_| {}));
+        ingress.probe().await.expect("recovery");
+        assert!(ingress.is_ready().is_ok());
+    }
+
+    #[tokio::test]
+    async fn proof_age_counts_from_before_the_request_was_sent() {
+        let server = stub().await;
+        let ingress = EdgeIngress::new(cfg(&server.url));
+        // A slow but successful answer: it arrives before the timeout, so
+        // the probe succeeds — yet the proof is already as old as the
+        // round trip, not newborn.
+        let delay = PROBE_TIMEOUT
+            .checked_sub(Duration::from_millis(500))
+            .unwrap();
+        server.set_delayed(delay, 200, ready_json(|_| {}));
+        let sent = Instant::now();
+        let proof = ingress.probe().await.expect("slow success");
+        assert!(ingress.is_ready().is_ok());
+        assert!(
+            proof.checked_at.duration_since(sent) < Duration::from_millis(500),
+            "the proof is stamped at send, not at parse"
+        );
+        assert!(
+            proof.checked_at.elapsed() >= delay,
+            "a slow success cannot rejuvenate the proof past what it saw"
+        );
     }
 }
