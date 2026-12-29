@@ -633,7 +633,7 @@ export const uploadFiles = async (target: UploadTarget, files: readonly File[]):
  * held by anchor, so text typed or arriving meanwhile cannot move it.
  */
 export const replaceUpload = async (
-  target: UploadTarget,
+  target: Omit<UploadTarget, "select" | "spots">,
   start: number,
   file: File,
 ): Promise<void> => {
@@ -727,7 +727,6 @@ export const replaceUpload = async (
   });
 
   if (problem === null) {
-    target.select(live.file, edit.start);
     studio.note("");
     jobs.finish(id);
   } else {

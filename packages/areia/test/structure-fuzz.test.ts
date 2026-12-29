@@ -4,7 +4,7 @@ import { compileEntries } from "../src/compiler/index.ts";
 import { faultsIn } from "../src/live/merge.ts";
 import { AreiaError } from "../src/runtime/error.ts";
 import { splice } from "../src/source/splice.ts";
-import type { SourceEdit } from "../src/source/splice.ts";
+import type { SourceChange, SourceEdit } from "../src/source/splice.ts";
 import { formatMedia } from "../src/live/media.ts";
 import { insertMedia, replaceMedia } from "../src/source/media.ts";
 import {
@@ -14,7 +14,7 @@ import {
   readLayers,
   removeElement,
 } from "../src/source/structure.ts";
-import type { ElementKind, Layer, Place, StructureEdit } from "../src/source/structure.ts";
+import type { ElementKind, Layer, Place } from "../src/source/structure.ts";
 import { setStyles } from "../src/source/styling.ts";
 import { expectSound, readSample } from "./source-invariants.ts";
 
@@ -102,7 +102,7 @@ const drawEdit = (
   pick: (count: number) => number,
   property: string,
   styleValue: string | number,
-): StructureEdit => {
+): SourceChange => {
   if (kind === 0) {
     return insertElement(
       source,

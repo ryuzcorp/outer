@@ -12,7 +12,7 @@ import { isStringLiteral, jsxName, readLiteral } from "./parse.ts";
 import { Declarations, objectText, taggedKey } from "./sheet.ts";
 import type { EditOptions } from "./sheet.ts";
 import { editsOf, indentUnitOf, newlineOf, splice } from "./splice.ts";
-import type { Splice } from "./splice.ts";
+import type { SourceChange, Splice } from "./splice.ts";
 import { destination, placement } from "./structure.ts";
 import type { Place, StructureEdit } from "./structure.ts";
 import { elementAt, lockOf, readTree, tagName } from "./tree.ts";
@@ -306,7 +306,7 @@ export const replaceMedia = (
   start: number,
   path: string,
   options?: EditOptions,
-): StructureEdit => {
+): SourceChange => {
   const tree = readTree(source);
   const element = elementAt(tree, start);
 
@@ -334,9 +334,7 @@ export const replaceMedia = (
     dropUnusedImport(tree, source, oldName.name, oldName.start, oldName.end, splices);
   }
 
-  const spliced = splice(source, splices);
-
-  return { edits: editsOf(source, splices), source: spliced.source, start: spliced.marked };
+  return { edits: editsOf(source, splices), source: splice(source, splices).source };
 };
 
 /**
@@ -488,7 +486,7 @@ export const readAlt = (source: string, start: number): string | null => {
  * Set an `<img>`'s description, adding the attribute when it has none. A
  * locked picture is refused.
  */
-export const writeAlt = (source: string, start: number, value: string): StructureEdit => {
+export const writeAlt = (source: string, start: number, value: string): SourceChange => {
   const tree = readTree(source);
   const element = elementAt(tree, start);
 
@@ -499,9 +497,8 @@ export const writeAlt = (source: string, start: number, value: string): Structur
   refuse(lockOf(tree, element));
 
   const splices: Splice[] = [setAttribute(element, "alt", JSON.stringify(value))];
-  const spliced = splice(source, splices);
 
-  return { edits: editsOf(source, splices), source: spliced.source, start: spliced.marked };
+  return { edits: editsOf(source, splices), source: splice(source, splices).source };
 };
 
 /** The sound's own numbers the areia `Audio` component already carries. */
@@ -561,7 +558,7 @@ export const writeAudioProp = (
   start: number,
   prop: AudioProp,
   value: number | null,
-): StructureEdit => {
+): SourceChange => {
   const tree = readTree(source);
   const element = elementAt(tree, start);
 
@@ -577,7 +574,7 @@ export const writeAudioProp = (
 
   if (value === null) {
     if (!found) {
-      return { edits: [], source, start };
+      return { edits: [], source };
     }
 
     const space = /\s*$/u.exec(source.slice(0, found.start))?.[0].length ?? 0;
@@ -586,7 +583,5 @@ export const writeAudioProp = (
     splices = [setAttribute(element, prop, JSON.stringify(value))];
   }
 
-  const spliced = splice(source, splices);
-
-  return { edits: editsOf(source, splices), source: spliced.source, start: spliced.marked };
+  return { edits: editsOf(source, splices), source: splice(source, splices).source };
 };

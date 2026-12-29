@@ -457,6 +457,9 @@ test("Replace swaps the file in one undo step", async () => {
     .poll(() => tab.evaluate((file) => window.__studio.state().files.has(file), second))
     .toBe(true);
 
+  // The replaced picture stays selected.
+  await tab.getByRole("heading", { name: "other.png" }).waitFor();
+
   // The old file leaves when nothing else imports it; the first stays.
   await expect
     .poll(() => tab.evaluate((file) => window.__studio.state().files.has(file), greenFile))

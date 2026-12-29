@@ -536,16 +536,16 @@ export const createCommands = (context: CommandContext): Commands => {
       return;
     }
 
-    const target: UploadTarget = {
-      apply: context.applyStep,
-      board: () => board,
-      select: (found, start) => context.select(found, start),
-      spots: (source) => spotsFor(board, source, false),
-      studio,
-      tag: () => options()?.tag,
-    };
-
-    void replaceUpload(target, element.source.start, file);
+    void replaceUpload(
+      {
+        apply: context.applyStep,
+        board: () => board,
+        studio,
+        tag: () => options()?.tag,
+      },
+      element.source.start,
+      file,
+    );
   };
 
   const addArtboard = (board: Artboard, source: string): void => {
