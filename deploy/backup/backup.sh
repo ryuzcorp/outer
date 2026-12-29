@@ -30,7 +30,7 @@ done
 [ -n "$settled" ] || fail "the bucket never held still"
 
 # Read-write: a database in WAL mode does not open from a read-only mount.
-# One step, so a writer cannot restart it.
+# `VACUUM INTO` writes one consistent copy without the free pages.
 docker run --rm -i --network none --cpus 1 --cpu-shares 256 \
   -v "$NOITE_VOLUME:/noite" -v "$STAGING/host:/out" "$PYTHON_IMAGE" python3 - <<'PY'
 import os, shutil, sqlite3
@@ -38,11 +38,10 @@ import os, shutil, sqlite3
 for name in os.listdir("/out"):
     os.remove(f"/out/{name}")
 src = sqlite3.connect("/noite/noite.sqlite", timeout=30)
-dst = sqlite3.connect("/out/noite.sqlite")
-src.backup(dst)
-dst.execute("PRAGMA journal_mode=DELETE")
-assert dst.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-dst.close()
+src.execute("VACUUM INTO '/out/noite.sqlite'")
+copy = sqlite3.connect("/out/noite.sqlite")
+assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+copy.close()
 if os.path.exists("/noite/master.key"):
     shutil.copyfile("/noite/master.key", "/out/master.key")
 PY
