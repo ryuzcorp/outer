@@ -14,14 +14,13 @@ import type { StudioEnv } from "../server/auth.ts";
 import { tokenCookie } from "../server/auth.ts";
 import { authorizeRoom } from "../server/room-auth.ts";
 import {
-  cleanProjectStart,
   createProject,
   deleteProject,
   homeProps,
   projectPageResponse,
   renameProject,
 } from "../server/projects.ts";
-import type { HomeProps, ProjectStart } from "../server/projects.ts";
+import type { HomeProps, ProjectSeed, ProjectStart } from "../server/projects.ts";
 import { clearTokenCache } from "../server/studio-token.ts";
 import { buryProject, isBuried } from "../server/live/durable.ts";
 import type { KeyStore } from "../server/live/durable.ts";
@@ -109,7 +108,7 @@ const postBody = (store: FakeStore, cookie: string, body: JsonValue): Promise<Re
     }),
     env,
     store,
-    { seed: () => Promise.resolve() },
+    () => ({ seed: () => Promise.resolve() }),
   );
 
 test("creating a project stores the row and seeds the room once", async () => {
@@ -125,13 +124,13 @@ test("creating a project stores the row and seeds the room once", async () => {
     }),
     env,
     store,
-    {
+    () => ({
       seed: (id) => {
         seeded.push(id);
 
         return Promise.resolve();
       },
-    },
+    }),
   );
 
   expect(answer.status).toBe(201);
@@ -148,13 +147,13 @@ test("creating starts blank unless the body names the example", async () => {
   const cookie = signed();
   const seeded: { id: string; start: ProjectStart }[] = [];
 
-  const rooms = {
-    seed: (id: string, start: ProjectStart): Promise<void> => {
+  const seedFrom = (start: ProjectStart): ProjectSeed => ({
+    seed: (id) => {
       seeded.push({ id, start });
 
       return Promise.resolve();
     },
-  };
+  });
 
   const blanked = await createProject(
     new Request("http://studio.test/studio/projects", {
@@ -164,7 +163,7 @@ test("creating starts blank unless the body names the example", async () => {
     }),
     env,
     store,
-    rooms,
+    seedFrom,
   );
 
   expect(blanked.status).toBe(201);
@@ -180,7 +179,7 @@ test("creating starts blank unless the body names the example", async () => {
     }),
     env,
     store,
-    rooms,
+    seedFrom,
   );
 
   expect(sampled.status).toBe(201);
@@ -205,12 +204,6 @@ test("creating refuses an unknown start", async () => {
     expect(status).toBe(400);
     expect(body).toEqual({ error: 'start must be "blank" or "example"' });
   }
-
-  expect(cleanProjectStart(undefined)).toBe("blank");
-  expect(cleanProjectStart({ name: "x" })).toBe("blank");
-  expect(cleanProjectStart({ name: "x", start: "blank" })).toBe("blank");
-  expect(cleanProjectStart({ name: "x", start: "example" })).toBe("example");
-  expect(cleanProjectStart({ name: "x", start: "sample" })).toBe(null);
 });
 
 test("creating refuses strangers, bad names, and the 101st project", async () => {
@@ -331,7 +324,7 @@ test("deleting removes the row then the room, and again finishes the job", async
     }),
     env,
     store,
-    rooms,
+    () => rooms,
   );
 
   const created = await createdOf(made);

@@ -363,7 +363,10 @@ test("the documented example runs against a blank project", async () => {
 
   const updated = await call({
     account_id: "a1",
-    args: [id, [{ file: "hero.tsx", height: 800, id: "hero", op: "add", path: "/", width: 1280 }]],
+    args: [
+      id,
+      [{ file: "hero.tsx", height: 800, id: "hero", op: "add", path: "/hero", width: 1280 }],
+    ],
     key: "doc-add",
     name: "update",
   });

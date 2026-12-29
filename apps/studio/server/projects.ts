@@ -22,7 +22,7 @@ export type ProjectStart = "blank" | "example";
 
 /** What the live room must do when a project is created: write the starting content once. */
 export interface ProjectSeed {
-  readonly seed: (id: string, start: ProjectStart) => Promise<void>;
+  readonly seed: (id: string) => Promise<void>;
 }
 
 /** What the live room must do when a project is deleted: wipe storage, close sockets. */
@@ -87,32 +87,19 @@ const NameBody = Schema.Struct({ name: Schema.String });
 
 const decodeName = Schema.decodeUnknownSync(NameBody);
 
-const StartBody = Schema.Struct({ name: Schema.String, start: Schema.optional(Schema.Unknown) });
+const StartBody = Schema.Struct({
+  start: Schema.optional(Schema.Literals(["blank", "example"])),
+});
 
 const decodeStart = Schema.decodeUnknownSync(StartBody);
 
-/**
- * What a new project starts from: blank when the body names none, null
- * when it names an unknown value. One form, no alias: only `start`.
- */
-export const cleanProjectStart = (body: JsonValue | undefined): ProjectStart | null => {
-  let start: unknown;
-
-  if (body === undefined) {
-    return "blank";
-  }
-
+/** What a new project starts from: blank unless the body says otherwise, null when unknown. */
+const projectStart = (body: JsonValue): ProjectStart | null => {
   try {
-    ({ start } = decodeStart(body));
+    return decodeStart(body).start ?? "blank";
   } catch {
     return null;
   }
-
-  if (start === undefined) {
-    return "blank";
-  }
-
-  return start === "blank" || start === "example" ? start : null;
 };
 
 /**
@@ -173,7 +160,6 @@ export const createProjectRow = async (
   name: string,
   key: string | null = null,
   now: number = Date.now(),
-  start: ProjectStart = "blank",
 ): Promise<ProjectSummary> => {
   const project = {
     accountId,
@@ -225,7 +211,7 @@ export const createProjectRow = async (
   }
 
   try {
-    await rooms.seed(project.id, start);
+    await rooms.seed(project.id);
   } catch {
     await store.deleteProject(project.id, accountId);
 
@@ -240,7 +226,7 @@ export const createProject = async (
   req: Request,
   env: StudioEnv,
   store: StudioStore,
-  rooms: ProjectSeed,
+  seedFrom: (start: ProjectStart) => ProjectSeed,
 ): Promise<Response> => {
   const origin = studioOrigin(env, req);
 
@@ -272,22 +258,14 @@ export const createProject = async (
     return Response.json({ error: "a name of 1 to 80 characters is required" }, { status: 400 });
   }
 
-  const start = cleanProjectStart(body);
+  const start = projectStart(body);
 
   if (start === null) {
     return Response.json({ error: 'start must be "blank" or "example"' }, { status: 400 });
   }
 
   try {
-    const project = await createProjectRow(
-      store,
-      rooms,
-      account.accountId,
-      name,
-      null,
-      Date.now(),
-      start,
-    );
+    const project = await createProjectRow(store, seedFrom(start), account.accountId, name);
 
     return Response.json(project, { status: 201 });
   } catch (error) {

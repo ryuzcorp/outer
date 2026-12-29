@@ -83,10 +83,7 @@ const BoardAnswer = Schema.Struct({
 const decodeBoards = Schema.decodeUnknownSync(Schema.Array(BoardAnswer));
 
 /** The editor's handle, then its artboards once the room's seed lands. */
-const artboardsOf = async (
-  page: Page,
-  count: number,
-): Promise<{ id: string; name: string; path?: string }[]> => {
+const artboardsOf = async (page: Page, count: number): Promise<ReturnType<typeof decodeBoards>> => {
   await page.waitForFunction(() => window.__studio?.state !== undefined, null, {
     timeout: 60_000,
   });

@@ -13,7 +13,7 @@ Read the canvas before you edit a project. Source edits apply against the curren
 All calls take positional arguments and answer JSON. Another account's or an unknown project answers `unknown project <id>`.
 
 - `projects()` answers `[{id, name, updatedAt}]`. Start here, then pass the id as `project` to the rest.
-- `createProject(name)` answers `{id, name}`.
+- `createProject(name)` answers `{id, name}`. The project starts with one empty page: artboard `page` at `/`, file `pages/page.tsx`.
 - `canvas(project)` answers `{artboards: [{id, name, file, x, y, width, height, path, duration}], connections, open}`. `open` is the live editor tabs: who has what selected right now.
 - `files(project)` answers `string[]`: the project's file paths.
 - `read(project, file)` answers the file's text.
@@ -34,14 +34,14 @@ const c = await studio.canvas(ps[0].id);
 return c.artboards.length;
 ```
 
-Bigger: create a project, write its file, add the artboard, then screenshot to check it.
+Bigger: create a project, write a second page, add its artboard, then screenshot to check it.
 
 ```js
 const p = await studio.createProject("landing");
 await studio.write(p.id, "hero.tsx", "export default function Hero() { return <h1>Hello</h1>; }\n");
-await studio.update(p.id, [{op: "add", id: "hero", file: "hero.tsx", width: 1280, height: 800, path: "/"}]);
+await studio.update(p.id, [{op: "add", id: "hero", file: "hero.tsx", width: 1280, height: 800, path: "/hero"}]);
 const shot = await studio.screenshot(p.id);
-return { artboards: 1, missing: shot.missing };
+return shot.missing;
 ```
 
 ## Errors

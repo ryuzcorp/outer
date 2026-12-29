@@ -2160,7 +2160,6 @@ export const Studio = () => {
 
     studio.start(project);
     studio.provideShots(shotCanvas);
-    select("landing");
 
     window.addEventListener(
       "keydown",
@@ -2274,32 +2273,17 @@ export const Studio = () => {
   const state = studio.state();
 
   untrack(() => {
+    const opening = cards().values.size === 0;
     const { created, lost } = syncCards(cards(), state.manifest.artboards, selectedId());
+    const [first] = state.manifest.artboards;
+
+    if (opening && first !== undefined && selectedId() === null) {
+      queueMicrotask(() => select(first.id));
+    }
 
     // Someone removed the selected artboard, or an undo took it back.
     if (lost) {
       queueMicrotask(() => select(null));
-    }
-
-    if (created && !lost) {
-      const id = selectedId();
-
-      if (
-        id !== null &&
-        state.manifest.artboards.length > 0 &&
-        !state.manifest.artboards.some((board) => board.id === id)
-      ) {
-        // Boot names the sample's landing page, which a blank project
-        // never holds: open on landing when there is one, else on the
-        // first artboard, so a fresh page starts selected.
-        const fallback =
-          state.manifest.artboards.find((board) => board.id === "landing") ??
-          state.manifest.artboards[0];
-
-        if (fallback !== undefined) {
-          queueMicrotask(() => select(fallback.id));
-        }
-      }
     }
 
     if (created) {

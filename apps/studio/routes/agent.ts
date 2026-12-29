@@ -26,7 +26,6 @@ import { buildBlankUpdate } from "../blank.ts";
 
 const roomOf = (project: string) => getRoom("/studio/live/[project]", { params: { project } });
 
-/** Agent projects start blank too: one empty page, no new argument. */
 const seedRoom = async (id: string): Promise<void> => {
   await roomOf(id).actions.provision(id, buildBlankUpdate());
 };
