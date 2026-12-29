@@ -350,6 +350,8 @@ export const useStudio = (
           state.set({ ...state(), note: reason });
         },
         onLostText: (reason, text) => {
+          // The bar that offers the words says why; the header need not repeat it.
+          state.set({ ...state(), note: "" });
           lost?.({ reason, text });
         },
         onPresence: (entries) => {

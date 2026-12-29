@@ -492,6 +492,8 @@ test("words left out because the agent changed the text first are offered to cop
   const notice = pageA.locator("[data-lost-text]");
   await expect.poll(() => notice.textContent(), { timeout: 30_000 }).toContain("Sailing times");
   expect(await notice.textContent()).toContain("your change was left out");
+  // Said once, beside the words, and not again in the header.
+  expect(await pageA.getByText("your change was left out").count()).toBe(1);
   await expect.poll(() => source(pageA)).toContain(">Agent table<");
   await expect.poll(() => source(pageB)).toContain(">Agent table<");
   expect(await source(pageA)).not.toContain("Sailing times");

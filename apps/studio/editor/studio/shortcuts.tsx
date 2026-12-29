@@ -40,7 +40,7 @@ const SHORTCUTS = [
   ["Ctrl D", "Duplicate"],
   ["Ctrl C / X / V", "Copy, cut, paste"],
   ["Enter", "Edit text"],
-  ["Escape", "Select the parent, then nothing"],
+  ["Escape", "Select the parent, then the artboard"],
   ["Arrows", "Nudge a positioned element (Shift for 10)"],
   ["Alt Up / Down", "Reorder in layers"],
   ["Ctrl Z / Shift Ctrl Z", "Undo, redo"],

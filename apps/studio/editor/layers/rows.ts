@@ -82,7 +82,7 @@ export const isContainer = (layer: Layer, code: string): boolean => {
   );
 };
 
-export const layerKey = (path: readonly number[]): string => `l:${path.join(".")}`;
+const layerKey = (path: readonly number[]): string => `l:${path.join(".")}`;
 
 /** The row's DOM id, naming it for the tree's active descendant. */
 export const rowId = (key: string): string =>
