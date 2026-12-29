@@ -75,3 +75,15 @@ export {
   badWindowsSegment,
   checkProjectPath,
 } from "./paths.ts";
+
+export {
+  MAX_MEDIA_BYTES,
+  SNIFF_BYTES,
+  formatMedia,
+  mediaPath,
+  mediaTypeOf,
+  parseMedia,
+  sniffMedia,
+} from "./media.ts";
+
+export type { MediaRef, MediaType } from "./media.ts";
