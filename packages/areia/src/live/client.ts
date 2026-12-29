@@ -586,6 +586,82 @@ export class StudioClient {
     });
   }
 
+  /**
+   * New files, removed files and text edits as the person's own change, in
+   * one undo step. A media line is never rewritten through here, only
+   * added whole or removed whole; the room still refuses what it dislikes.
+   * Answers why not, or null. Nothing applies on a refusal.
+   */
+  applyFileStep({
+    create,
+    edits,
+    remove,
+  }: {
+    readonly create: readonly { readonly file: string; readonly text: string }[];
+    readonly edits: readonly TextEdit[];
+    readonly remove: readonly string[];
+  }): string | null {
+    for (const { file } of create) {
+      const problem = this.newFileProblem(file);
+
+      if (problem !== null) {
+        return problem;
+      }
+    }
+
+    for (const file of remove) {
+      if (!filesOf(this.doc).has(file)) {
+        return `no file ${file} in the project`;
+      }
+    }
+
+    const from = this.outbox.length;
+    const before = Y.encodeStateVector(this.doc);
+    this.localUndo.stopCapturing();
+
+    let problem: string | null = null;
+
+    this.doc.transact(() => {
+      for (const file of remove) {
+        filesOf(this.doc).delete(file);
+      }
+
+      for (const { file, text } of create) {
+        if (problem === null) {
+          problem = this.insertFile(file, text);
+        }
+      }
+
+      if (problem === null && edits.length > 0) {
+        applyTextEdits(this.doc, this.whole(edits), this.origin);
+      }
+    }, this.origin);
+
+    // The step's own edits may repoint the last importer away: judge the
+    // removals by the files as the step leaves them, not as they were.
+    if (problem === null) {
+      for (const file of remove) {
+        const user = this.userOf(file);
+
+        if (user !== null) {
+          problem = `${file} is still used by ${user}`;
+
+          break;
+        }
+      }
+    }
+
+    if (problem === null) {
+      this.localUndo.stopCapturing();
+      this.flush();
+    } else if (!vectorsEqual(before, Y.encodeStateVector(this.doc))) {
+      this.localUndo.undo();
+      this.joinFrom(from);
+    }
+
+    return problem;
+  }
+
   /** A new artboard with its new file, undone together in one step. */
   addArtboard({
     artboard,

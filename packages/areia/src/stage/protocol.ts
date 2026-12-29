@@ -52,8 +52,8 @@ const MAX_TOTAL_BYTES = 40_000_000;
 
 /** Imported files ride the load as data URLs: bounded in count and total,
  * like modules, so a shared project cannot flood a viewer frame by frame. */
-const MAX_ASSETS = 200;
-const MAX_ASSET_BYTES = 40_000_000;
+export const MAX_ASSETS = 200;
+export const MAX_ASSET_BYTES = 40_000_000;
 const MAX_CSS_BYTES = 8_000_000;
 const MAX_SNAPSHOT_SCALE = 4;
 

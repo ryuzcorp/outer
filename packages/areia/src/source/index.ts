@@ -10,6 +10,21 @@ export { readElements } from "./elements.ts";
 
 export type { SourceElement } from "./elements.ts";
 
+export {
+  AUDIO_PROPS,
+  displayMediaName,
+  insertMedia,
+  mediaName,
+  mediaSpecifier,
+  readAlt,
+  readAudioProps,
+  replaceMedia,
+  writeAlt,
+  writeAudioProp,
+} from "./media.ts";
+
+export type { AudioProp, MediaKind } from "./media.ts";
+
 export { readStyle, writeStyle } from "./style.ts";
 
 export type { StyleValue } from "./style.ts";

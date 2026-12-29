@@ -5,6 +5,8 @@ import { faultsIn } from "../src/live/merge.ts";
 import { AreiaError } from "../src/runtime/error.ts";
 import { splice } from "../src/source/splice.ts";
 import type { SourceEdit } from "../src/source/splice.ts";
+import { formatMedia } from "../src/live/media.ts";
+import { insertMedia, replaceMedia } from "../src/source/media.ts";
 import {
   duplicateElement,
   insertElement,
@@ -12,7 +14,7 @@ import {
   readLayers,
   removeElement,
 } from "../src/source/structure.ts";
-import type { ElementKind, Place, StructureEdit } from "../src/source/structure.ts";
+import type { ElementKind, Layer, Place, StructureEdit } from "../src/source/structure.ts";
 import { setStyles } from "../src/source/styling.ts";
 import { expectSound, readSample } from "./source-invariants.ts";
 
@@ -83,9 +85,68 @@ const expectEditsSound = (before: string, edits: readonly SourceEdit[], after: s
   ).toBe(after);
 };
 
+/** Every `<img>` start in the tree, for the replace operation to find. */
+const picturesOf = (layers: readonly Layer[]): number[] =>
+  layers.flatMap((layer) => [
+    ...(layer.tag === "img" ? [layer.start] : []),
+    ...picturesOf(layer.children),
+  ]);
+
+/** One seeded operation of the fuzz: media included, refusal for locked. */
+const drawEdit = (
+  kind: number,
+  source: string,
+  file: string,
+  target: number,
+  starts: readonly number[],
+  pick: (count: number) => number,
+  property: string,
+  styleValue: string | number,
+): StructureEdit => {
+  if (kind === 0) {
+    return insertElement(
+      source,
+      KINDS[pick(KINDS.length)] ?? "box",
+      target,
+      PLACES[pick(3)] ?? "after",
+    );
+  }
+
+  if (kind === 1) {
+    return moveElement(
+      source,
+      target,
+      starts[pick(starts.length)] ?? 0,
+      PLACES[pick(3)] ?? "after",
+    );
+  }
+
+  if (kind === 2) {
+    return duplicateElement(source, target);
+  }
+
+  if (kind === 3) {
+    return removeElement(source, target);
+  }
+
+  if (kind === 6) {
+    const pictures = picturesOf(readLayers(source));
+
+    return pictures.length === 0
+      ? removeElement(source, target)
+      : replaceMedia(source, file, pictures[pick(pictures.length)] ?? target, "media/fuzz-b.mp3");
+  }
+
+  return setStyles(source, target, { [property]: styleValue });
+};
+
 test("seeded structure operations keep the file sound and exactly spliced", () => {
   const file = "pages/pricing.tsx";
-  const files = readSample();
+
+  const files = readSample()
+    .set("media/fuzz-a.png", formatMedia({ hash: "a".repeat(64), size: 42, type: "image/png" }))
+    .set("media/fuzz-b.mp3", formatMedia({ hash: "b".repeat(64), size: 43, type: "audio/mpeg" }));
+
   const first = files.get(file) ?? "";
   const draw = seedOf(20_261_228);
   const pick = (count: number): number => Math.floor(draw() * count);
@@ -104,31 +165,20 @@ test("seeded structure operations keep the file sound and exactly spliced", () =
     const target = starts[pick(starts.length)] ?? 0;
 
     try {
-      const kind = pick(6);
+      const kind = pick(8);
       const [property, styleValue] = STYLES[pick(STYLES.length)] ?? ["opacity", 0.5];
-      let edit: StructureEdit;
 
-      if (kind === 0) {
-        edit = insertElement(
-          source,
-          KINDS[pick(KINDS.length)] ?? "box",
-          target,
-          PLACES[pick(3)] ?? "after",
-        );
-      } else if (kind === 1) {
-        edit = moveElement(
-          source,
-          target,
-          starts[pick(starts.length)] ?? 0,
-          PLACES[pick(3)] ?? "after",
-        );
-      } else if (kind === 2) {
-        edit = duplicateElement(source, target);
-      } else if (kind === 3) {
-        edit = removeElement(source, target);
-      } else {
-        edit = setStyles(source, target, { [property]: styleValue });
-      }
+      const edit =
+        kind === 5
+          ? insertMedia(
+              source,
+              file,
+              step % 2 === 0 ? "image" : "sound",
+              step % 2 === 0 ? "media/fuzz-a.png" : "media/fuzz-b.mp3",
+              target,
+              PLACES[pick(PLACES.length)] ?? "after",
+            )
+          : drawEdit(kind, source, file, target, starts, pick, property, styleValue);
 
       const { edits, source: next } = edit;
 

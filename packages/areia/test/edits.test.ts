@@ -6,7 +6,7 @@ import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
 import { AreiaError } from "../src/runtime/error.ts";
-import { applyTextEdits, textOf } from "../src/live/doc.ts";
+import { applyTextEdits, diffToEdits, textOf } from "../src/live/doc.ts";
 import { faultsIn } from "../src/live/merge.ts";
 import { wholeValues } from "../src/live/values.ts";
 import { lineStartOf, splice } from "../src/source/splice.ts";
@@ -155,4 +155,28 @@ test("words changed elsewhere and marks on other elements survive every move", (
       expect(merged.slice(position?.index).startsWith(opening), opening).toBe(true);
     }
   }
+});
+
+test("a diff that reuses text across lines round-trips through widening", () => {
+  // Adding a second import beside one that names the same module: the diff
+  // reuses the old line's words, and widening must not slide the pieces
+  // apart.
+  const before = `import { Clip } from "areia";\n\nexport default function Motion() {\n  return <div />;\n}\n`;
+  const after = `import { Clip, Audio as Audio_x } from "areia";\nimport tone_x from "../media/tone.wav";\n\nexport default function Motion() {\n  return <div />;\n}\n`;
+  const file = "motion/countdown.tsx";
+  const edits = diffToEdits(file, before, after);
+  const doc = new Y.Doc();
+  const text = new Y.Text(before);
+  doc.getMap("files").set(file, text);
+
+  applyTextEdits(
+    doc,
+    wholeValues(
+      file,
+      before,
+      edits.map((edit) => ({ ...edit })),
+    ).map((edit) => ({ ...edit })),
+  );
+
+  expect(text.toString()).toBe(after);
 });

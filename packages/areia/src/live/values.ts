@@ -59,13 +59,19 @@ const slid = (
  * at the previous one's closing bracket, so two people editing side by side
  * cannot split each other's tags.
  */
-const onLines = (text: string, edit: TextEdit): TextEdit => {
+const onLines = (text: string, edit: TextEdit, low: number, high: number): TextEdit => {
   if (edit.insert !== "" && edit.end !== edit.start) {
     return edit;
   }
 
   for (const step of [-1, 1] as const) {
     for (let moved: TextEdit | null = edit; moved !== null; moved = slid(text, moved, step)) {
+      // Another change owns past the fence: sliding across it would land
+      // one change's text inside the other's.
+      if (moved.start < low || moved.end > high) {
+        break;
+      }
+
       const lines = moved.insert === "" ? text.slice(moved.start, moved.end) : moved.insert;
 
       if ((moved.start === 0 || text[moved.start - 1] === "\n") && lines.endsWith("\n")) {
@@ -94,16 +100,25 @@ export const wholeValues = (
 
   const widened = new Map<Value, TextEdit[]>();
   const kept: TextEdit[] = [];
+  const ordered = [...edits].toSorted((a, b) => a.start - b.start || a.end - b.end);
 
   for (const edit of edits) {
+    const at = ordered.indexOf(edit);
+    // The neighboring changes fence this one in: nothing it becomes may
+    // reach over them.
+    const low = at <= 0 ? 0 : (ordered[at - 1]?.end ?? 0);
+
+    const high =
+      at === -1 || at >= ordered.length - 1 ? text.length : (ordered[at + 1]?.start ?? text.length);
+
     const [inside] = values
       .filter((value) => holds(value, edit))
       .toSorted((a, b) => a.end - a.start - (b.end - b.start));
 
-    if (inside) {
+    if (inside && inside.start >= low && inside.end <= high) {
       widened.set(inside, [...(widened.get(inside) ?? []), edit]);
     } else {
-      kept.push(onLines(text, edit));
+      kept.push(onLines(text, edit, low, high));
     }
   }
 

@@ -12,11 +12,48 @@ export interface CompiledProject {
   readonly modules: ReadonlyMap<string, string>;
   /** Paths of imported images, fonts, audio and other non-code files. */
   readonly assets: readonly string[];
+  /** Resolved file dependencies by path, in discovery order. */
+  readonly graph: ReadonlyMap<string, readonly string[]>;
   readonly css: string;
   readonly entry: string;
   /** Per-file compile errors when `isolate` keeps other artboards alive. */
   readonly errors?: ReadonlyMap<string, string>;
 }
+
+/** Whether a project file is an asset: anything the compiler does not build. */
+export const isAssetPath = (path: string): boolean =>
+  !/\.tsx?$/u.test(path) && !path.endsWith(".css");
+
+/** Every file one entry reaches, following the compiled import graph. */
+export const closureOf = (
+  graph: ReadonlyMap<string, readonly string[]>,
+  entry: string,
+): string[] => {
+  const seen = new Set<string>([entry]);
+  const queue = [entry];
+  const files: string[] = [];
+
+  while (queue.length > 0) {
+    const path = queue.pop() ?? "";
+    files.push(path);
+
+    for (const dep of graph.get(path) ?? []) {
+      if (!seen.has(dep)) {
+        seen.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+
+  return files;
+};
+
+/**
+ * The asset paths one entry reaches, following the compiled import graph:
+ * each frame loads only these, instead of every asset of the project.
+ */
+export const assetsOfEntry = (compiled: CompiledProject, entry: string): string[] =>
+  closureOf(compiled.graph, entry).filter(isAssetPath);
 
 export interface CompileOptions {
   /** Isolate a broken file to its own module instead of aborting the build. */
@@ -359,9 +396,13 @@ export const compileEntries = (
 
   const css = [...styles, stylex.processStylexRules(rules, { useLayers: true })].join("\n");
 
+  const graph = new Map<string, readonly string[]>(
+    [...fresh].map(([path, module]) => [path, module.deps] as const),
+  );
+
   if (errors.size > 0) {
-    return { assets, css, entry: first, errors, modules };
+    return { assets, css, entry: first, errors, graph, modules };
   }
 
-  return { assets, css, entry: first, modules };
+  return { assets, css, entry: first, graph, modules };
 };

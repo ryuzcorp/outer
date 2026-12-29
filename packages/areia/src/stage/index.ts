@@ -33,6 +33,8 @@ export {
   type FrameBox,
   type FrameMessage,
   type FrameStyle,
+  MAX_ASSETS,
+  MAX_ASSET_BYTES,
   MAX_PICTURE_SIDE,
   MAX_SHOT_PIXELS,
   dropKindOf,
