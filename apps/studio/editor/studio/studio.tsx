@@ -2281,6 +2281,27 @@ export const Studio = () => {
       queueMicrotask(() => select(null));
     }
 
+    if (created && !lost) {
+      const id = selectedId();
+
+      if (
+        id !== null &&
+        state.manifest.artboards.length > 0 &&
+        !state.manifest.artboards.some((board) => board.id === id)
+      ) {
+        // Boot names the sample's landing page, which a blank project
+        // never holds: open on landing when there is one, else on the
+        // first artboard, so a fresh page starts selected.
+        const fallback =
+          state.manifest.artboards.find((board) => board.id === "landing") ??
+          state.manifest.artboards[0];
+
+        if (fallback !== undefined) {
+          queueMicrotask(() => select(fallback.id));
+        }
+      }
+    }
+
     if (created) {
       // Writers ran before these records existed (boot selects before the
       // first records), so re-mirror the current sources onto newcomers.
