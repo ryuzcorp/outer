@@ -1546,11 +1546,21 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
         // Initial policy: a full reconcile that renders the plan's values. A
         // second call is a read-only no-op (idempotent retry path).
         hosted
-            .apply_plan_limits("free", Visibility::Unlisted, false, Reader::Service)
+            .apply_plan_limits(
+                "free",
+                Visibility::Unlisted,
+                false,
+                Reader::Action("contract:limits"),
+            )
             .await
             .expect("apply_plan_limits failed");
         hosted
-            .apply_plan_limits("free", Visibility::Unlisted, false, Reader::Service)
+            .apply_plan_limits(
+                "free",
+                Visibility::Unlisted,
+                false,
+                Reader::Action("contract:limits"),
+            )
             .await
             .expect("the reconcile retry failed");
         let limits = hosted

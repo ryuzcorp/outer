@@ -36,20 +36,15 @@ const LABEL_MAX_BYTES: usize = 64;
 /// (`Arc::strong_count == 1`) are pruned.
 const KEY_LOCK_LIMIT: usize = 512;
 
-/// Who a Noite project read is for. Background loops (policy reconcile,
-/// error-spike sweep) read through the service grant's `instance:projects`
-/// — Noite gates every one of these reads on `require_project_read`, which
-/// that scope satisfies — so they mint no per-app grant and write no extra
-/// grant-audit row. One user action reads through its own labeled
-/// `project:read` grant instead, so a bug on one path cannot reach another
-/// app and the audit trail names the action. Each read addresses its own
-/// project id in the URL either way.
+/// Who a Noite project read is for. The service grant reads only what an
+/// instance scope of its own covers; everything else, and every read a
+/// person or agent asked for, goes through a labeled `project:read` grant,
+/// so the audit trail names the action.
 #[derive(Debug, Clone, Copy)]
 pub enum Reader<'a> {
-    /// A background loop: the long-lived instance bearer.
+    /// A background loop reading what an instance scope covers.
     Service,
-    /// One user action: mint (or reuse the cached) `project:read` grant
-    /// with this audit label.
+    /// Mint (or reuse the cached) `project:read` grant with this audit label.
     Action(&'a str),
 }
 

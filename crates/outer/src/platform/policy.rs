@@ -713,7 +713,7 @@ async fn apply_app(
     // writes.
     let desired = crate::apps::serving::noite_state(app).to_string();
     let current = settings
-        .get_state(Reader::Service)
+        .get_state(Reader::Action("admin:reconcile"))
         .await
         .context("reading hosted state")?;
     if current.state != desired {
@@ -725,7 +725,12 @@ async fn apply_app(
 
     // 3. Plan limits and indexing.
     settings
-        .apply_plan_limits(plan, app.visibility, app.always_on, Reader::Service)
+        .apply_plan_limits(
+            plan,
+            app.visibility,
+            app.always_on,
+            Reader::Action("admin:reconcile"),
+        )
         .await
         .context("reconciling hosted limits")?;
 
@@ -1523,7 +1528,7 @@ mod reconcile_tests {
     }
 
     #[tokio::test]
-    async fn converged_round_writes_nothing_and_mints_nothing() {
+    async fn a_converged_round_writes_no_labels() {
         let (_dir, pool) = pool().await;
         seed(&pool).await;
         // The stub already carries this app's owner and id: the labels
@@ -1542,10 +1547,6 @@ mod reconcile_tests {
         assert!(
             !calls.has("PATCH", "/labels"),
             "matching labels skip the write"
-        );
-        assert!(
-            !calls.has("POST", "/api/v1/grants"),
-            "background convergence reads ride the service grant"
         );
     }
 

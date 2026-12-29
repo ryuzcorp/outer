@@ -1088,7 +1088,12 @@ pub async fn provision_hosted_project(
             noite_project_id: Some(hosted_id.clone()),
         },
     )
-    .apply_plan_limits(&plan, visibility, always_on, Reader::Service)
+    .apply_plan_limits(
+        &plan,
+        visibility,
+        always_on,
+        Reader::Action("admin:provision"),
+    )
     .await
     .map_err(|err| anyhow::anyhow!("applying the hosted project's initial limits: {err:#}"))?;
     // Record the hosted id on the row with the same compare a lifecycle

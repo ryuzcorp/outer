@@ -6,8 +6,8 @@
 //! Triggers run where they fit: deploy failures inline after the pipeline
 //! result in [`crate::mcp::tools::run_deploy`], quota thresholds inline
 //! after a successful `commit` claim, and spikes in a [`spawn_sweep`]
-//! loop over each app's hosted error issues (Noite telemetry read through
-//! the service grant, never the local tables). Every send is debounced
+//! loop over each app's hosted error issues (Noite telemetry read with a
+//! project-scoped grant, never the local tables). Every send is debounced
 //! through `alert_send` and gated by the per-account `alert_prefs` row
 //! (absent means all on), except the inactivity reminders: those fire
 //! at most once each, gated by the `app.inactivity_notices` bitmask the
@@ -1250,8 +1250,8 @@ fn quiet_messages(
     out
 }
 
-/// One sweep tick: for every app, read its open errors from Noite through
-/// the service grant (no per-app mint) and mail the owner when a spike rule fires
+/// One sweep tick: for every app, read its open errors from Noite with a
+/// project-scoped read grant and mail the owner when a spike rule fires
 /// (at most one email per app per 6 h). Never raises: a failed app list,
 /// a native row with no hosted project, a hosted fetch failure, a prefs
 /// or debounce lookup failure, or a missing owner each skip only that
@@ -1293,7 +1293,7 @@ pub async fn check_error_spikes(
             &backend,
             Some("open"),
             None,
-            crate::platform::Reader::Service,
+            crate::platform::Reader::Action("alerts:error_spike"),
         )
         .await
         {
@@ -1389,9 +1389,9 @@ pub async fn check_error_spikes(
 }
 
 /// Run [`check_error_spikes`] every `every`; each tick logs and continues.
-/// `noite` is the shared hosted client: the sweep reads every app's
-/// errors through its service grant (no per-project mint), so without one
-/// (a native-only boot) each tick logs and sends nothing.
+/// `noite` is the shared hosted client: the sweep mints a per-project
+/// read grant from it for every app, so without one (a native-only boot)
+/// each tick logs and sends nothing.
 pub fn spawn_sweep(
     pool: SqlitePool,
     sender: EmailSender,
@@ -2315,10 +2315,6 @@ mod tests {
             spike_sends(&pool, "app1").await,
             2,
             "debounce expires after 6 h"
-        );
-        assert!(
-            stub.state.minted_grants().await.is_empty(),
-            "the spike sweep reads through the service grant and mints nothing"
         );
     }
 
