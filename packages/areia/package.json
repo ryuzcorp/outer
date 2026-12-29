@@ -18,6 +18,7 @@
     "./error": "./src/runtime/error.ts",
     "./project": "./src/project.ts",
     "./source": "./src/source/index.ts",
+    "./source/artboard": "./src/source/artboard.ts",
     "./stage": "./src/stage/index.ts",
     "./stage/artboard-host": "./src/stage/artboard-host.ts",
     "./stage/export": "./src/stage/export.ts",

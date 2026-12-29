@@ -14,13 +14,14 @@ import type { StudioEnv } from "../server/auth.ts";
 import { tokenCookie } from "../server/auth.ts";
 import { authorizeRoom } from "../server/room-auth.ts";
 import {
+  cleanProjectStart,
   createProject,
   deleteProject,
   homeProps,
   projectPageResponse,
   renameProject,
 } from "../server/projects.ts";
-import type { HomeProps } from "../server/projects.ts";
+import type { HomeProps, ProjectStart } from "../server/projects.ts";
 import { clearTokenCache } from "../server/studio-token.ts";
 import { buryProject, isBuried } from "../server/live/durable.ts";
 import type { KeyStore } from "../server/live/durable.ts";
@@ -97,9 +98,12 @@ const createdOf = async (response: Response): Promise<{ id: string; name: string
   decodeCreated(await response.json());
 
 const post = (store: FakeStore, cookie: string, name: JsonValue): Promise<Response> =>
+  postBody(store, cookie, { name });
+
+const postBody = (store: FakeStore, cookie: string, body: JsonValue): Promise<Response> =>
   createProject(
     new Request("http://studio.test/studio/projects", {
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(body),
       headers: { "Content-Type": "application/json", cookie },
       method: "POST",
     }),
@@ -137,6 +141,76 @@ test("creating a project stores the row and seeds the room once", async () => {
   expect(created.id).toMatch(/^[a-z0-9]{16}$/u);
   expect(seeded).toEqual([created.id]);
   expect(store.projects.get(created.id)?.accountId).toBe("acct-1");
+});
+
+test("creating starts blank unless the body names the example", async () => {
+  const store = fakeStore();
+  const cookie = signed();
+  const seeded: { id: string; start: ProjectStart }[] = [];
+
+  const rooms = {
+    seed: (id: string, start: ProjectStart): Promise<void> => {
+      seeded.push({ id, start });
+
+      return Promise.resolve();
+    },
+  };
+
+  const blanked = await createProject(
+    new Request("http://studio.test/studio/projects", {
+      body: JSON.stringify({ name: "Blank" }),
+      headers: { "Content-Type": "application/json", cookie },
+      method: "POST",
+    }),
+    env,
+    store,
+    rooms,
+  );
+
+  expect(blanked.status).toBe(201);
+
+  const blankedCreated = await createdOf(blanked);
+  expect(seeded).toEqual([{ id: blankedCreated.id, start: "blank" }]);
+
+  const sampled = await createProject(
+    new Request("http://studio.test/studio/projects", {
+      body: JSON.stringify({ name: "Sampled", start: "example" }),
+      headers: { "Content-Type": "application/json", cookie },
+      method: "POST",
+    }),
+    env,
+    store,
+    rooms,
+  );
+
+  expect(sampled.status).toBe(201);
+
+  const sampledCreated = await createdOf(sampled);
+  expect(seeded[1]).toEqual({ id: sampledCreated.id, start: "example" });
+});
+
+test("creating refuses an unknown start", async () => {
+  const store = fakeStore();
+  const cookie = signed();
+
+  const refused = await Promise.all(
+    ["sample", "Sample", "", 42, null].map(async (start) => {
+      const answer = await postBody(store, cookie, { name: "x", start });
+
+      return { body: await answer.json(), status: answer.status };
+    }),
+  );
+
+  for (const { body, status } of refused) {
+    expect(status).toBe(400);
+    expect(body).toEqual({ error: 'start must be "blank" or "example"' });
+  }
+
+  expect(cleanProjectStart(undefined)).toBe("blank");
+  expect(cleanProjectStart({ name: "x" })).toBe("blank");
+  expect(cleanProjectStart({ name: "x", start: "blank" })).toBe("blank");
+  expect(cleanProjectStart({ name: "x", start: "example" })).toBe("example");
+  expect(cleanProjectStart({ name: "x", start: "sample" })).toBe(null);
 });
 
 test("creating refuses strangers, bad names, and the 101st project", async () => {

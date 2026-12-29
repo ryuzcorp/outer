@@ -243,7 +243,7 @@ const awaitFrameText = async (page: Page, id: string, want: string): Promise<voi
 };
 
 test("two tabs share one live project, and presence sees both", async () => {
-  const id = await provision(base(), pageA, PROJECT);
+  const id = await provision(base(), pageA, PROJECT, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -293,7 +293,7 @@ test("two tabs share one live project, and presence sees both", async () => {
 }, 240_000);
 
 test("every guest on one artboard stays readable, never your own", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-guests`);
+  const id = await provision(base(), pageA, `${PROJECT}-guests`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -356,7 +356,7 @@ test("every guest on one artboard stays readable, never your own", async () => {
 }, 240_000);
 
 test("a person text edit and drag reach the other tab", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-move`);
+  const id = await provision(base(), pageA, `${PROJECT}-move`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -401,7 +401,7 @@ test("a person text edit and drag reach the other tab", async () => {
 }, 240_000);
 
 test("thirty agent edits land on pixels; latency p50 and p95", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-latency`);
+  const id = await provision(base(), pageA, `${PROJECT}-latency`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -459,7 +459,7 @@ test("thirty agent edits land on pixels; latency p50 and p95", async () => {
 }, 600_000);
 
 test("an agent artboard appears on both tabs", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-board`);
+  const id = await provision(base(), pageA, `${PROJECT}-board`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -508,7 +508,7 @@ test("an agent artboard appears on both tabs", async () => {
 }, 240_000);
 
 test("a broken file keeps the last good version and says so, then repairs", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-broken`);
+  const id = await provision(base(), pageA, `${PROJECT}-broken`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -561,7 +561,7 @@ test("a broken file keeps the last good version and says so, then repairs", asyn
 }, 240_000);
 
 test("the server dies and comes back; tabs recover by signing in again", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-kill`);
+  const id = await provision(base(), pageA, `${PROJECT}-kill`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -593,7 +593,7 @@ test("the server dies and comes back; tabs recover by signing in again", async (
   await signIn(base(), pageA);
   await signIn(base(), pageB);
 
-  const again = await provision(base(), pageA, `${PROJECT}-kill`);
+  const again = await provision(base(), pageA, `${PROJECT}-kill`, "example");
   expect(again).not.toBe(id);
 
   await openTab(pageA, again);
@@ -607,7 +607,7 @@ test("the server dies and comes back; tabs recover by signing in again", async (
 }, 300_000);
 
 test("undo per person and undo what the agent did", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-undo`);
+  const id = await provision(base(), pageA, `${PROJECT}-undo`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -670,7 +670,7 @@ test("undo per person and undo what the agent did", async () => {
 }, 240_000);
 
 test("an open text editor survives an agent edit of the same file", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-overlay`);
+  const id = await provision(base(), pageA, `${PROJECT}-overlay`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -737,7 +737,7 @@ test("an open text editor survives an agent edit of the same file", async () => 
 }, 240_000);
 
 test("both tabs, the server and the exported files are identical", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-final`);
+  const id = await provision(base(), pageA, `${PROJECT}-final`, "example");
 
   await openTab(pageA, id);
   await openTab(pageB, id);
@@ -796,7 +796,7 @@ test("both tabs, the server and the exported files are identical", async () => {
 
 /** One simultaneous-open race: both tabs navigate before either syncs. */
 const raceOnce = async (run: number): Promise<void> => {
-  const id = await provision(base(), pageA, `${PROJECT}-race-${String(run)}`);
+  const id = await provision(base(), pageA, `${PROJECT}-race-${String(run)}`, "example");
 
   // Both tabs navigate before either syncs: the room seeds once, and the
   // tabs share it instead of each writing their own.
@@ -883,7 +883,7 @@ const seenBy = async (page: Page, id: string, ids: readonly string[]) => {
 };
 
 test("an agent sees every artboard as it is now, or is told which it does not", async () => {
-  const id = await provision(base(), pageA, `${PROJECT}-shot`);
+  const id = await provision(base(), pageA, `${PROJECT}-shot`, "example");
 
   const add = async (name: string, body: string, x: number, size: number): Promise<void> => {
     await tool(id, "edit_artboard", {
@@ -944,7 +944,7 @@ test("two tabs opening a fresh project at once see one version", async () => {
 
 test("creating twice makes two projects; edits stay in the first", async () => {
   const name = `${PROJECT}-reprovision`;
-  const first = await provision(base(), pageA, name);
+  const first = await provision(base(), pageA, name, "example");
 
   await openTab(pageA, first);
 
@@ -974,7 +974,7 @@ test("creating twice makes two projects; edits stay in the first", async () => {
   // The second create mints a new address instead of reusing one: its
   // seed stands alone at version 1, and the first project's edit is
   // untouched on every tab that opens it afterwards.
-  const second = await provision(base(), pageA, name);
+  const second = await provision(base(), pageA, name, "example");
   expect(second).not.toBe(first);
 
   await openTab(pageB, second);

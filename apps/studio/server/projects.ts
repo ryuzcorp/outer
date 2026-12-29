@@ -17,9 +17,12 @@ import { currentAccount } from "./signin.ts";
 import { BodyError, readJsonBody } from "./live/body.ts";
 import { MAX_PROJECT_BODY_BYTES } from "./live/limits.ts";
 
+/** What a new project starts from: blank (one empty page), or the example. */
+export type ProjectStart = "blank" | "example";
+
 /** What the live room must do when a project is created: write the starting content once. */
 export interface ProjectSeed {
-  readonly seed: (id: string) => Promise<void>;
+  readonly seed: (id: string, start: ProjectStart) => Promise<void>;
 }
 
 /** What the live room must do when a project is deleted: wipe storage, close sockets. */
@@ -84,6 +87,34 @@ const NameBody = Schema.Struct({ name: Schema.String });
 
 const decodeName = Schema.decodeUnknownSync(NameBody);
 
+const StartBody = Schema.Struct({ name: Schema.String, start: Schema.optional(Schema.Unknown) });
+
+const decodeStart = Schema.decodeUnknownSync(StartBody);
+
+/**
+ * What a new project starts from: blank when the body names none, null
+ * when it names an unknown value. One form, no alias: only `start`.
+ */
+export const cleanProjectStart = (body: JsonValue | undefined): ProjectStart | null => {
+  let start: unknown;
+
+  if (body === undefined) {
+    return "blank";
+  }
+
+  try {
+    ({ start } = decodeStart(body));
+  } catch {
+    return null;
+  }
+
+  if (start === undefined) {
+    return "blank";
+  }
+
+  return start === "blank" || start === "example" ? start : null;
+};
+
 /**
  * A project name from an HTTP or MCP body: trimmed, then the shared
  * `checkName` rules, 1 to 80 characters. Null when it is not a string,
@@ -142,6 +173,7 @@ export const createProjectRow = async (
   name: string,
   key: string | null = null,
   now: number = Date.now(),
+  start: ProjectStart = "blank",
 ): Promise<ProjectSummary> => {
   const project = {
     accountId,
@@ -193,7 +225,7 @@ export const createProjectRow = async (
   }
 
   try {
-    await rooms.seed(project.id);
+    await rooms.seed(project.id, start);
   } catch {
     await store.deleteProject(project.id, accountId);
 
@@ -240,8 +272,22 @@ export const createProject = async (
     return Response.json({ error: "a name of 1 to 80 characters is required" }, { status: 400 });
   }
 
+  const start = cleanProjectStart(body);
+
+  if (start === null) {
+    return Response.json({ error: 'start must be "blank" or "example"' }, { status: 400 });
+  }
+
   try {
-    const project = await createProjectRow(store, rooms, account.accountId, name);
+    const project = await createProjectRow(
+      store,
+      rooms,
+      account.accountId,
+      name,
+      null,
+      Date.now(),
+      start,
+    );
 
     return Response.json(project, { status: 201 });
   } catch (error) {

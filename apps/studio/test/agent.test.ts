@@ -261,6 +261,9 @@ test("the nine calls run against a real room, with the key honored", async () =>
   // SAFETY: canvas answers artboards, connections and the open list.
   const seeded = seededResponse.value as { artboards: { id: string }[] };
 
+  // Agent projects start blank: the one empty page, nothing else.
+  expect(seeded.artboards.map((artboard) => artboard.id)).toEqual(["page"]);
+
   const drawn = await answerOf(
     await at(
       "update",
@@ -332,6 +335,51 @@ test("the nine calls run against a real room, with the key honored", async () =>
   expect(malformed).toEqual({ error: "unknown project -agent-limits-" });
 });
 
+test("the documented example runs against a blank project", async () => {
+  const created = await call({
+    account_id: "a1",
+    args: ["landing"],
+    key: "doc-create",
+    name: "createProject",
+  });
+
+  expect(created.status).toBe(200);
+
+  const createdAnswer = await answerOf(created);
+
+  // SAFETY: createProject answers the new project's id and name.
+  const project = createdAnswer.value as { id: string; name: string };
+
+  const { id } = project;
+
+  const written = await call({
+    account_id: "a1",
+    args: [id, "hero.tsx", "export default function Hero() { return <h1>Hello</h1>; }\n"],
+    key: "doc-write",
+    name: "write",
+  });
+
+  expect(await answerOf(written)).toEqual({ value: { file: "hero.tsx" } });
+
+  const updated = await call({
+    account_id: "a1",
+    args: [id, [{ file: "hero.tsx", height: 800, id: "hero", op: "add", path: "/", width: 1280 }]],
+    key: "doc-add",
+    name: "update",
+  });
+
+  expect(await answerOf(updated)).toEqual({ value: { artboards: 2 } });
+
+  const seen = await call({ account_id: "a1", args: [id], key: "doc-canvas", name: "canvas" });
+
+  const seenAnswer = await answerOf(seen);
+
+  // SAFETY: canvas answers artboards with their optional fields.
+  const canvas = seenAnswer.value as { artboards: { id: string; path?: string }[] };
+
+  expect(canvas.artboards.map((artboard) => artboard.id).toSorted()).toEqual(["hero", "page"]);
+});
+
 test("every write honors its key, even raced", async () => {
   // Two creates racing on one key: one project, both callers its id.
   const [first, second] = await Promise.all([
@@ -396,7 +444,7 @@ test("every write honors its key, even raced", async () => {
     ),
   );
 
-  expect(added).toEqual({ value: { artboards: 31 } });
+  expect(added).toEqual({ value: { artboards: 2 } });
 
   const readded = await answerOf(
     await at(

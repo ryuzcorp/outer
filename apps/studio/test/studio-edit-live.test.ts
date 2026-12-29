@@ -56,7 +56,7 @@ beforeAll(async () => {
 
   pageA = await open("A");
   pageB = await open("B");
-  project = await provision(base, pageA, `edit-live-${Date.now().toString(36)}`);
+  project = await provision(base, pageA, `edit-live-${Date.now().toString(36)}`, "example");
 }, 240_000);
 
 afterAll(async () => {
@@ -504,7 +504,7 @@ const LANDING = "pages/landing.tsx";
 
 /** Both tabs on a new project of their own, its landing page open. */
 const freshLanding = async (name: string): Promise<void> => {
-  project = await provision(base, pageA, `${name}-${Date.now().toString(36)}`);
+  project = await provision(base, pageA, `${name}-${Date.now().toString(36)}`, "example");
 
   await open(pageA);
   await open(pageB);

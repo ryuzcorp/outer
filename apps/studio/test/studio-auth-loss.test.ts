@@ -65,7 +65,8 @@ const provision = async (page: Page, name: string): Promise<string> => {
   const cookies = jar.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
 
   const response = await fetch(`${base}/studio/projects`, {
-    body: JSON.stringify({ name }),
+    // Both tests edit the sample's landing page, so they seed the example.
+    body: JSON.stringify({ name, start: "example" }),
     headers: { "content-type": "application/json", cookie: cookies },
     method: "POST",
   });

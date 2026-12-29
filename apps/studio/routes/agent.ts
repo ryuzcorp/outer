@@ -13,7 +13,7 @@ import { BodyError, readJsonBody } from "../server/live/body.ts";
 import { MAX_AGENT_BODY_BYTES, SHOT_TIMEOUT_MS } from "../server/live/limits.ts";
 import { studioOrigin, unconfigured } from "../server/origin.ts";
 import { createProjectRow } from "../server/projects.ts";
-import { buildSampleUpdate } from "../sample.ts";
+import { buildBlankUpdate } from "../blank.ts";
 
 /**
  * Outer's agent endpoint: `POST /agent` with the agent secret, naming
@@ -26,8 +26,9 @@ import { buildSampleUpdate } from "../sample.ts";
 
 const roomOf = (project: string) => getRoom("/studio/live/[project]", { params: { project } });
 
+/** Agent projects start blank too: one empty page, no new argument. */
 const seedRoom = async (id: string): Promise<void> => {
-  await roomOf(id).actions.provision(id, buildSampleUpdate(0));
+  await roomOf(id).actions.provision(id, buildBlankUpdate());
 };
 
 /**

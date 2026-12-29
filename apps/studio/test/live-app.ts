@@ -7,6 +7,8 @@ import { Schema } from "effect";
 import type { Page } from "playwright";
 import { expect } from "vite-plus/test";
 
+import type { ProjectStart } from "../server/projects.ts";
+
 /** The agent secret the worker and a suite share. */
 export const SECRET = "test-agent-secret-32-chars-minimum-ok";
 
@@ -19,15 +21,23 @@ const Provisioned = Schema.Struct({ id: Schema.String });
 
 const decodeProvisioned = Schema.decodeUnknownSync(Provisioned);
 
-/** A new project for the account signed in on `page`. */
-export const provision = async (base: string, page: Page, name: string): Promise<string> => {
+/**
+ * A new project for the account signed in on `page`: blank (one empty
+ * page) unless the suite names the example it asserts against.
+ */
+export const provision = async (
+  base: string,
+  page: Page,
+  name: string,
+  start: ProjectStart = "blank",
+): Promise<string> => {
   // The browser holds the session; node reuses its cookies, so the
   // worker sees the same account the tabs signed in as.
   const jar = await page.context().cookies();
   const cookies = jar.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
 
   const response = await fetch(`${base}/studio/projects`, {
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, start }),
     headers: { "content-type": "application/json", cookie: cookies },
     method: "POST",
   });
